@@ -1,6 +1,6 @@
 name: CI
 
-# The PR dispatcher always calls the main-pinned workflow.
+# The downstream PR dispatcher validates the exact candidate's local workflow.
 on:
   pull_request:
   merge_group:
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   run:
     cache-mode: read
-    uses: kenn-io/msgvault/.github/workflows/ci.yml@main
+    uses: ./.github/workflows/ci.yml
 
   released-commands:
     runs-on: ubuntu-latest
@@ -35,7 +35,7 @@ jobs:
     name: CI gate
     needs: [run, released-commands]
     if: always()
-    runs-on: namespace-profile-linux-1cpu
+    runs-on: ubuntu-latest
     steps:
       - name: Check CI result
         if: needs.run.result != 'success' || needs.released-commands.result != 'success'

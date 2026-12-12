@@ -92,6 +92,36 @@ func TestSDDDLE020DerivedSearchInvalidation(t *testing.T) {
 	assert.Zero(count, "stale replay cannot restore searchable body")
 }
 
+func TestSDDDLE020LegacyLocalDeleteClockMigration(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	importer := NewImporter(st, nil)
+	channel := Channel{ID: "800", GuildID: "700", Type: channelTypeGuildText, Name: "synthetic"}
+	message := observedMessage("900", channel.ID, channel.GuildID, "legacy clock")
+	importObservationsForTest(t, importer, "700", observationJSONL(t, "700", Observation{Version: 1, Kind: ObservationKindMessage, Channel: &channel, Message: &message}))
+	importObservationsForTest(t, importer, "700", observationJSONL(t, "700", Observation{Version: 1, Kind: ObservationKindDelete, MessageID: "900"}))
+	var ledgerBefore string
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT deleted_at FROM discord_local_deletions").Scan(&ledgerBefore))
+	_, err := st.DB().ExecContext(t.Context(), "UPDATE messages SET deleted_from_source_at='2026-10-01T10:11:12.123Z'; DELETE FROM applied_migrations WHERE name='discord_local_delete_clock_v1'")
+	require.NoError(err)
+	revision, err := st.DerivedDataRevisionContext(t.Context())
+	require.NoError(err)
+	require.NoError(st.InitSchemaContext(t.Context()))
+	var normalized, ledgerAfter string
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT CAST(deleted_from_source_at AS TEXT) FROM messages").Scan(&normalized))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT deleted_at FROM discord_local_deletions").Scan(&ledgerAfter))
+	assert.Equal("2026-10-01 10:11:12", normalized)
+	assert.Equal(ledgerBefore, ledgerAfter)
+	after, err := st.DerivedDataRevisionContext(t.Context())
+	require.NoError(err)
+	assert.Greater(after, revision)
+	require.NoError(st.InitSchemaContext(t.Context()))
+	repeat, err := st.DerivedDataRevisionContext(t.Context())
+	require.NoError(err)
+	assert.Equal(after, repeat)
+}
+
 func TestSDDDLE020UnknownDeleteAndSourceIsolation(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)

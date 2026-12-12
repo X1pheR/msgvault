@@ -127,7 +127,7 @@ func (s *Store) MarkDiscordLocalDeleted(ctx context.Context, sourceID int64, mes
 			if err != nil {
 				return err
 			}
-			if _, err = q.Exec(s.Rebind(`UPDATE messages SET deleted_from_source_at=COALESCE(deleted_from_source_at,?),subject=NULL,snippet=NULL WHERE id=?`), time.Now().UTC().Format(time.RFC3339Nano), id); err != nil {
+			if _, err = q.Exec(s.Rebind(fmt.Sprintf(`UPDATE messages SET deleted_from_source_at=COALESCE(deleted_from_source_at,%s),subject=NULL,snippet=NULL WHERE id=?`, s.dialect.Now())), id); err != nil {
 				return err
 			}
 			for _, table := range []string{"message_bodies", "message_raw"} {
@@ -142,6 +142,36 @@ func (s *Store) MarkDiscordLocalDeleted(ctx context.Context, sourceID int64, mes
 			}
 			return s.bumpDerivedDataRevisionContext(ctx, tx)
 		})
+	})
+}
+
+// Legacy local observations used RFC3339 text in SQLite's native DATETIME
+// column. That sorts after the space-separated cache watermark on the same day.
+// The separate local tombstone ledger retains the original observation time.
+func (s *Store) normalizeDiscordLocalDeleteClock(ctx context.Context) error {
+	if s.IsPostgreSQL() {
+		return nil
+	}
+	return s.runMaintenance(ctx, func(ctx context.Context, tx *loggedTx) error {
+		result, err := tx.ExecContext(ctx, `UPDATE messages
+			SET deleted_from_source_at = datetime(deleted_from_source_at)
+			WHERE instr(deleted_from_source_at, 'T') > 0
+			  AND datetime(deleted_from_source_at) IS NOT NULL
+			  AND EXISTS (SELECT 1 FROM sources s
+			             JOIN discord_local_deletions d ON d.source_id = s.id
+			             WHERE s.id = messages.source_id AND s.source_type = 'discord_local'
+			               AND d.source_message_id = messages.source_message_id)`)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			return s.bumpDerivedDataRevisionContext(ctx, tx)
+		}
+		return nil
 	})
 }
 

@@ -11,15 +11,34 @@ if [[ ${available_kib:-0} -lt 10485760 ]]; then
   echo "Use a validation host with at least 10 GiB available memory (not Home)." >&2; exit 1
 fi
 
-docker volume create "$mod_cache" >/dev/null
-docker volume create "$build_cache" >/dev/null
+phase=${MSGVAULT_VERIFY_PHASE:-all}
+case "$phase" in all|format|vet|tests|tests-core|tests-adapters|tests-cli|build) ;; *) echo "unknown verification phase: $phase" >&2; exit 1 ;; esac
+
+# A validation host may reuse its existing task-owned Go cache rather than
+# duplicate large module/build trees. The default remains named volumes.
+if [[ -n ${MSGVAULT_VALIDATION_CACHE_DIR:-} ]]; then
+  cache_dir=$(realpath "$MSGVAULT_VALIDATION_CACHE_DIR")
+  test -d "$cache_dir/mod" && test -d "$cache_dir/build"
+  cache_args=(
+    --mount "type=bind,src=$cache_dir/mod,dst=$cache_dir/mod"
+    --mount "type=bind,src=$cache_dir/build,dst=$cache_dir/build"
+    --env "GOMODCACHE=$cache_dir/mod" --env "GOCACHE=$cache_dir/build"
+  )
+else
+  docker volume create "$mod_cache" >/dev/null
+  docker volume create "$build_cache" >/dev/null
+  cache_args=(
+    --mount "type=volume,src=$mod_cache,dst=/go/pkg/mod"
+    --mount "type=volume,src=$build_cache,dst=/root/.cache/go-build"
+  )
+fi
 
 docker run --rm \
   --cpus=3 --memory=8g --memory-swap=8g --pids-limit=256 --env GOMAXPROCS=2 --env GOGC=35 --env GOMEMLIMIT=6GiB --env GOFLAGS="-p=1 -trimpath -buildvcs=false" \
-  --mount "type=bind,src=$root,dst=/src,readonly" \
-  --mount "type=volume,src=$mod_cache,dst=/go/pkg/mod" \
-  --mount "type=volume,src=$build_cache,dst=/root/.cache/go-build" \
-  --workdir /src \
+  --env "VERIFY_PHASE=$phase" \
+  --mount "type=bind,src=$root,dst=$root,readonly" \
+  "${cache_args[@]}" \
+  --workdir "$root" \
   "$toolchain" \
   bash -c '
     set -euo pipefail
@@ -56,16 +75,27 @@ docker run --rm \
       internal/store/message_export.go
       internal/store/discord_local_lifecycle.go
       internal/store/messages.go
+      internal/store/schema_version.go
+      internal/store/schema_version_test.go
+      internal/store/store.go
+      internal/mcp/operations.go
+      internal/mcp/tool_discovery.go
+      internal/api/agent_verification.go
+      internal/discord/types.go
+      cmd/msgvault/cmd/cache_refresh_test.go
+      internal/vector/embed/context_worker_test.go
       internal/discord/importer.go
       internal/discord/observation_lifecycle_test.go
       cmd/msgvault/cmd/discord_local_history.go
       cmd/msgvault/cmd/discord_local_history_test.go
     )
 
+    if [[ "$VERIFY_PHASE" == all || "$VERIFY_PHASE" == format ]]; then
     unformatted=$(gofmt -l "${go_files[@]}")
     if [[ -n "$unformatted" ]]; then
       printf "gofmt required for:\n%s\n" "$unformatted" >&2
       exit 1
+    fi
     fi
 
     packages=(
@@ -76,18 +106,28 @@ docker run --rm \
       ./internal/store
     )
 
-    go vet -tags "fts5 sqlite_vec" "${packages[@]}"
+    if [[ "$VERIFY_PHASE" == all || "$VERIFY_PHASE" == vet ]]; then
+      go vet -tags "fts5 sqlite_vec" "${packages[@]}"
+    fi
 
-    go test -count=1 -tags "fts5 sqlite_vec" ./internal/discord -run "^(TestSDDDLE001LocalObservationSourceTypeAndMessageType|TestSDDDLE002003SourceIdentifierAndScopeValidation|TestImportObservationsArchivesLocalDiscordFactsWithoutProviderAPI|TestSDDDLE005AccountScopedDMAndGroupDMConversationTypes|TestImportObservationsInterruptedReplayConverges|TestImportObservationsRejectsMalformedInput|TestSDDDLE003004RejectsMissingOrMismatchedEmbeddedSourceIdentity)$"
-    go test -count=1 -tags "fts5 sqlite_vec" ./cmd/msgvault/cmd -run "^(TestImportDiscordObservationsRoutesThroughDaemonCLIRunner|TestSDDDLE001NativeDiscordResolverExcludesLocalObservationSources|TestSDDDLE009ApplyMCPReadOnlyDropsStatefulCapability|TestSDDDLE009MCPCommandExposesReadOnlyFlag)$"
-    go test -count=1 -tags "fts5 sqlite_vec" ./internal/sourceprovenance
-    go test -count=1 -tags "fts5 sqlite_vec" ./internal/api -run "^(TestHandleCLIRunBackupSubcommandAdmission|TestDelegatedCLIRunAdmission|TestAgentVerificationDetailAlternatives|TestOpenAPIDocumentUsesAPISchemaVersion)$"
-    go test -count=1 -tags "fts5 sqlite_vec" ./internal/daemonclient -run "^TestEngineGetMessage"
-    go test -count=1 -tags "fts5 sqlite_vec" ./internal/mcp -run "^TestSDDDLE009ReadOnlyServeOptionsOmitStatefulTools$"
-    go test -count=1 -tags "fts5 sqlite_vec" ./internal/store -run "^(TestSDDDLE013DiscordLocalExportKeepsDiscordParentAndAuthorSemantics|TestSchemaVersionContract|TestSchemaVersionSQLiteFutureArchive|TestSchemaVersionMalformedAndFuture)$"
+    if [[ "$VERIFY_PHASE" == all || "$VERIFY_PHASE" == tests || "$VERIFY_PHASE" == tests-core ]]; then
+      go test -count=1 -tags "fts5 sqlite_vec" ./internal/discord -run "^(TestImportObservations.*|TestSDDDLE(001|002003|003004|005|017019|019|020|022).*)$"
+      go test -count=1 -tags "fts5 sqlite_vec" ./internal/sourceprovenance
+      go test -count=1 -tags "fts5 sqlite_vec" ./internal/store -run "^(TestSDDDLE013DiscordLocalExportKeepsDiscordParentAndAuthorSemantics|TestSchemaVersionContract|TestSchemaVersionSQLiteFutureArchive|TestSchemaVersionMalformedAndFuture)$"
+      go test -count=1 -tags "fts5 sqlite_vec" ./internal/vector/embed -run "^TestContextWorker_DiscordLocalTerminalDeleteRetiresVectors$"
+    fi
 
-    go test -count=1 -tags "fts5 sqlite_vec" ./internal/discord -run "^TestSDDDLE(017019|019|020|022)"
-    go test -count=1 -tags "fts5 sqlite_vec" ./cmd/msgvault/cmd -run "^TestSDDDLE019"
+    if [[ "$VERIFY_PHASE" == all || "$VERIFY_PHASE" == tests || "$VERIFY_PHASE" == tests-adapters ]]; then
+      go test -count=1 -tags "fts5 sqlite_vec" ./internal/api -run "^(TestHandleCLIRunBackupSubcommandAdmission|TestDelegatedCLIRunAdmission|TestAgentVerificationDetailAlternatives|TestOpenAPIDocumentUsesAPISchemaVersion)$"
+      go test -count=1 -tags "fts5 sqlite_vec" ./internal/daemonclient -run "^TestEngineGetMessage"
+      go test -count=1 -tags "fts5 sqlite_vec" ./internal/mcp -run "^TestSDDDLE009ReadOnlyServeOptionsOmitStatefulTools$"
+    fi
+
+    if [[ "$VERIFY_PHASE" == all || "$VERIFY_PHASE" == tests || "$VERIFY_PHASE" == tests-cli ]]; then
+      go test -count=1 -tags "fts5 sqlite_vec" ./cmd/msgvault/cmd -run "^(TestImportDiscordObservationsRoutesThroughDaemonCLIRunner|TestSDDDLE(001|009|019).*|TestRebuildCacheAfterDiscordLocalTerminalDelete)$"
+    fi
+
+    if [[ "$VERIFY_PHASE" == all || "$VERIFY_PHASE" == build ]]; then
     build_dir=$(mktemp -d /tmp/msgvault-downstream-build.XXXXXX)
     trap "rm -rf \"$build_dir\"" EXIT
     CGO_ENABLED=1 go build \
@@ -100,6 +140,8 @@ docker run --rm \
     "$build_dir/msgvault" discord-message-history --help >/dev/null
     "$build_dir/msgvault" import-discord-observations --help >/dev/null
     "$build_dir/msgvault" mcp --help | grep -- "--read-only" >/dev/null
+    "$build_dir/msgvault" schema-version | grep -Fx 1006301 >/dev/null
+    fi
   '
 
-echo "msgvault downstream verification passed"
+echo "msgvault downstream verification phase $phase passed"
