@@ -164,6 +164,8 @@ func TestParseSQLiteTime(t *testing.T) {
 // affinity); pgx/v5 always delivers time.Time for TIMESTAMP columns.
 // The scanner must accept all of these without erroring.
 func TestNullableTimestampScan(t *testing.T) {
+	checks := assert.New(t)
+	requirements := require.New(t)
 	tref := time.Date(2024, 6, 15, 10, 30, 45, 0, time.UTC)
 
 	tests := []struct {
@@ -174,6 +176,7 @@ func TestNullableTimestampScan(t *testing.T) {
 	}{
 		{"nil", nil, false, time.Time{}},
 		{"time.Time", tref, true, tref},
+		{"time.Time normalized to UTC", tref.In(time.FixedZone("driver-local", -6*60*60)), true, tref},
 		{"zero time.Time treated as invalid", time.Time{}, false, time.Time{}},
 		{"string SQLite datetime", "2024-06-15 10:30:45", true, tref},
 		{"string RFC3339", "2024-06-15T10:30:45Z", true, tref},
@@ -184,15 +187,18 @@ func TestNullableTimestampScan(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var n nullableTimestamp
-			require.NoError(t, n.Scan(tt.src), "Scan(%T %v)", tt.src, tt.src)
-			assert.Equal(t, tt.wantValid, n.Valid, "Valid")
-			assert.True(t, n.Time.Equal(tt.wantTime), "Time = %v, want %v", n.Time, tt.wantTime)
+			requirements.NoError(n.Scan(tt.src), "Scan(%T %v)", tt.src, tt.src)
+			checks.Equal(tt.wantValid, n.Valid, "Valid")
+			checks.True(n.Time.Equal(tt.wantTime), "Time = %v, want %v", n.Time, tt.wantTime)
+			if tt.wantValid {
+				checks.Equal(time.UTC, n.Time.Location(), "Location")
+			}
 		})
 	}
 
 	t.Run("unsupported type errors", func(t *testing.T) {
 		var n nullableTimestamp
-		require.Error(t, n.Scan(42), "Scan(int): expected error")
+		requirements.Error(n.Scan(42), "Scan(int): expected error")
 	})
 }
 
@@ -206,14 +212,14 @@ func TestContextAwareReadsHonorCancellation(t *testing.T) {
 
 	source, err := st.GetOrCreateSource("gmail", "test@example.com")
 	require.NoError(err, "GetOrCreateSource")
-	convID, err := st.EnsureConversation(source.ID, "thread-1", "Thread")
+	convID, err := st.EnsureConversation(t.Context(), source.ID, "thread-1", "Thread")
 	require.NoError(err, "EnsureConversation")
 	msgID := seedMessage(t, st, source.ID, convID, "msg-ctx", "Ctx test", "snippet")
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	_, _, err = st.ListMessagesContext(ctx, 0, 10)
+	_, _, err = st.ListMessagesContext(ctx, 0, 10, nil)
 	require.ErrorIs(err, context.Canceled, "ListMessagesContext must honor a cancelled context")
 
 	_, err = st.GetMessageContext(ctx, msgID)
@@ -236,7 +242,7 @@ func TestGetMessageCcBcc(t *testing.T) {
 
 	source, err := st.GetOrCreateSource("gmail", "test@example.com")
 	require.NoError(err, "GetOrCreateSource")
-	convID, err := st.EnsureConversation(source.ID, "thread-1", "Thread")
+	convID, err := st.EnsureConversation(t.Context(), source.ID, "thread-1", "Thread")
 	require.NoError(err, "EnsureConversation")
 	msgID := seedMessage(t, st, source.ID, convID, "msg-cc-bcc", "CC/BCC test", "snippet")
 
@@ -252,7 +258,8 @@ func TestGetMessageCcBcc(t *testing.T) {
 		{3, "cc2@example.com"},
 		{4, "bcc@example.com"},
 	} {
-		_, err := db.Exec(
+		_, err := db.ExecContext(
+			t.Context(),
 			`INSERT INTO participants (id, email_address, domain, created_at, updated_at)
 			 VALUES (?, ?, 'example.com', datetime('now'), datetime('now'))`,
 			p.id, p.email,
@@ -270,7 +277,8 @@ func TestGetMessageCcBcc(t *testing.T) {
 		{3, "cc"},
 		{4, "bcc"},
 	} {
-		_, err := db.Exec(
+		_, err := db.ExecContext(
+			t.Context(),
 			`INSERT INTO message_recipients (message_id, participant_id, recipient_type)
 			 VALUES (?, ?, ?)`,
 			msgID, r.participantID, r.recipientType,
@@ -282,6 +290,7 @@ func TestGetMessageCcBcc(t *testing.T) {
 	m, err := st.GetMessage(msgID)
 	require.NoError(err, "GetMessage")
 	assert.Equal(source.ID, m.SourceID, "SourceID")
+	assert.Equal("Thread", m.ConversationTitle, "ConversationTitle")
 	require.Len(m.To, 1)
 	assert.Equal("to@example.com", m.To[0], "To[0]")
 	gotCc := slices.Clone(m.Cc)
@@ -299,7 +308,7 @@ func TestListMessagesCcBcc(t *testing.T) {
 
 	source, err := st.GetOrCreateSource("gmail", "test@example.com")
 	require.NoError(err, "GetOrCreateSource")
-	convID, err := st.EnsureConversation(source.ID, "thread-1", "Thread")
+	convID, err := st.EnsureConversation(t.Context(), source.ID, "thread-1", "Thread")
 	require.NoError(err, "EnsureConversation")
 	msgID := seedMessage(t, st, source.ID, convID, "msg-list-cc", "List CC test", "snippet")
 
@@ -313,7 +322,8 @@ func TestListMessagesCcBcc(t *testing.T) {
 		{10, "cc@example.com"},
 		{11, "bcc@example.com"},
 	} {
-		_, err := db.Exec(
+		_, err := db.ExecContext(
+			t.Context(),
 			`INSERT INTO participants (id, email_address, domain, created_at, updated_at)
 			 VALUES (?, ?, 'example.com', datetime('now'), datetime('now'))`,
 			p.id, p.email,
@@ -327,7 +337,8 @@ func TestListMessagesCcBcc(t *testing.T) {
 		{10, "cc"},
 		{11, "bcc"},
 	} {
-		_, err := db.Exec(
+		_, err := db.ExecContext(
+			t.Context(),
 			`INSERT INTO message_recipients (message_id, participant_id, recipient_type)
 			 VALUES (?, ?, ?)`, msgID, r.participantID, r.recipientType,
 		)
@@ -358,12 +369,12 @@ func TestListAndSearchSurfacePhoneAndIdentifierParticipants(t *testing.T) {
 
 	source, err := st.GetOrCreateSource("synctech-sms", "+15550000001")
 	require.NoError(err, "GetOrCreateSource")
-	convID, err := st.EnsureConversation(source.ID, "text:1,2", "Alice")
+	convID, err := st.EnsureConversation(t.Context(), source.ID, "text:1,2", "Alice")
 	require.NoError(err, "EnsureConversation")
 
-	phoneSenderID, err := st.EnsureParticipantByPhone("+15551234567", "Alice", "synctech-sms")
+	phoneSenderID, err := st.EnsureParticipantByPhone(t.Context(), "+15551234567", "Alice", "synctech-sms")
 	require.NoError(err, "EnsureParticipantByPhone")
-	ownerID, err := st.EnsureParticipantByPhone("+15550000001", "Me", "synctech-sms")
+	ownerID, err := st.EnsureParticipantByPhone(t.Context(), "+15550000001", "Me", "synctech-sms")
 	require.NoError(err, "EnsureParticipantByPhone(owner)")
 	shortCodeID, err := st.EnsureParticipantByIdentifier("synctech-sms", "22000", "ShortCode Alerts")
 	require.NoError(err, "EnsureParticipantByIdentifier")
@@ -408,7 +419,7 @@ func TestListAndSearchSurfacePhoneAndIdentifierParticipants(t *testing.T) {
 	// row exists in message_recipients. The store-backed SELECT used
 	// to join participants only through mr.participant_id, so this
 	// message rendered with a blank From.
-	waSenderID, err := st.EnsureParticipantByPhone("+15559998888", "Carol", "whatsapp")
+	waSenderID, err := st.EnsureParticipantByPhone(t.Context(), "+15559998888", "Carol", "whatsapp")
 	require.NoError(err, "EnsureParticipantByPhone(whatsapp)")
 	waID, err := st.UpsertMessage(&Message{
 		ConversationID:  convID,
@@ -470,7 +481,7 @@ func TestListAndSearchSurfacePhoneAndIdentifierParticipants(t *testing.T) {
 func sourceMessageIDForTest(t *testing.T, st *Store, id int64) string {
 	t.Helper()
 	var sourceMsgID string
-	require.NoError(t, st.DB().QueryRow(st.Rebind(`SELECT source_message_id FROM messages WHERE id = ?`), id).Scan(&sourceMsgID),
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), st.Rebind(`SELECT source_message_id FROM messages WHERE id = ?`), id).Scan(&sourceMsgID),
 		"lookup source_message_id")
 	return sourceMsgID
 }
@@ -481,7 +492,7 @@ func TestSearchMessagesLikeLiteralWildcards(t *testing.T) {
 	// Create a source and conversation
 	source, err := st.GetOrCreateSource("gmail", "test@example.com")
 	require.NoError(t, err, "GetOrCreateSource")
-	convID, err := st.EnsureConversation(source.ID, "thread-1", "Thread")
+	convID, err := st.EnsureConversation(t.Context(), source.ID, "thread-1", "Thread")
 	require.NoError(t, err, "EnsureConversation")
 
 	// Seed messages: one with literal %, one with literal _, one plain,
@@ -550,7 +561,7 @@ func TestSearchMessagesLikePaginationStability(t *testing.T) {
 
 	source, err := st.GetOrCreateSource("gmail", "test@example.com")
 	require.NoError(err, "GetOrCreateSource")
-	convID, err := st.EnsureConversation(source.ID, "thread-1", "Thread")
+	convID, err := st.EnsureConversation(t.Context(), source.ID, "thread-1", "Thread")
 	require.NoError(err, "EnsureConversation")
 
 	const n = 5

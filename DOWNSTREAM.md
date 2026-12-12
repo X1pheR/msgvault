@@ -5,8 +5,8 @@
 This repository is the X1pheR-maintained downstream of `kenn-io/msgvault`.
 
 - Upstream repository: <https://github.com/kenn-io/msgvault>
-- Current upstream baseline: `v0.19.3`
-- Baseline commit: `e90bcdc5eeaeaf387ff68872601d0c382c184a9b`
+- Candidate upstream baseline: `v0.27.0` (not released)
+- Baseline commit: `830ce8f4f9966aeeca595b1164278579ebabf555`
 - Downstream repository: <https://github.com/X1pheR/msgvault>
 - First public downstream release: `v0.19.3-x1pher.3`
 - Upstream convergence issue: <https://github.com/kenn-io/msgvault/issues/884>
@@ -45,7 +45,10 @@ Rules:
 5. The first public release is `v0.19.3-x1pher.3`; the `x1pher.N` suffix is the maintained downstream release identity.
 6. `v0.19.3-x1pher.7` adds the additive read-only message provenance projection required by Discord-centred archive clients; it does not change archive write semantics or provider access.
 
-The inherited upstream Docker publication workflow derives its registry from `github.repository`. Versioned downstream images therefore publish under `ghcr.io/x1pher/msgvault`. For `v0.19.3-x1pher.3`, the semver image tag is `ghcr.io/x1pher/msgvault:0.19.3-x1pher.3`. Production consumers must pin an exact downstream version tag. Moving tags such as `latest` are never production selectors; the resolved image digest is release/provenance evidence.
+The current candidate is `v0.27.0-x1pher.1`. Its local build defaults to `msgvault:0.27.0-x1pher.1-candidate` and performs no registry push. Upstream v0.27.0 Docker workflows perform build and smoke validation only; the historical downstream publication route is not inherited. Do not tag, publish, or change package access until a separately accepted, explicit publication workflow and release evidence exist. The accepted production image remains pinned at `ghcr.io/x1pher/msgvault:0.19.3-x1pher.7`.
+
+The fork schema namespace uses `1000000 + upstreamSchemaVersion * 100 + downstreamRevision`; for this base it is `1006301`. Native schema 64+ below the namespace is refused rather than silently interpreted by native epoch 63. Native binaries must not open downstream archives without an explicit conversion. The additive HTTP API contract uses `5.62.1001` on native `5.62.0`; it does not advertise native 5.63+ features. Migration, rollback, and future upstream convergence require explicit compatibility evidence.
+
 
 ## Local verification
 
@@ -68,13 +71,13 @@ origin   https://github.com/X1pheR/msgvault.git
 upstream https://github.com/kenn-io/msgvault.git
 ```
 
-Keep downstream `main` as upstream history plus ordinary downstream source commits. Do not maintain a generated patch as the source of truth.
+Keep `main` as the exact upstream mirror and `maintained` as the protected downstream release base. Preserve both parent histories in upgrade merges. Do not maintain a generated patch as the source of truth.
 
 For an upstream upgrade:
 
 1. `git fetch upstream --tags`
-2. Create a disposable upgrade branch/worktree from the accepted downstream `main`.
-3. Rebase the downstream commit range onto the candidate upstream release, for example `git rebase --onto v0.20.0 v0.19.3`.
+2. Create a disposable upgrade branch/worktree from the accepted downstream `maintained`.
+3. Merge the exact candidate stable upstream commit into the isolated downstream worktree without rewriting the accepted branch history.
 4. Resolve only real source/layout conflicts; do not weaken tests to make the rebase pass.
 5. Run `./scripts/verify-downstream.sh`.
 6. Build and smoke-test the candidate image with the new downstream version.
@@ -88,7 +91,7 @@ If upstream implements an equivalent seam, first characterize the upstream behav
 1. Accept the exact local source tree and downstream verifier.
 2. At release transition, create the Git commit from that exact accepted tree and tag the accepted downstream version.
 3. Publish only that accepted commit/tag to `X1pheR/msgvault`.
-4. Let inherited repository workflows re-run upstream build/test/release checks and publish versioned artifacts/images.
+4. Require exact-head validation and a separately accepted publication workflow; current inherited workflows do not publish registry images.
 5. Record the release commit and resolved image digest.
 6. Change deployment configuration separately to consume the exact accepted versioned image.
 7. Verify the live consumer before removing its previous rollback artifact.

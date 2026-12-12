@@ -7,11 +7,25 @@ import (
 	"encoding/hex"
 	"fmt"
 	"html"
+	stdmime "mime"
+	"net/mail"
 	"regexp"
 	"strings"
 	"time"
 
-	"github.com/jhillyerd/enmime"
+	"github.com/jhillyerd/enmime/v2"
+	"github.com/jhillyerd/enmime/v2/mediatype"
+)
+
+const (
+	defaultContentType     = "text/plain"
+	fallbackContentType    = "application/octet-stream"
+	malformedContentType   = "application/x-msgvault-malformed"
+	maxRecoveryHeaderBytes = 256 * 1024
+)
+
+var envelopeParser = enmime.NewParser(
+	enmime.SetCustomParseMediaType(parseMediaTypeLenient),
 )
 
 // Message represents a parsed email message.
@@ -21,20 +35,33 @@ type Message struct {
 	// RawDateHeader holds the unparsed Date header even when Date could not
 	// be resolved, so callers can distinguish a missing header from one that
 	// failed to parse.
-	RawDateHeader string
-	ReceivedDates []time.Time
-	From          []Address
-	To            []Address
-	Cc            []Address
-	Bcc           []Address
-	ReplyTo       []Address
-	MessageID     string
-	InReplyTo     string
-	References    []string
-	BodyText      string
-	BodyHTML      string
-	Attachments   []Attachment
-	Errors        []string // Non-fatal parsing errors
+	RawDateHeader   string
+	ReceivedDates   []time.Time
+	From            []Address
+	To              []Address
+	Cc              []Address
+	Bcc             []Address
+	ReplyTo         []Address
+	MessageID       string
+	InReplyTo       string
+	ListID          string
+	AutoSubmitted   string
+	Precedence      string
+	ListUnsubscribe bool
+	HasCalendarPart bool
+	References      []string
+	BodyText        string
+	BodyHTML        string
+	CalendarParts   []CalendarPart
+	Attachments     []Attachment
+	Errors          []string // Non-fatal parsing errors
+	Incomplete      bool     // The parser reports that some message content was lost.
+}
+
+// CalendarPart is decoded calendar evidence from a physical MIME part.
+type CalendarPart struct {
+	Content []byte
+	Method  string
 }
 
 // Address represents an email address with optional display name.
@@ -49,25 +76,66 @@ type Attachment struct {
 	Filename    string
 	ContentType string
 	ContentID   string
+	Disposition string
+	PartKey     string
 	Size        int
 	ContentHash string // SHA-256 of content
 	Content     []byte
 	IsInline    bool
+	// IsApplePlaceholder marks a part whose body Apple Mail keeps in a sibling
+	// cache file. Its empty Content is unavailable data, not a zero-byte file.
+	IsApplePlaceholder bool
 }
 
-// Parse parses raw MIME data into a Message.
+// DistinctAttachments drops the second copy of a part that enmime lists as
+// both an attachment and an inline; PartKey is the part's identity.
+func DistinctAttachments(parts []Attachment) []Attachment {
+	seen := make(map[string]bool, len(parts))
+	out := make([]Attachment, 0, len(parts))
+	for _, part := range parts {
+		if part.PartKey != "" && seen[part.PartKey] {
+			continue
+		}
+		seen[part.PartKey] = true
+		out = append(out, part)
+	}
+	return out
+}
+
+// Parse parses raw MIME data into textual projections and binary attachments.
+// NUL becomes U+FFFD in display/search text. Identity evidence, original bytes
+// and attachment contents are unchanged; new writes use OmitNULIdentities.
 func Parse(raw []byte) (*Message, error) {
-	env, err := enmime.ReadEnvelope(bytes.NewReader(raw))
+	return parse(raw, nil)
+}
+
+func parse(raw []byte, inspect func(*enmime.Part)) (*Message, error) {
+	root, err := envelopeParser.ReadParts(bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("read MIME envelope: Failed to ReadParts: %w", err)
+	}
+	restoreDeclaredUTF8(raw, root)
+	normalizeMalformedContentTypes(root)
+
+	env, err := envelopeParser.EnvelopeFromPart(root)
 	if err != nil {
 		return nil, fmt.Errorf("read MIME envelope: %w", err)
 	}
+	if err := env.GatherNestedErrors(); err != nil {
+		return nil, fmt.Errorf("read MIME envelope: gather nested errors: %w", err)
+	}
 
 	msg := &Message{
-		Subject:   env.GetHeader("Subject"),
-		MessageID: env.GetHeader("Message-ID"),
-		InReplyTo: env.GetHeader("In-Reply-To"),
-		BodyText:  env.Text,
-		BodyHTML:  env.HTML,
+		Subject:         env.GetHeader("Subject"),
+		MessageID:       env.GetHeader("Message-ID"),
+		InReplyTo:       env.GetHeader("In-Reply-To"),
+		ListID:          NormalizeListID(env.GetHeader("List-Id")),
+		BodyText:        env.Text,
+		BodyHTML:        env.HTML,
+		AutoSubmitted:   env.GetHeader("Auto-Submitted"),
+		Precedence:      env.GetHeader("Precedence"),
+		ListUnsubscribe: len(env.GetHeaderValues("List-Unsubscribe")) > 0,
+		HasCalendarPart: hasCalendarPart(root),
 	}
 
 	// Parse date
@@ -97,13 +165,293 @@ func Parse(raw []byte) (*Message, error) {
 	// explicit Content-Disposition: attachment
 	msg.Attachments = append(msg.Attachments, processParts(env.Attachments, false)...)
 	msg.Attachments = append(msg.Attachments, processParts(env.Inlines, true)...)
+	msg.Attachments = append(msg.Attachments, processMalformedOtherParts(env.OtherParts)...)
+	// enmime can list one inline octet-stream part in both categories.
+	// Preserve physical occurrences so parsed evidence matches keyed storage.
+	msg.Attachments = DistinctAttachments(msg.Attachments)
+
+	msg.CalendarParts = calendarParts(root)
 
 	// Collect any parsing errors
 	for _, e := range env.Errors {
 		msg.Errors = append(msg.Errors, e.Error())
+		msg.Incomplete = msg.Incomplete || e.Severe
 	}
 
+	if inspect != nil {
+		inspect(root)
+	}
+	msg.normalizeText()
 	return msg, nil
+}
+
+// ParseWithRecovery parses a message and salvages its top-level headers when
+// malformed MIME structure prevents full envelope parsing. A narrowly recognized
+// legacy CSV framing defect is retried on a copy before falling back to headers.
+func ParseWithRecovery(raw []byte, fallbackSubject string) (*Message, error) {
+	return parseWithRecovery(raw, fallbackSubject, nil)
+}
+
+func parseWithRecovery(raw []byte, fallbackSubject string, inspect func(*enmime.Part)) (*Message, error) {
+	msg, err := parse(raw, inspect)
+	if err == nil {
+		return msg, nil
+	}
+
+	if recovered := recoverLegacyCSV(raw); recovered != nil {
+		// Repaired framing must not be exposed as original raw-part evidence.
+		return recovered, nil
+	}
+
+	msg = salvageHeaders(raw)
+	msg.Incomplete = true
+	if msg.Subject == "" {
+		msg.Subject = fallbackSubject
+	}
+	errMsg, _, _ := strings.Cut(err.Error(), "\n")
+	msg.BodyText = fmt.Sprintf(
+		"[MIME parsing failed: %s]\n\nRaw MIME data is preserved in message_raw table.",
+		errMsg,
+	)
+	msg.normalizeText()
+	return msg, err
+}
+
+func salvageHeaders(raw []byte) *Message {
+	headers := tokenizeHeaders(raw)
+	msg := &Message{
+		Subject:         decodeHeader(firstHeader(headers, "subject")),
+		ReceivedDates:   ParseReceivedChain(headers["received"]),
+		MessageID:       strings.ToValidUTF8(firstHeader(headers, "message-id"), "\uFFFD"),
+		InReplyTo:       strings.ToValidUTF8(firstHeader(headers, "in-reply-to"), "\uFFFD"),
+		ListID:          NormalizeListID(firstHeader(headers, "list-id")),
+		AutoSubmitted:   firstHeader(headers, "auto-submitted"),
+		Precedence:      firstHeader(headers, "precedence"),
+		ListUnsubscribe: len(headers["list-unsubscribe"]) > 0,
+	}
+
+	if dateHeader := firstHeader(headers, "date"); dateHeader != "" {
+		msg.RawDateHeader = dateHeader
+		msg.Date = parseDate(dateHeader)
+	}
+	msg.From = parseSalvagedAddressList(joinHeaders(headers, "from"))
+	msg.To = parseSalvagedAddressList(joinHeaders(headers, "to"))
+	msg.Cc = parseSalvagedAddressList(joinHeaders(headers, "cc"))
+	msg.Bcc = parseSalvagedAddressList(joinHeaders(headers, "bcc"))
+	msg.ReplyTo = parseSalvagedAddressList(joinHeaders(headers, "reply-to"))
+	msg.References = parseReferences(strings.ToValidUTF8(
+		firstHeader(headers, "references"), "\uFFFD",
+	))
+	return msg
+}
+
+func tokenizeHeaders(raw []byte) map[string][]string {
+	truncated := len(raw) > maxRecoveryHeaderBytes
+	if truncated {
+		raw = raw[:maxRecoveryHeaderBytes]
+	}
+
+	type header struct {
+		name  string
+		value []byte
+	}
+
+	var parsed []header
+	current := -1
+	for len(raw) > 0 {
+		lineEnd := bytes.IndexByte(raw, '\n')
+		var line []byte
+		if lineEnd < 0 {
+			if truncated {
+				break
+			}
+			line, raw = raw, nil
+		} else {
+			line, raw = raw[:lineEnd], raw[lineEnd+1:]
+		}
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+		if len(bytes.TrimSpace(line)) == 0 {
+			break
+		}
+
+		if line[0] == ' ' || line[0] == '\t' {
+			if current >= 0 {
+				parsed[current].value = append(parsed[current].value, ' ')
+				parsed[current].value = append(parsed[current].value, bytes.TrimSpace(line)...)
+			}
+			continue
+		}
+
+		colon := bytes.IndexByte(line, ':')
+		if colon <= 0 || !validHeaderName(line[:colon]) {
+			current = -1
+			continue
+		}
+		current = len(parsed)
+		parsed = append(parsed, header{
+			name:  strings.ToLower(string(line[:colon])),
+			value: append([]byte(nil), bytes.TrimSpace(line[colon+1:])...),
+		})
+	}
+
+	headers := make(map[string][]string)
+	for _, header := range parsed {
+		headers[header.name] = append(headers[header.name], string(header.value))
+	}
+	return headers
+}
+
+func validHeaderName(name []byte) bool {
+	for _, b := range name {
+		if b < 33 || b > 126 || b == ':' {
+			return false
+		}
+	}
+	return len(name) > 0
+}
+
+func firstHeader(headers map[string][]string, name string) string {
+	values := headers[name]
+	if len(values) == 0 {
+		return ""
+	}
+	return values[0]
+}
+
+func joinHeaders(headers map[string][]string, name string) string {
+	return strings.Join(headers[name], ", ")
+}
+
+func decodeHeader(value string) string {
+	decoded, err := new(stdmime.WordDecoder).DecodeHeader(value)
+	if err != nil {
+		return value
+	}
+	return decoded
+}
+
+func parseSalvagedAddressList(value string) []Address {
+	if value == "" {
+		return nil
+	}
+	list, err := mail.ParseAddressList(value)
+	if err != nil {
+		return fallbackAddressList(value)
+	}
+
+	addresses := make([]Address, 0, len(list))
+	for _, addr := range list {
+		if addr.Address == "" || strings.ContainsRune(addr.Address, 0) {
+			continue
+		}
+		email := strings.ToLower(addr.Address)
+		addresses = append(addresses, Address{
+			Name:   addr.Name,
+			Email:  email,
+			Domain: ExtractDomain(email),
+		})
+	}
+	return addresses
+}
+
+func parseMediaTypeLenient(value string) (
+	mediaType string,
+	params map[string]string,
+	invalidParams []string,
+	err error,
+) {
+	mediaType, params, invalidParams, err = mediatype.Parse(value)
+	if err == nil {
+		return mediaType, params, invalidParams, nil
+	}
+
+	params = salvageMediaTypeParams(value)
+	if looksLikeMultipart(value) {
+		return "", nil, nil, fmt.Errorf("parse media type: %w", err)
+	}
+	delete(params, "boundary")
+
+	return malformedContentType, params, nil, nil
+}
+
+func salvageMediaTypeParams(value string) map[string]string {
+	separator := strings.IndexByte(value, ';')
+	if separator < 0 {
+		return nil
+	}
+
+	_, params, _, err := mediatype.Parse(fallbackContentType + value[separator:])
+	if err != nil {
+		return nil
+	}
+	return params
+}
+
+func looksLikeMultipart(value string) bool {
+	baseType, _, _ := strings.Cut(value, ";")
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(baseType)), "multipart")
+}
+
+// normalizeMalformedContentTypes applies the RFC 2045 default after enmime has
+// parsed the headers that can identify a binary part. Keep the sentinel for
+// those parts so EnvelopeFromPart does not select them as a text body.
+func normalizeMalformedContentTypes(root *enmime.Part) {
+	parts := root.BreadthMatchAll(func(*enmime.Part) bool { return true })
+	for _, part := range parts {
+		if part.Disposition == malformedContentType {
+			part.Disposition = ""
+		}
+		if part.ContentType != malformedContentType {
+			continue
+		}
+
+		recoveredType := fallbackContentType
+		if part.Disposition == "" && part.FileName == "" && part.ContentID == "" {
+			recoveredType = defaultContentType
+			part.ContentType = defaultContentType
+		}
+
+		part.Errors = append(part.Errors, &enmime.Error{
+			Name:   enmime.ErrorMalformedHeader,
+			Detail: "invalid Content-Type treated as " + recoveredType,
+		})
+	}
+}
+
+// processMalformedOtherParts recovers malformed binary parts that enmime did
+// not classify from Content-Disposition. A filename identifies an attachment,
+// while a Content-ID identifies an inline resource. Neither changes the
+// sender's original disposition metadata.
+func processMalformedOtherParts(parts []*enmime.Part) []Attachment {
+	var result []Attachment
+	for _, part := range parts {
+		if part.ContentType != malformedContentType {
+			continue
+		}
+		if part.FileName == "" && part.ContentID == "" {
+			continue
+		}
+		result = append(result, makeAttachment(part, part.ContentID != ""))
+	}
+	return result
+}
+
+// NormalizeListID extracts the complete angle-bracketed token from a List-Id
+// header. When the header is malformed or unbracketed, it preserves the
+// trimmed raw value.
+func NormalizeListID(value string) string {
+	value = strings.TrimSpace(value)
+	start := strings.LastIndex(value, "<")
+	if start < 0 {
+		return value
+	}
+
+	end := strings.Index(value[start+1:], ">")
+	if end < 0 {
+		return value
+	}
+
+	return value[start : start+2+end]
 }
 
 // parseAddressList parses an address header using enmime's AddressList method.
@@ -115,13 +463,13 @@ func parseAddressList(env *enmime.Envelope, header string) []Address {
 
 	addresses := make([]Address, 0, len(list))
 	for _, addr := range list {
-		if addr.Address == "" {
+		if addr.Address == "" || strings.ContainsRune(addr.Address, 0) {
 			continue
 		}
 		addresses = append(addresses, Address{
 			Name:   addr.Name,
 			Email:  strings.ToLower(addr.Address),
-			Domain: extractDomain(addr.Address),
+			Domain: ExtractDomain(addr.Address),
 		})
 	}
 	return addresses
@@ -133,11 +481,15 @@ func parseAddressList(env *enmime.Envelope, header string) []Address {
 func fallbackAddressList(value string) []Address {
 	var addresses []Address
 	for _, token := range splitAddressTokens(value) {
-		for _, email := range emailAddressTokenRe.FindAllString(stripAddressDecorations(token), -1) {
+		token = stripAddressDecorations(token)
+		if strings.ContainsRune(token, 0) {
+			continue
+		}
+		for _, email := range emailAddressTokenRe.FindAllString(token, -1) {
 			email = strings.ToLower(email)
 			addresses = append(addresses, Address{
 				Email:  email,
-				Domain: extractDomain(email),
+				Domain: ExtractDomain(email),
 			})
 		}
 	}
@@ -253,10 +605,10 @@ func stripAddressDecorations(value string) string {
 	return stripped.String()
 }
 
-// extractDomain extracts the domain from an email address.
-func extractDomain(email string) string {
-	if idx := strings.LastIndex(email, "@"); idx >= 0 {
-		return strings.ToLower(email[idx+1:])
+// ExtractDomain extracts the domain from an email address.
+func ExtractDomain(email string) string {
+	if _, domain, ok := strings.CutLast(email, "@"); ok {
+		return strings.ToLower(domain)
 	}
 	return ""
 }
@@ -307,15 +659,27 @@ func processParts(parts []*enmime.Part, isInline bool) []Attachment {
 func makeAttachment(part *enmime.Part, isInline bool) Attachment {
 	content := part.Content
 	hash := sha256.Sum256(content)
+	disposition := strings.ToLower(strings.TrimSpace(part.Disposition))
+	contentType := part.ContentType
+	if contentType == malformedContentType {
+		contentType = fallbackContentType
+	}
+	partKey := ""
+	if part.PartID != "" {
+		partKey = "mime:" + part.PartID
+	}
 
 	return Attachment{
-		Filename:    part.FileName,
-		ContentType: part.ContentType,
-		ContentID:   part.ContentID,
-		Size:        len(content),
-		ContentHash: hex.EncodeToString(hash[:]),
-		Content:     content,
-		IsInline:    isInline,
+		Filename:           part.FileName,
+		ContentType:        contentType,
+		ContentID:          part.ContentID,
+		Disposition:        disposition,
+		PartKey:            partKey,
+		Size:               len(content),
+		ContentHash:        hex.EncodeToString(hash[:]),
+		Content:            content,
+		IsInline:           isInline || disposition == "inline",
+		IsApplePlaceholder: len(part.Header.Values("X-Apple-Content-Length")) > 0,
 	}
 }
 
@@ -491,15 +855,12 @@ func StripHTML(rawHTML string) string {
 }
 
 // GetBodyText returns the best available body text.
-// Prefers plain text, falls back to stripped HTML.
+// Prefers plain text; falls back to stripped HTML when the plain text is blank.
 func (m *Message) GetBodyText() string {
-	if m.BodyText != "" {
-		return m.BodyText
-	}
-	if m.BodyHTML != "" {
+	if strings.TrimSpace(m.BodyText) == "" && m.BodyHTML != "" {
 		return StripHTML(m.BodyHTML)
 	}
-	return ""
+	return m.BodyText
 }
 
 // GetFirstFrom returns the first From address, or empty if none.
@@ -508,4 +869,24 @@ func (m *Message) GetFirstFrom() Address {
 		return m.From[0]
 	}
 	return Address{}
+}
+
+// calendarParts visits physical parts, excluding attached forwarded messages.
+func calendarParts(root *enmime.Part) []CalendarPart {
+	var out []CalendarPart
+	var walk func(*enmime.Part)
+	walk = func(part *enmime.Part) {
+		if strings.EqualFold(part.ContentType, "message/rfc822") {
+			return
+		}
+		if strings.EqualFold(part.ContentType, "text/calendar") || strings.EqualFold(part.ContentType, "application/ics") || (strings.EqualFold(part.ContentType, "application/octet-stream") && strings.HasSuffix(strings.ToLower(part.FileName), ".ics")) {
+			_, params, _, _ := parseMediaTypeLenient(part.Header.Get("Content-Type"))
+			out = append(out, CalendarPart{Content: part.Content, Method: strings.ToUpper(params["method"])})
+		}
+		for child := part.FirstChild; child != nil; child = child.NextSibling {
+			walk(child)
+		}
+	}
+	walk(root)
+	return out
 }

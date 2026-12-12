@@ -180,14 +180,9 @@ func TestDecodeEnforcesPropertyLimitBoundary(t *testing.T) {
 }
 
 func TestDecodeEnforcesDefaultPropertyLimit(t *testing.T) {
-	var input strings.Builder
-	input.WriteString("BEGIN:VCARD\r\n")
-	for range 10_001 {
-		input.WriteString("X:\r\n")
-	}
-	input.WriteString("END:VCARD\r\n")
+	input := "BEGIN:VCARD\r\n" + strings.Repeat("X:\r\n", DefaultMaxPropertiesPerCard+1) + "END:VCARD\r\n"
 
-	_, err := Decode(strings.NewReader(input.String()))
+	_, err := Decode(strings.NewReader(input))
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "property count exceeds 10000")
 }
@@ -251,7 +246,20 @@ func TestDecodeEnforcesLogicalLimitBeforeReadingTrailingInput(t *testing.T) {
 	assert.NotErrorIs(t, err, trailingErr)
 }
 
-func TestDecodeFoldedLineAllocationsAreBounded(t *testing.T) {
+func TestDecodeUnfoldsMultipleContinuationLines(t *testing.T) {
+	const continuations = 16
+	input := "BEGIN:VCARD\r\nVERSION:4.0\r\nNOTE:a\r\n" +
+		strings.Repeat(" a\r\n", continuations) +
+		"END:VCARD\r\n"
+	doc, err := Decode(strings.NewReader(input))
+	require.NoError(t, err)
+	require.Len(t, doc.Cards, 1)
+	notes := doc.Cards[0].PropertiesNamed("NOTE")
+	require.Len(t, notes, 1)
+	assert.Equal(t, strings.Repeat("a", continuations+1), notes[0].RawValue)
+}
+
+func BenchmarkDecodeFoldedLine(b *testing.B) {
 	input := "BEGIN:VCARD\r\nVERSION:4.0\r\nNOTE:a\r\n" +
 		strings.Repeat(" a\r\n", 4096) +
 		"END:VCARD\r\n"
@@ -262,12 +270,11 @@ func TestDecodeFoldedLineAllocationsAreBounded(t *testing.T) {
 	}
 
 	var decodeErr error
-	allocations := testing.AllocsPerRun(3, func() {
+	b.ReportAllocs()
+	for b.Loop() {
 		_, decodeErr = DecodeWithOptions(strings.NewReader(input), options)
-	})
-
-	require.NoError(t, decodeErr)
-	assert.Less(t, allocations, 500.0)
+	}
+	require.NoError(b, decodeErr)
 }
 
 func TestDecodeEnforcesParameterCountBoundary(t *testing.T) {
@@ -384,8 +391,10 @@ func TestDecodeRejectsMalformedFramingAndContentLines(t *testing.T) {
 			wantErr: "parameter value contains CR, LF, or NUL",
 		},
 		{
-			name:    "invalid utf8",
-			input:   "BEGIN:VCARD\r\nFN:Ali\xffce\r\nEND:VCARD\r\n",
+			// A non-UTF-8 value is admitted here and judged per version by
+			// ParseResourceEnvelope; a non-UTF-8 header never is.
+			name:    "invalid utf8 header",
+			input:   "BEGIN:VCARD\r\nF\xffN:Alice\r\nEND:VCARD\r\n",
 			wantErr: "not valid UTF-8",
 		},
 	}

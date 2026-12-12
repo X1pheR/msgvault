@@ -1,15 +1,18 @@
 package cmd
 
 import (
-	"context"
+	"bytes"
 	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,12 +22,56 @@ import (
 	"go.kenn.io/msgvault/internal/daemonauth"
 )
 
+func TestListLiveDaemonRuntimeRecordsEmptyDoesNotProbeOwnership(t *testing.T) {
+	require := require.New(t)
+	dataDir := t.TempDir()
+	// Denying read-write access makes an ownership probe observable without
+	// racing startup for the lock.
+	lockPath := daemonOwnerLockPath(dataDir)
+	require.NoError(os.WriteFile(lockPath, nil, 0o400))
+	t.Cleanup(func() { require.NoError(os.Chmod(lockPath, 0o600)) })
+	lock, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+	if err == nil {
+		require.NoError(lock.Close())
+		t.Skip("filesystem or user permits read-write access to a read-only lock file")
+	}
+	require.ErrorIs(err, os.ErrPermission)
+
+	records, err := listLiveDaemonRuntimeRecords(dataDir)
+	require.NoError(err)
+	assert.Empty(t, records)
+}
+
+func TestListLiveDaemonRuntimeRecordsKeepsUnjudgedRecords(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	dataDir := t.TempDir()
+	t.Setenv("MSGVAULT_HOME", dataDir)
+	// This record has an identity kit can't judge (Unknown).
+	path, err := daemonRuntimeStore(dataDir).Write(daemon.RuntimeRecord{
+		PID:               os.Getpid(),
+		ProcessIdentityV2: "future-v1:unavailable",
+		Network:           daemon.NetworkTCP,
+		Address:           "127.0.0.1:1",
+		Service:           daemonService,
+	})
+	require.NoError(err, "write runtime record")
+
+	records, err := listLiveDaemonRuntimeRecords(dataDir)
+
+	require.NoError(err, "list live records")
+	assert.Empty(records, "unjudged records stay out of discovery")
+	assert.FileExists(path, "listing preserves the Unknown record")
+}
+
 func TestWriteDaemonRuntimePublishesKitRecord(t *testing.T) {
+	t.Setenv(serveBackgroundChildEnv, "")
+	t.Setenv(servePersistentChildEnv, "true")
 	require := require.New(t)
 	assert := assert.New(t)
 	dataDir := t.TempDir()
 
-	written, shutdownToken, err := writeDaemonRuntime(dataDir, "127.0.0.1", 8123, "v-test", "test-api-key")
+	written, shutdownToken, err := writeDaemonRuntime(dataDir, "127.0.0.1", 8123, "v-test", "test-api-key", 0)
 	require.NoError(err, "writeDaemonRuntime")
 	require.NotEmpty(shutdownToken, "shutdown token")
 	t.Cleanup(func() { removeDaemonRuntime(dataDir) })
@@ -45,6 +92,22 @@ func TestWriteDaemonRuntimePublishesKitRecord(t *testing.T) {
 	assert.Equal(daemonAPIKeyFingerprint("test-api-key"), rec.Metadata[runtimeAuthFingerprint], "api key fingerprint metadata")
 	assert.Equal(shutdownToken, rec.Metadata[runtimeShutdownToken], "shutdown token metadata")
 	assert.Equal(daemonStartupPhaseInitial, rec.Metadata[runtimeStartupPhase], "startup phase metadata")
+	assert.NotContains(rec.Metadata, runtimeBackground)
+	assert.NotContains(rec.Metadata, runtimePersistent)
+
+	t.Setenv(serveBackgroundChildEnv, "1")
+	for _, tc := range []struct{ persistent, timeout string }{{"false", "2s"}, {"true", "0s"}} {
+		t.Setenv(servePersistentChildEnv, tc.persistent)
+		timeout, err := time.ParseDuration(tc.timeout)
+		require.NoError(err)
+		_, _, err = writeDaemonRuntime(dataDir, "127.0.0.1", 8123, "v-test", "test-api-key", timeout)
+		require.NoError(err, "write background daemon runtime")
+		rec, err = daemon.RuntimeStore{Dir: dataDir}.Read(path)
+		require.NoError(err, "read background runtime record")
+		assert.Equal("true", rec.Metadata[runtimeBackground])
+		assert.Equal(tc.persistent, rec.Metadata[runtimePersistent])
+		assert.Equal(tc.timeout, rec.Metadata[runtimeIdleTimeout])
+	}
 }
 
 func TestWriteDaemonRuntimeAcceptsSymlinkedDataDir(t *testing.T) {
@@ -58,7 +121,7 @@ func TestWriteDaemonRuntimeAcceptsSymlinkedDataDir(t *testing.T) {
 		t.Skipf("symlink unavailable: %v", err)
 	}
 
-	written, _, err := writeDaemonRuntime(linkedDataDir, "127.0.0.1", 8123, "v-test", "")
+	written, _, err := writeDaemonRuntime(linkedDataDir, "127.0.0.1", 8123, "v-test", "", 0)
 	require.NoError(err, "writeDaemonRuntime through symlink")
 	t.Cleanup(func() { removeDaemonRuntime(linkedDataDir) })
 
@@ -91,15 +154,16 @@ func TestFindDaemonRuntimeRequiresLiveMsgvaultPing(t *testing.T) {
 		Service: daemonService,
 		Version: "v-test",
 		Metadata: map[string]string{
-			runtimeHost:       host,
-			runtimePort:       portText,
-			runtimeAPIVersion: strconv.Itoa(daemonAPIVersion),
-			runtimeCreateTime: matchingProcessCreateTime(t),
+			runtimeHost:             host,
+			runtimePort:             portText,
+			runtimeAPIVersion:       strconv.Itoa(daemonAPIVersion),
+			runtimeAPISchemaVersion: api.APISchemaVersion,
+			runtimeCreateTime:       matchingProcessCreateTime(t),
 		},
 	})
 	require.NoError(err, "write runtime record")
 
-	rt := findDaemonRuntime(dataDir)
+	rt := findDaemonRuntime(t.Context(), dataDir)
 	require.NotNil(rt, "runtime should be discovered")
 	assert.Equal(os.Getpid(), rt.Record.PID, "pid")
 	assert.Equal(host, rt.Host, "host")
@@ -125,14 +189,15 @@ func TestFindDaemonRuntimeRejectsWrongServicePing(t *testing.T) {
 		Service: daemonService,
 		Version: "v-test",
 		Metadata: map[string]string{
-			runtimeHost:       host,
-			runtimePort:       portText,
-			runtimeAPIVersion: strconv.Itoa(daemonAPIVersion),
+			runtimeHost:             host,
+			runtimePort:             portText,
+			runtimeAPIVersion:       strconv.Itoa(daemonAPIVersion),
+			runtimeAPISchemaVersion: api.APISchemaVersion,
 		},
 	})
 	require.NoError(err, "write runtime record")
 
-	assert.Nil(findDaemonRuntime(dataDir), "wrong service ping must not match")
+	assert.Nil(findDaemonRuntime(t.Context(), dataDir), "wrong service ping must not match")
 }
 
 func TestFindDaemonRuntimeRejectsUnauthenticatedPingWithoutExactCreateTime(t *testing.T) {
@@ -183,7 +248,7 @@ func TestFindDaemonRuntimeRejectsUnauthenticatedPingWithoutExactCreateTime(t *te
 			})
 			require.NoError(err, "write runtime record")
 
-			rt, found, err := findRespondingDaemonRuntime(context.Background(), dataDir,
+			rt, found, err := findRespondingDaemonRuntime(t.Context(), dataDir,
 				func(*DaemonRuntime, error) bool { return true })
 
 			require.NoError(err, "find responding runtime")
@@ -241,9 +306,63 @@ func TestFindDaemonRuntimeAcceptsRuntimeSecretProofWhenCreateTimeUnknown(t *test
 	})
 	require.NoError(err, "write runtime record")
 
-	rt := findDaemonRuntime(dataDir)
+	rt := findDaemonRuntime(t.Context(), dataDir)
 
 	require.NotNil(rt, "runtime secret proof recovers an indeterminate identity")
+	assert.Equal(os.Getpid(), rt.Record.PID, "pid")
+}
+
+func TestFindDaemonRuntimeAcceptsRuntimeSecretProofWhenCreateTimeMismatch(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	dataDir := t.TempDir()
+	stubProcessCreateTimeMillis(t, func(int) (int64, bool) { return 1_000, true })
+	const runtimeSecret = "private-runtime-secret"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case api.DaemonIdentityPath:
+			proof, err := daemonauth.Proof(runtimeSecret,
+				r.Header.Get(api.DaemonIdentityChallengeHeader), os.Getpid())
+			if err != nil {
+				http.Error(w, "invalid challenge", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set(api.DaemonIdentityProofHeader, proof)
+			w.WriteHeader(http.StatusNoContent)
+		case daemon.DefaultPingPath:
+			daemon.NewPingHandler(daemon.PingHandlerOptions{
+				Service: daemonService,
+				Version: "v-test",
+			}).ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	host, portText, err := net.SplitHostPort(server.Listener.Addr().String())
+	require.NoError(err, "split listener address")
+
+	_, err = daemonRuntimeStore(dataDir).Write(daemon.RuntimeRecord{
+		PID:     os.Getpid(),
+		Network: daemon.NetworkTCP,
+		Address: net.JoinHostPort(host, portText),
+		Service: daemonService,
+		Version: "v-test",
+		Metadata: map[string]string{
+			runtimeHost:             host,
+			runtimePort:             portText,
+			runtimeAPIVersion:       strconv.Itoa(daemonAPIVersion),
+			runtimeAPISchemaVersion: api.APISchemaVersion,
+			runtimeCreateTime:       "10000",
+			runtimeShutdownToken:    runtimeSecret,
+		},
+	})
+	require.NoError(err, "write runtime record")
+
+	rt := findDaemonRuntime(t.Context(), dataDir)
+
+	require.NotNil(rt, "runtime secret proof recovers a clock-stepped identity")
 	assert.Equal(os.Getpid(), rt.Record.PID, "pid")
 }
 
@@ -304,6 +423,55 @@ func TestListLiveDaemonRuntimeRecordsFiltersServiceAndDeadProcesses(t *testing.T
 	assert.Equal(daemonService, records[0].Service, "service")
 }
 
+func TestReportRetainedDaemonVersion(t *testing.T) {
+	withTestVersion(t, "v0.23.0-45-gabc")
+	savedResolver := daemonCLIExecutableResolver
+	daemonCLIExecutableResolver = func() (string, error) { return "/tmp/source build/msgvault", nil }
+	t.Cleanup(func() { daemonCLIExecutableResolver = savedResolver })
+	for _, tt := range []struct {
+		name       string
+		options    invocationOptions
+		restart    string
+		powerShell string
+		daemon     string
+		persistent string
+		suffix     string
+	}{
+		{name: "default archive", daemon: "v0.23.0",
+			restart:    "'/tmp/source build/msgvault' daemon restart",
+			powerShell: "& '/tmp/source build/msgvault' 'daemon' 'restart'"},
+		{name: "both selections", daemon: "v0.23.0", options: invocationOptions{cfgFile: "/tmp/archive.toml", homeDir: "/tmp/sample's archive"},
+			restart:    "'/tmp/source build/msgvault' --config /tmp/archive.toml --home '/tmp/sample'\\''s archive' daemon restart",
+			powerShell: "& '/tmp/source build/msgvault' '--config' '/tmp/archive.toml' '--home' '/tmp/sample''s archive' 'daemon' 'restart'"},
+		{name: "retained same base source", daemon: "v0.23.0-46-gdef",
+			restart:    "'/tmp/source build/msgvault' daemon restart",
+			powerShell: "& '/tmp/source build/msgvault' 'daemon' 'restart'"},
+		{name: "automatic daemon", daemon: "v0.23.0", persistent: "false", suffix: " and keep it running until stopped",
+			restart: "'/tmp/source build/msgvault' daemon restart", powerShell: "& '/tmp/source build/msgvault' 'daemon' 'restart'"},
+		{name: "persistent daemon", daemon: "v0.23.0", persistent: "true",
+			restart: "'/tmp/source build/msgvault' daemon restart", powerShell: "& '/tmp/source build/msgvault' 'daemon' 'restart'"},
+		{name: "equal source stays quiet", daemon: "v0.23.0-45-gabc"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			ctx := testInvocationContext(t.Context(), nil, tt.options)
+			record := daemon.RuntimeRecord{Version: tt.daemon}
+			if tt.persistent != "" {
+				record.Metadata = map[string]string{runtimeBackground: "true", runtimePersistent: tt.persistent}
+			}
+			reportRetainedDaemonVersion(ctx, &stderr, &DaemonRuntime{Record: record})
+			if runtime.GOOS == "windows" {
+				tt.restart = tt.powerShell
+			}
+			if tt.restart == "" {
+				assert.Empty(t, stderr.String())
+				return
+			}
+			assert.Equal(t, "msgvault: daemon "+tt.daemon+" is running; this CLI is v0.23.0-45-gabc. Run "+tt.restart+" to use this version"+tt.suffix+".\n", stderr.String())
+		})
+	}
+}
+
 func TestShouldUpgradeDaemonRuntimePolicy(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -341,6 +509,13 @@ func TestShouldUpgradeDaemonRuntimePolicy(t *testing.T) {
 			currentVersion: "dev",
 			want:           false,
 		},
+		{name: "source replaces unprefixed release", daemonVersion: "0.23.0", currentVersion: "v0.23.0-45-gabc", want: true},
+		{name: "unprefixed source replaces release", daemonVersion: "v0.23.0", currentVersion: "0.23.0-45-gabc", want: true},
+		{name: "dirty CLI replaces release", daemonVersion: "v0.23.0", currentVersion: "v0.23.0-dirty", want: true},
+		{name: "source keeps newer release", daemonVersion: "v0.24.0", currentVersion: "v0.23.0-45-gabc"},
+		{name: "dev keeps versioned daemon", daemonVersion: "v0.23.0", currentVersion: "dev"},
+		{name: "same base later source keeps earlier", daemonVersion: "v0.23.0-44-gdef", currentVersion: "v0.23.0-45-gabc"},
+		{name: "source keeps dirty tag daemon", daemonVersion: "v0.23.0-dirty", currentVersion: "v0.23.0-45-gabc"},
 	}
 
 	for _, tt := range tests {
@@ -441,6 +616,26 @@ func assertRuntimeRecordFileExists(t *testing.T, dataDir string) {
 	assert.NoError(t, statErr, "runtime record file must not be deleted")
 }
 
+func newDaemonIdentityProofServer(t *testing.T, pid int, runtimeSecret string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != api.DaemonIdentityPath {
+			http.NotFound(w, r)
+			return
+		}
+		proof, err := daemonauth.Proof(runtimeSecret,
+			r.Header.Get(api.DaemonIdentityChallengeHeader), pid)
+		if err != nil {
+			http.Error(w, "invalid challenge", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set(api.DaemonIdentityProofHeader, proof)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
 func TestListLiveDaemonRuntimeRecordsKeepsRecordWithSkewedCreateTime(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
@@ -468,6 +663,104 @@ func TestListLiveDaemonRuntimeRecordsKeepsRecordWithSkewedCreateTime(t *testing.
 	require.Len(records, 1, "skewed-but-live record stays discoverable")
 	assert.Equal(os.Getpid(), records[0].PID, "pid")
 	assertRuntimeRecordFileExists(t, dataDir)
+}
+
+func TestListLiveDaemonRuntimeRecordsKeepsServingMismatchWithRuntimeSecretProof(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	dataDir := t.TempDir()
+	stubProcessCreateTimeMillis(t, func(int) (int64, bool) { return 1_000, true })
+	const runtimeSecret = "private-runtime-secret"
+	server := newDaemonIdentityProofServer(t, os.Getpid(), runtimeSecret)
+
+	_, err := daemonRuntimeStore(dataDir).Write(daemon.RuntimeRecord{
+		PID:     os.Getpid(),
+		Network: daemon.NetworkTCP,
+		Address: server.Listener.Addr().String(),
+		Service: daemonService,
+		Metadata: map[string]string{
+			runtimeCreateTime:    "10000",
+			runtimeShutdownToken: runtimeSecret,
+		},
+	})
+	require.NoError(err, "write runtime record")
+
+	records, err := listLiveDaemonRuntimeRecords(dataDir)
+
+	require.NoError(err, "list live records")
+	require.Len(records, 1, "proved serving mismatch")
+	assert.Equal(os.Getpid(), records[0].PID, "pid")
+	assertRuntimeRecordFileExists(t, dataDir)
+}
+
+func TestListLiveDaemonRuntimeRecordsDoesNotTrustAnotherDaemonsLeaseForServingMismatch(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	dataDir := t.TempDir()
+
+	owner, err := tryAcquireDaemonOwnerLock(dataDir)
+	require.NoError(err, "acquire daemon ownership")
+	t.Cleanup(func() { require.NoError(owner.Close(), "release daemon ownership") })
+
+	staleProcess := helperProcessCommand(t.Context(), "block")
+	require.NoError(staleProcess.Start(), "start live reused-pid stand-in")
+	t.Cleanup(func() {
+		_ = staleProcess.Process.Kill()
+		_ = staleProcess.Wait()
+	})
+	stalePID := staleProcess.Process.Pid
+	stubProcessCreateTimeMillis(t, func(pid int) (int64, bool) {
+		switch pid {
+		case os.Getpid(), stalePID:
+			return 1_000, true
+		default:
+			return 0, false
+		}
+	})
+
+	var proofRequests atomic.Int32
+	staleServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == api.DaemonIdentityPath {
+			proofRequests.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(staleServer.Close)
+
+	_, err = daemonRuntimeStore(dataDir).Write(daemon.RuntimeRecord{
+		PID:     os.Getpid(),
+		Network: daemon.NetworkTCP,
+		Address: "127.0.0.1:1",
+		Service: daemonService,
+		Metadata: map[string]string{
+			runtimeCreateTime: "1000",
+		},
+	})
+	require.NoError(err, "write valid daemon record")
+	_, err = daemonRuntimeStore(dataDir).Write(daemon.RuntimeRecord{
+		PID:     stalePID,
+		Network: daemon.NetworkTCP,
+		Address: staleServer.Listener.Addr().String(),
+		Service: daemonService,
+		Metadata: map[string]string{
+			runtimeCreateTime:    "10000",
+			runtimeShutdownToken: "wrong-runtime-secret",
+		},
+	})
+	require.NoError(err, "write stale daemon record")
+
+	records, err := listLiveDaemonRuntimeRecords(dataDir)
+
+	require.NoError(err, "list live records")
+	require.Len(records, 1, "only proved or exact serving records")
+	assert.Equal(os.Getpid(), records[0].PID, "valid daemon pid")
+	assert.Positive(proofRequests.Load(),
+		"the directory-wide lease must not authenticate a serving record without a challenge")
+	stalePath, err := daemonRuntimeStore(dataDir).Path(stalePID)
+	require.NoError(err, "stale runtime record path")
+	assert.FileExists(stalePath, "rejected runtime record remains inspectable")
 }
 
 func TestCompareProcessCreateTime(t *testing.T) {
@@ -587,7 +880,7 @@ func TestFindDaemonRuntimeRejectsRespondingEndpointWithMismatchedCreateTime(t *t
 	})
 	require.NoError(err, "write runtime record")
 
-	rt := findDaemonRuntime(dataDir)
+	rt := findDaemonRuntime(t.Context(), dataDir)
 
 	assert.Nil(rt, "mismatched process identity must outweigh an unauthenticated ping")
 	assertRuntimeRecordFileExists(t, dataDir)

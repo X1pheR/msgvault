@@ -3,23 +3,51 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"time"
+
+	"go.kenn.io/msgvault/internal/identityindex"
 )
 
-// CurrentFTSIndexingVersion identifies the PostgreSQL search_fts field-weight
-// layout. Version 2 assigns subject=A, sender=B, recipients=C, and body=D so
-// exact body-only queries can restrict tsquery matches to weight D.
-const CurrentFTSIndexingVersion = 2
+// CurrentFTSIndexingVersion identifies the PostgreSQL search format.
+// Version 3 normalizes punctuation before building the weighted vector.
+const (
+	CurrentFTSIndexingVersion = 3
+	postgresDriverName        = "pgx"
+)
 
 // FTSDoc is the set of fields the dialect needs to upsert a message into
 // the full-text search index.
 type FTSDoc struct {
-	MessageID int64
-	Subject   string
-	Body      string
-	FromAddr  string
-	ToAddrs   string
-	CcAddrs   string
+	MessageID   int64
+	Subject     string
+	Body        string
+	FromAddr    string
+	ToAddrs     string
+	CcAddrs     string
+	voice       string
+	voiceLoaded bool
+}
+
+type ftsEnvelopeExpressions struct {
+	subject, fromAddr, toAddrs, ccAddrs string
+}
+
+// storedFTSEnvelopeSQL keeps archive comparison, repair, and backfill on the
+// same stored subject, sender fallback, and recipient selection.
+// The enclosing query must alias messages as m.
+func storedFTSEnvelopeSQL(aggregate string) ftsEnvelopeExpressions {
+	recipients := func(kind string) string {
+		address := "COALESCE(NULLIF(mr.email_address, ''), " + identityindex.SenderAddressExpr("mr", "p") + ", p.phone_number)"
+		return fmt.Sprintf("COALESCE((SELECT %s(%s, ' ') FROM message_recipients mr JOIN participants p ON p.id = mr.participant_id WHERE mr.message_id = m.id AND mr.recipient_type = '%s'), '')", aggregate, address, kind)
+	}
+	return ftsEnvelopeExpressions{
+		subject: "COALESCE(m.subject, CASE WHEN m.message_type = 'fbmessenger' THEN (SELECT c.title FROM conversations c WHERE c.id = m.conversation_id) END, '')",
+		fromAddr: `COALESCE(CASE WHEN m.message_type IN ('slack', 'teams', 'inline', 'facebook_comments', 'instagram_comments', 'facebook_messages', 'instagram_messages', 'instagram_mentions', 'discord') THEN (SELECT TRIM(mr.display_name || ' ' || ` + recipients("from") + `) FROM message_recipients mr WHERE mr.message_id = m.id AND mr.recipient_type = 'from' AND mr.display_name != '' LIMIT 1) END, CASE WHEN m.message_type != 'email' AND m.message_type IS NOT NULL AND m.message_type != ''
+			THEN COALESCE((SELECT NULLIF(mr.email_address, '') FROM message_recipients mr WHERE mr.message_id = m.id AND mr.recipient_type = 'from' LIMIT 1), (SELECT COALESCE(p.phone_number, p.email_address) FROM participants p WHERE p.id = m.sender_id)) END, ` + recipients("from") + `)`,
+		toAddrs: `CASE WHEN m.message_type = 'discord' THEN COALESCE((SELECT ` + aggregate + `(mr.display_name, ' ') FROM message_recipients mr WHERE mr.message_id = m.id AND mr.recipient_type = 'mention'), '') ELSE ` + recipients("to") + ` END`,
+		ccAddrs: recipients("cc"),
+	}
 }
 
 // ColumnMigration is a single ALTER TABLE ADD COLUMN statement used by
@@ -86,6 +114,17 @@ type Dialect interface {
 	// Rebind converts a query with ? placeholders to the appropriate format
 	// for the database driver. No-op for SQLite; converts to $1, $2, ... for PostgreSQL.
 	Rebind(query string) string
+
+	// UnicodeLowerExpression returns a Unicode-aware lowercasing SQL expression.
+	// SQLite uses the deterministic scalar registered on every connection;
+	// PostgreSQL uses its collation-aware LOWER implementation.
+	UnicodeLowerExpression(expr string) string
+
+	// BlobPrefixSQL returns an expression that reads at most the bytes bound by
+	// its one placeholder from a BLOB/bytea column expression. The repair
+	// paths use it before scanning raw archive payloads so database/sql never
+	// materializes a whole MIME body merely to inspect its headers.
+	BlobPrefixSQL(column string) string
 
 	// Now returns the SQL expression for the current timestamp.
 	// SQLite: "datetime('now')"  PostgreSQL: "NOW()"
@@ -154,6 +193,13 @@ type Dialect interface {
 	// free to use a column-update on messages.
 	FTSUpsert(q querier, doc FTSDoc) error
 
+	// FTSMatches reports whether the stored search document for
+	// doc.MessageID is exactly what FTSUpsert would write for doc.
+	// PostgreSQL compares the prepared vector, auxiliary fields and version;
+	// SQLite compares stored FTS5 text. An absent entry returns false, nil.
+	// Building the expected document can fail, including with overflow.
+	FTSMatches(q querier, doc FTSDoc) (bool, error)
+
 	// FTSSearchClause returns SQL fragments for full-text search using ?
 	// placeholders. Returns: join clause, where clause, order-by clause,
 	// and the number of times the caller must re-bind the search term to
@@ -161,7 +207,9 @@ type Dialect interface {
 	// "rank" is an implicit FTS5 column; PostgreSQL: 1 for ts_rank).
 	// Callers compose these with their own SQL and must run Rebind on the
 	// final query before execution.
-	FTSSearchClause() (join, where, orderBy string, orderArgCount int)
+	// The order expression sorts ascending and has no direction suffix.
+	// rowIDs uses a self-contained predicate so MATCH can appear inside OR.
+	FTSSearchClause(rowIDs bool, terms []string) (join, where, orderBy string, orderArgCount int)
 
 	// FTSDeleteSQL returns the SQL to remove FTS entries for messages belonging to
 	// a given source. Takes one parameter: source_id.
@@ -172,9 +220,15 @@ type Dialect interface {
 	// best-effort reindex from leaving an old body searchable as an exact hit.
 	InvalidateFTSForMessage(q querier, messageID int64) error
 
-	// FTSBackfillBatchSQL returns the SQL to populate the search index for a range of message IDs.
-	// Uses two ? placeholders for the ID range: WHERE m.id >= ? AND m.id < ?
+	// FTSBackfillBatchSQL indexes a half-open ID range (two placeholders) on
+	// SQLite and selects that range's IDs for Go-side indexing on PostgreSQL.
 	FTSBackfillBatchSQL() string
+
+	// FTSBackfillMissingBatchSQL populates missing search entries on SQLite.
+	// PostgreSQL also refreshes entries with an old indexing version.
+	// It uses the same ID range as FTSBackfillBatchSQL and selects the presence
+	// check supported by the archive's search tables.
+	FTSBackfillMissingBatchSQL(ctx context.Context, db *sql.DB) (string, error)
 
 	// FTSAvailable reports whether full-text search is available for this database.
 	// For SQLite this probes the FTS5 virtual table; for PostgreSQL it checks
@@ -187,10 +241,11 @@ type Dialect interface {
 	// turn an operator's SIGINT into a store that silently believes search is
 	// gone. Implementations must bind the probe to ctx and must not reach around
 	// it to a contextless handle.
-	FTSAvailable(ctx context.Context, db *sql.DB) (bool, error)
+	FTSAvailable(ctx context.Context, db SQLReader) (bool, error)
 
 	// FTSNeedsBackfill reports whether the FTS index needs to be populated.
 	FTSNeedsBackfill(db *sql.DB) bool
+	FTSNeedsBackfillContext(ctx context.Context, db *sql.DB) (bool, error)
 
 	// FTSNeedsBackfillQuick is a cheap approximation of FTSNeedsBackfill for
 	// hot paths: it must never take longer than a few index lookups. True
@@ -198,9 +253,6 @@ type Dialect interface {
 	// false is not authoritative — on SQLite the MAX(rowid)-vs-MAX(id)
 	// comparison misses interior holes that only the full anti-join finds.
 	FTSNeedsBackfillQuick(ctx context.Context, db *sql.DB) bool
-
-	// FTSClearSQL returns the SQL to clear all FTS data before a full backfill.
-	FTSClearSQL() string
 
 	// SchemaFTS returns the embedded filename containing FTS DDL to execute during
 	// schema initialization. Returns "" if no separate FTS schema file is needed
@@ -216,7 +268,7 @@ type Dialect interface {
 	//
 	// Takes a querier (not *sql.DB) so RebuildFTS can run it on the
 	// maintenance transaction whose statement_timeout has been disabled — the
-	// PG path includes a full-table tsvector clear (same cost as FTSClearSQL)
+	// PG path includes a full-table tsvector clear
 	// plus a GIN rebuild over a populated table, both of which can exceed the
 	// pool-wide 30s timeout on a large archive (finding S1).
 	FTSRebuildSchema(ctx context.Context, q contextQuerier) error
@@ -270,6 +322,10 @@ type Dialect interface {
 	// otherwise ignore SIGINT and SIGTERM indefinitely.
 	EnsureTriggers(q querier) error
 
+	// EnsureActivityProjectionTriggers repairs the durable activity queue
+	// triggers independently of the message watermark trigger migration.
+	EnsureActivityProjectionTriggers(q querier) error
+
 	// LegacyColumnMigrations returns ALTER TABLE ADD COLUMN statements to
 	// bring older databases up to date with schema columns added over time.
 	// Both dialects return the same logical list, translated to the
@@ -301,6 +357,12 @@ type Dialect interface {
 
 	// CheckpointWAL checkpoints the WAL (SQLite) or is a no-op (PostgreSQL).
 	CheckpointWAL(db *sql.DB) error
+	// CheckpointWALContext checkpoints the WAL using ctx to interrupt a busy
+	// SQLite checkpoint, or is a no-op for PostgreSQL.
+	CheckpointWALContext(ctx context.Context, db *sql.DB) error
+	// CheckpointWALPassive checkpoints without waiting on readers or writers
+	// (SQLite) or is a no-op (PostgreSQL). ctx bounds pool acquisition and PRAGMA.
+	CheckpointWALPassive(ctx context.Context, db *sql.DB) error
 
 	// Schema migration
 
@@ -334,6 +396,17 @@ type Dialect interface {
 	// commands that need exclusive access.
 	IsBusyError(err error) bool
 
+	// IsSerializationFailureError reports whether err is the backend's refusal
+	// to serialize a lock or write against a row that a concurrent
+	// transaction changed and committed after this transaction took its
+	// snapshot (PostgreSQL: SQLSTATE 40001 serialization_failure, raised by
+	// SELECT ... FOR UPDATE under REPEATABLE READ). It is not "retry later"
+	// like IsBusyError: nothing was lost to contention, the read set simply
+	// went stale, and the caller is expected to translate it into whatever
+	// stale-input error it already reports. SQLite serializes writers, so its
+	// implementation always returns false.
+	IsSerializationFailureError(err error) bool
+
 	// IsFTSValueTooLargeError returns true if err indicates an FTS value
 	// exceeded a hard backend limit (PostgreSQL: SQLSTATE 54000
 	// program_limit_exceeded, "string is too long for tsvector"). This is the
@@ -349,13 +422,29 @@ type Dialect interface {
 	// integer comparisons against it, so the bare column name is correct.
 	BoolTrueExpr(col string) string
 
+	// RFC822CanonicalIDExpr returns the SQL expression used to group stored
+	// Message-IDs after removing one structurally valid pair of angle brackets.
+	// SQLite must operate on BLOB bytes because its TEXT length and substring
+	// functions stop at embedded NUL; PostgreSQL TEXT rejects NUL at write time.
+	RFC822CanonicalIDExpr(col string) string
+
+	// RFC822CanonicalIDIndexDefinition returns the backend-specific portion of
+	// a composite canonical Message-ID/source index declaration beginning with
+	// ON messages. Keeping source_id in the index lets the production scope
+	// predicate be evaluated from the index while canonical ID remains first so
+	// GROUP BY can stream in index order. PostgreSQL needs an extra parenthesis
+	// pair around the CASE expression; SQLite does not. The indexed expression
+	// must stay byte-identical to RFC822CanonicalIDExpr("rfc822_message_id") so
+	// the planner can match it to the discovery query.
+	RFC822CanonicalIDIndexDefinition() string
+
 	// BuildFTSArg formats a slice of user-supplied search terms into the
 	// single string argument that FTSSearchClause's WHERE fragment binds
 	// against the dialect's FTS function. Both dialects emit prefix-match
 	// arguments and drop terms that contain no usable tokens:
 	//   SQLite:     `"term"*` per term, space-joined (FTS5 reads space as
 	//               implicit AND).
-	//   PostgreSQL: `term:*` per term, joined by " & " (to_tsquery).
+	//   PostgreSQL: unordered candidate tsquery; phrases are checked separately.
 	// Shapes match the query package's equivalent helpers so API search
 	// and engine deep-search return the same hits for the same input.
 	// Returns "" when every term reduces to nothing usable — the caller
@@ -371,6 +460,13 @@ type Dialect interface {
 	// from text; without ?::JSONB the bind raises
 	// "column is of type jsonb but expression is of type text".
 	JSONBindExpr() string
+	JSONTextBindExpr() string
+
+	// JSONIsDistinctExpr returns a null-safe comparison between a JSON column
+	// and one bound JSON value. PostgreSQL compares parsed JSONB values rather
+	// than their differently formatted text renderings; SQLite compares its
+	// stored JSON text directly.
+	JSONIsDistinctExpr(col string) string
 
 	// BeginExclusive opens a transaction on conn that blocks concurrent
 	// writers to the tables sync code touches (sync_runs in particular,
@@ -396,6 +492,22 @@ type Dialect interface {
 	// to lock the matched row; SQLite already serializes writers under
 	// BEGIN IMMEDIATE and returns "".
 	SelectForUpdate() string
+
+	// RowWriterLockSQL returns a statement that takes the database writer
+	// lock on one row of table, keyed by id through a single ? placeholder,
+	// or "" when SelectForUpdate is the right tool. A read-then-write
+	// transaction runs it before its first read.
+	// SQLite: a self-assign UPDATE (`UPDATE t SET col = col WHERE id = ?`).
+	// A deferred transaction that reads first and asks for the writer lock
+	// later loses SQLITE_BUSY_SNAPSHOT outright to any writer that committed
+	// meanwhile, without the busy handler being consulted; taking the lock
+	// up front makes it wait for its turn instead. The self-assign changes
+	// no value.
+	// PostgreSQL: "" — the row lock comes from SelectForUpdate. A self-assign
+	// UPDATE there would write a new row version, so two REPEATABLE READ
+	// transactions locking the same row would fail each other with a
+	// serialization error even though neither changed anything.
+	RowWriterLockSQL(table, column string) string
 
 	// MaintenanceTimeoutResetSQL returns a statement that disables any
 	// per-statement execution timeout for the remainder of the current

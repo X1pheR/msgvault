@@ -13,50 +13,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/testutil"
 	"go.kenn.io/msgvault/internal/vector"
 )
-
-func TestEmbeddingsCommandRegistration(t *testing.T) {
-	require := require.New(t)
-
-	buildCmd, _, err := rootCmd.Find([]string{embeddingsCommandName, "build"})
-	require.NoError(err)
-	require.Equal("build", buildCmd.Name())
-	require.NotNil(buildCmd.Flags().Lookup("full-rebuild"))
-	require.NotNil(buildCmd.Flags().Lookup("yes"))
-	require.NotNil(buildCmd.Flags().Lookup("backstop"))
-
-	resumeCmd, _, err := rootCmd.Find([]string{embeddingsCommandName, "resume"})
-	require.NoError(err)
-	require.Equal("resume", resumeCmd.Name())
-	require.Nil(resumeCmd.Flags().Lookup("full-rebuild"))
-	// --backstop is also available on resume, so operators
-	// can do a watermark-ignoring straggler sweep without --full-rebuild.
-	require.NotNil(resumeCmd.Flags().Lookup("backstop"))
-
-	listCmd, _, err := rootCmd.Find([]string{embeddingsCommandName, "list"})
-	require.NoError(err)
-	require.Equal("list", listCmd.Name())
-
-	retireCmd, _, err := rootCmd.Find([]string{embeddingsCommandName, "retire"})
-	require.NoError(err)
-	require.Equal("retire", retireCmd.Name())
-	require.NotNil(retireCmd.Flags().Lookup("yes"))
-	require.NotNil(retireCmd.Flags().Lookup("force-active"))
-
-	activateCmd, _, err := rootCmd.Find([]string{embeddingsCommandName, "activate"})
-	require.NoError(err)
-	require.Equal("activate", activateCmd.Name())
-	require.NotNil(activateCmd.Flags().Lookup("yes"))
-	require.NotNil(activateCmd.Flags().Lookup("force"))
-
-	legacyCmd, _, err := rootCmd.Find([]string{"build-embeddings"})
-	require.NoError(err)
-	require.Equal("build-embeddings", legacyCmd.Name())
-	require.NotEmpty(legacyCmd.Deprecated)
-	require.NotNil(legacyCmd.Flags().Lookup("full-rebuild"))
-	require.NotNil(legacyCmd.Flags().Lookup("yes"))
-}
 
 func TestEmbeddingsListUsesDaemonRunner(t *testing.T) {
 	require := require.New(t)
@@ -65,9 +24,11 @@ func TestEmbeddingsListUsesDaemonRunner(t *testing.T) {
 	server, requests := newDaemonCLIRunnerTestServer(t, func(req daemonCLIRunTestRequest) {
 		assert.Equal([]string{embeddingsCommandName, "list"}, req.Args, "args")
 	}, `{"type":"stdout","data":"ID\tSTATE\n1\tactive\n"}`, `{"type":"complete"}`)
-	configureRemoteDaemonForTest(t, server.URL)
+	testCtx := configureRemoteDaemonForTest(t, server.URL)
+	_ = testCtx
 
 	root := &cobra.Command{Use: daemonService}
+	root.SetContext(testCtx)
 	embeddings := &cobra.Command{Use: embeddingsCommandName}
 	list := &cobra.Command{
 		Use:  cmdUseList,
@@ -85,6 +46,35 @@ func TestEmbeddingsListUsesDaemonRunner(t *testing.T) {
 	assert.Equal("ID\tSTATE\n1\tactive\n", stdout.String(), "stdout")
 }
 
+func TestEmbeddingsPruneUsesDaemonRunner(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+
+	server, requests := newDaemonCLIRunnerTestServer(t, func(req daemonCLIRunTestRequest) {
+		assert.Equal([]string{embeddingsCommandName, "prune"}, req.Args, "args")
+	}, `{"type":"stdout","data":"Pruned 2 orphan message embedding(s).\n"}`, `{"type":"complete"}`)
+	testCtx := configureRemoteDaemonForTest(t, server.URL)
+	_ = testCtx
+
+	root := &cobra.Command{Use: daemonService}
+	root.SetContext(testCtx)
+	embeddings := &cobra.Command{Use: embeddingsCommandName}
+	prune := &cobra.Command{
+		Use:  "prune",
+		RunE: runEmbeddingsPruneCommand,
+	}
+	embeddings.AddCommand(prune)
+	root.AddCommand(embeddings)
+
+	var stdout bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetArgs([]string{embeddingsCommandName, "prune"})
+
+	require.NoError(root.Execute(), "embeddings prune")
+	assert.Equal(1, int(requests.Load()), "runner endpoint calls")
+	assert.Equal("Pruned 2 orphan message embedding(s).\n", stdout.String(), "stdout")
+}
+
 func TestEmbeddingsBuildPromptsBeforeDaemonRunner(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
@@ -100,9 +90,11 @@ func TestEmbeddingsBuildPromptsBeforeDaemonRunner(t *testing.T) {
 			"--yes",
 		}, req.Args, "args")
 	}, `{"type":"stderr","data":"Building generation 2\n"}`, `{"type":"complete"}`)
-	configureRemoteDaemonForTest(t, server.URL)
+	testCtx := configureRemoteDaemonForTest(t, server.URL)
+	_ = testCtx
 
 	root := &cobra.Command{Use: daemonService}
+	root.SetContext(testCtx)
 	embeddings := &cobra.Command{Use: embeddingsCommandName}
 	build := newEmbeddingsBuildCmd("build")
 	embeddings.AddCommand(build)
@@ -128,9 +120,11 @@ func TestEmbeddingsResumeUsesDaemonRunner(t *testing.T) {
 	server, requests := newDaemonCLIRunnerTestServer(t, func(req daemonCLIRunTestRequest) {
 		assert.Equal([]string{embeddingsCommandName, "resume", "--backstop"}, req.Args, "args")
 	}, `{"type":"stdout","data":"Scanned: 1, succeeded: 1, failed: 0, truncated: 0\n"}`, `{"type":"complete"}`)
-	configureRemoteDaemonForTest(t, server.URL)
+	testCtx := configureRemoteDaemonForTest(t, server.URL)
+	_ = testCtx
 
 	root := &cobra.Command{Use: daemonService}
+	root.SetContext(testCtx)
 	embeddings := &cobra.Command{Use: embeddingsCommandName}
 	resume := &cobra.Command{
 		Use:  "resume",
@@ -168,9 +162,11 @@ func TestEmbeddingsRetirePromptsBeforeDaemonRunner(t *testing.T) {
 	}, func(req daemonCLIRunTestRequest) {
 		assert.Equal([]string{embeddingsCommandName, "retire", "--force-active", "--yes", "2"}, req.Args, "args")
 	}, `{"type":"stdout","data":"Generation 2 retired.\n"}`, `{"type":"complete"}`)
-	configureRemoteDaemonForTest(t, server.URL)
+	testCtx := configureRemoteDaemonForTest(t, server.URL)
+	_ = testCtx
 
 	root := &cobra.Command{Use: daemonService}
+	root.SetContext(testCtx)
 	embeddings := &cobra.Command{Use: embeddingsCommandName}
 	retire := &cobra.Command{
 		Use:  "retire <generation-id>",
@@ -213,9 +209,11 @@ func TestEmbeddingsActivatePromptsBeforeDaemonRunner(t *testing.T) {
 	}, func(req daemonCLIRunTestRequest) {
 		assert.Equal([]string{embeddingsCommandName, "activate", "--force", "--yes", "3"}, req.Args, "args")
 	}, `{"type":"stdout","data":"Generation 3 activated.\n"}`, `{"type":"complete"}`)
-	configureRemoteDaemonForTest(t, server.URL)
+	testCtx := configureRemoteDaemonForTest(t, server.URL)
+	_ = testCtx
 
 	root := &cobra.Command{Use: daemonService}
+	root.SetContext(testCtx)
 	embeddings := &cobra.Command{Use: embeddingsCommandName}
 	activate := &cobra.Command{
 		Use:  "activate <generation-id>",
@@ -245,6 +243,8 @@ func TestEmbeddingsActivatePromptsBeforeDaemonRunner(t *testing.T) {
 // must leave embedBackstop exactly as the operator set it, so
 // `embeddings resume --backstop` actually runs a backstop pass.
 func TestRunEmbeddingsResume_PreservesBackstopFlag(t *testing.T) {
+	cfg := testConfigValue()
+
 	assert := assert.New(t)
 
 	// Save and restore all three globals so the test is hermetic.
@@ -259,11 +259,14 @@ func TestRunEmbeddingsResume_PreservesBackstopFlag(t *testing.T) {
 	embedBackstop = true
 	oldCfg := cfg
 	cfg = &config.Config{}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 	t.Cleanup(func() { cfg = oldCfg })
 
 	cmd := embeddingsResumeCmd
+	cmd.SetContext(testCtx)
 	oldCtx := cmd.Context()
-	cmd.SetContext(context.Background())
+	cmd.SetContext(testCtx)
 	t.Cleanup(func() { cmd.SetContext(oldCtx) })
 
 	// Errors because vector is not enabled — that's fine; we only assert the
@@ -281,8 +284,8 @@ func TestListEmbeddingGenerationsIncludesActiveAndBuilding(t *testing.T) {
 	db := newEmbeddingMetadataTestDB(t)
 
 	// listEmbeddingGenerations reads only the generation metadata now;
-	// coverage (missing count) is filled separately from the main DB via
-	// fillCoverage, so it is not asserted here.
+	// Coverage is filled separately for the display path, so it is not
+	// asserted here.
 	rows, err := listEmbeddingGenerations(t.Context(), db, sqliteRebind)
 	require.NoError(err)
 	require.Len(rows, 2)
@@ -307,36 +310,20 @@ func TestRunEmbeddingsActivateRefusesMissingWithoutForce(t *testing.T) {
 	// Main DB with one live, unembedded message -> coverage reports
 	// missing=1 for generation 2.
 	seedMainDBWithLiveMessage(t, dataDir)
-	withEmbeddingCommandConfigDataDir(t, dbPath, dataDir)
+	testCtx, _ := withEmbeddingCommandConfigDataDir(t, dbPath, dataDir)
 
 	oldYes := embeddingsActivateYes
 	embeddingsActivateYes = true
 	t.Cleanup(func() { embeddingsActivateYes = oldYes })
 	cmd := embeddingsActivateCmd
 	oldCtx := cmd.Context()
-	cmd.SetContext(context.Background())
+	cmd.SetContext(testCtx)
 	t.Cleanup(func() { cmd.SetContext(oldCtx) })
 	err := runEmbeddingsActivate(cmd, []string{"2"})
 
 	require.Error(err)
 	assert.Contains(err.Error(), "needing embedding")
 	assert.Contains(err.Error(), "msgvault embeddings resume --backstop")
-}
-
-func TestFillCoverageUsesEmbeddingScope(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
-	dataDir := t.TempDir()
-	dbPath := newEmbeddingMetadataTestDBFileAt(t, filepath.Join(dataDir, "vectors.db"))
-	seedMainDBWithScopedCoverageMessages(t, dataDir)
-	withEmbeddingCommandConfigDataDir(t, dbPath, dataDir)
-	cfg.Vector.Embed.Scope.MessageTypes = []string{"sms"}
-
-	row := embeddingGenerationRow{ID: 2}
-	require.NoError(fillCoverage(t.Context(), &row))
-
-	assert.Equal(int64(1), row.LiveCount)
-	assert.Equal(int64(0), row.MissingCount)
 }
 
 // TestRetireEmbeddingGenerationRefusesActiveWithoutForce_PreCheck pins the
@@ -350,7 +337,7 @@ func TestRetireEmbeddingGenerationRefusesActiveWithoutForce_PreCheck(t *testing.
 	require := require.New(t)
 	assert := assert.New(t)
 	dbPath := newEmbeddingMetadataTestDBFile(t)
-	withEmbeddingCommandConfig(t, dbPath)
+	testCtx := withEmbeddingCommandConfig(t, dbPath)
 
 	oldYes := embeddingsRetireYes
 	oldForce := embeddingsRetireForceActive
@@ -363,7 +350,7 @@ func TestRetireEmbeddingGenerationRefusesActiveWithoutForce_PreCheck(t *testing.
 
 	cmd := embeddingsRetireCmd
 	oldCtx := cmd.Context()
-	cmd.SetContext(context.Background())
+	cmd.SetContext(testCtx)
 	t.Cleanup(func() { cmd.SetContext(oldCtx) })
 
 	err := runEmbeddingsRetire(cmd, []string{"1"})
@@ -395,7 +382,7 @@ func newEmbeddingMetadataTestDBFileAt(t *testing.T, path string) string {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, db.Close()) }()
 
-	_, err = db.Exec(`
+	_, err = db.ExecContext(t.Context(), `
 CREATE TABLE index_generations (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	model TEXT NOT NULL,
@@ -412,7 +399,7 @@ CREATE TABLE index_generations (
 	require.NoError(t, err)
 
 	fp := newTestConfigForFingerprint("").Vector.GenerationFingerprint()
-	_, err = db.Exec(`
+	_, err = db.ExecContext(t.Context(), `
 INSERT INTO index_generations
 	(id, model, dimension, fingerprint, started_at, seeded_at, completed_at, activated_at, state, message_count)
 VALUES
@@ -428,11 +415,8 @@ VALUES
 // every generation, so the coverage gate refuses activation.
 func seedMainDBWithLiveMessage(t *testing.T, dataDir string) {
 	t.Helper()
-	s, err := store.Open(filepath.Join(dataDir, "msgvault.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, s.Close()) }()
-	require.NoError(t, s.InitSchema())
-	_, err = s.DB().Exec(`
+	s := testutil.NewSQLiteTestStoreAt(t, filepath.Join(dataDir, "msgvault.db"))
+	_, err := s.DB().ExecContext(t.Context(), `
 INSERT INTO sources (id, source_type, identifier) VALUES (1, 'gmail', 'me@example.com');
 INSERT INTO conversations (id, source_id, conversation_type) VALUES (1, 1, 'email_thread');
 INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, embed_gen) VALUES (1, 1, 1, 'm1', 'email', NULL);
@@ -440,29 +424,10 @@ INSERT INTO messages (id, conversation_id, source_id, source_message_id, message
 	require.NoError(t, err)
 }
 
-func seedMainDBWithScopedCoverageMessages(t *testing.T, dataDir string) {
-	t.Helper()
-	s, err := store.Open(filepath.Join(dataDir, "msgvault.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, s.Close()) }()
-	require.NoError(t, s.InitSchema())
-	_, err = s.DB().Exec(`
-INSERT INTO sources (id, source_type, identifier) VALUES (1, 'gmail', 'me@example.com');
-INSERT INTO conversations (id, source_id, conversation_type) VALUES (1, 1, 'email_thread'), (2, 1, 'sms_thread');
-INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, embed_gen) VALUES
-	(1, 1, 1, 'email-missing', 'email', NULL),
-	(2, 2, 1, 'sms-stamped', 'sms', 2);
-`)
-	require.NoError(t, err)
-}
-
 func seedMainDBWithScopedFullCoverageMessages(t *testing.T, dataDir string) {
 	t.Helper()
-	s, err := store.Open(filepath.Join(dataDir, "msgvault.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, s.Close()) }()
-	require.NoError(t, s.InitSchema())
-	_, err = s.DB().Exec(`
+	s := testutil.NewSQLiteTestStoreAt(t, filepath.Join(dataDir, "msgvault.db"))
+	_, err := s.DB().ExecContext(t.Context(), `
 INSERT INTO sources (id, source_type, identifier) VALUES (1, 'gmail', 'me@example.com');
 INSERT INTO conversations (id, source_id, conversation_type) VALUES (1, 1, 'email_thread'), (2, 1, 'sms_thread');
 INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, embed_gen) VALUES
@@ -472,25 +437,21 @@ INSERT INTO messages (id, conversation_id, source_id, source_message_id, message
 	require.NoError(t, err)
 }
 
-func withEmbeddingCommandConfig(t *testing.T, vecPath string) {
+func withEmbeddingCommandConfig(t *testing.T, vecPath string) context.Context {
 	t.Helper()
-	oldCfg := cfg
 	c := newTestConfigForFingerprint(vecPath)
 	c.Data.DataDir = filepath.Dir(vecPath)
-	cfg = c
-	t.Cleanup(func() { cfg = oldCfg })
+	return testInvocationContext(t.Context(), c, invocationOptions{})
 }
 
 // withEmbeddingCommandConfigDataDir is like withEmbeddingCommandConfig but
 // also sets Data.DataDir so DatabaseDSN() resolves to a real main DB (used
 // by the coverage gate).
-func withEmbeddingCommandConfigDataDir(t *testing.T, vecPath, dataDir string) {
+func withEmbeddingCommandConfigDataDir(t *testing.T, vecPath, dataDir string) (context.Context, *config.Config) {
 	t.Helper()
-	oldCfg := cfg
 	c := newTestConfigForFingerprint(vecPath)
 	c.Data.DataDir = dataDir
-	cfg = c
-	t.Cleanup(func() { cfg = oldCfg })
+	return testInvocationContext(t.Context(), c, invocationOptions{}), c
 }
 
 func newTestConfigForFingerprint(vecPath string) *config.Config {
@@ -519,6 +480,8 @@ func mustGetEmbeddingGeneration(ctx context.Context, t *testing.T, db *sql.DB, g
 }
 
 func TestEmbeddingsBuildForwardsAPIKeyEnvToDaemonRunner(t *testing.T) {
+	cfg := testConfigValue()
+
 	require := require.New(t)
 	assert := assert.New(t)
 	oldFull, oldYes := embedFullRebuild, embedYes
@@ -531,10 +494,11 @@ func TestEmbeddingsBuildForwardsAPIKeyEnvToDaemonRunner(t *testing.T) {
 		assert.Equal([]string{embeddingsCommandName, "build"}, req.Args, "args")
 		assert.Equal("secret-token", req.Env[keyEnv], "caller API key forwarded to subprocess env")
 	}, `{"type":"complete"}`)
-	configureRemoteDaemonForTest(t, server.URL)
+	testCtx := configureRemoteDaemonForTest(t, server.URL, cfg)
 	cfg.Vector.Embeddings.APIKeyEnv = keyEnv
 
 	root := &cobra.Command{Use: daemonService}
+	root.SetContext(testCtx)
 	embeddings := &cobra.Command{Use: embeddingsCommandName}
 	build := &cobra.Command{
 		Use:  "build",
@@ -549,13 +513,17 @@ func TestEmbeddingsBuildForwardsAPIKeyEnvToDaemonRunner(t *testing.T) {
 }
 
 func TestEmbeddingsForwardEnvSkipsUnsetKey(t *testing.T) {
+	cfg := testConfigValue()
+
 	assert := assert.New(t)
 	savedCfg := cfg
 	t.Cleanup(func() { cfg = savedCfg })
 	cfg = &config.Config{}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 
-	assert.Nil(embeddingsForwardEnv(), "no api_key_env configured")
+	assert.Nil(embeddingsForwardEnv(invocationFromContext(testCtx)), "no api_key_env configured")
 
 	cfg.Vector.Embeddings.APIKeyEnv = "MSGVAULT_TEST_EMBED_KEY_UNSET"
-	assert.Nil(embeddingsForwardEnv(), "configured env var not set in caller environment")
+	assert.Nil(embeddingsForwardEnv(invocationFromContext(testCtx)), "configured env var not set in caller environment")
 }

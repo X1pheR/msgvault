@@ -10,8 +10,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/msgvault/internal/apiprotocol"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/search"
+	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/pkg/client/generated"
 )
 
@@ -47,7 +49,7 @@ func TestEngineListMessagesPreservesDeletedAt(t *testing.T) {
 	store := newTestStore(srv, "")
 	engine := NewEngineAdapter(store)
 
-	msgs, err := engine.ListMessages(context.Background(), query.MessageFilter{})
+	msgs, err := engine.ListMessages(t.Context(), query.MessageFilter{})
 	require.NoError(err, "ListMessages()")
 	require.Len(msgs, 1)
 	assert.Equal(t, int64(42), msgs[0].SourceID, "SourceID")
@@ -55,13 +57,230 @@ func TestEngineListMessagesPreservesDeletedAt(t *testing.T) {
 	assert.Equal(t, deletedAt, msgs[0].DeletedAt.UTC().Format(time.RFC3339), "DeletedAt")
 }
 
+func TestEngineSemanticSearchUsesHybridEndpointAndReturnsRankedSummaries(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	accountID := int64(7)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal("/api/v1/search", r.URL.Path)
+		assert.Equal("hybrid", r.URL.Query().Get("mode"))
+		assert.Empty(r.URL.Query().Get("account"))
+		assert.Equal("7", r.URL.Query().Get("source_id"))
+		assert.Equal("agent@example.test", r.URL.Query().Get("sender"))
+		assert.Equal("email", r.URL.Query().Get("message_type"))
+		assert.Equal("true", r.URL.Query().Get("attachments_only"))
+		assert.Equal("25", r.URL.Query().Get("page_size"))
+		assert.Equal("5", r.URL.Query().Get("offset"))
+		assert.Equal("find realtor invoice", r.URL.Query().Get("q"))
+		writeJSONResponse(t, w, map[string]any{
+			"query":          "find realtor invoice",
+			"mode":           "hybrid",
+			"returned":       1,
+			"pool_saturated": false,
+			"has_more":       true,
+			"took_ms":        4,
+			"generation": map[string]any{
+				"id": 9, "model": "test-model", "dimension": 4,
+				"fingerprint": "test:4", "state": "active",
+			},
+			"results": []map[string]any{{
+				"id": 42, "source_id": 7, "source_message_id": "msg-42",
+				"conversation_id": 3, "subject": "Annual realtor statement",
+				"from": "Agent <agent@example.test>", "from_email": "agent@example.test",
+				"from_name": "Agent", "to": []string{"archive@example.test"},
+				"sent_at": "2025-02-03T04:05:06Z", "snippet": "Your annual statement",
+				"labels": []string{"INBOX"}, "has_attachments": true,
+				"size_bytes": 2048, "message_type": "email",
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	engine := NewEngineAdapter(newTestStore(srv, ""))
+	result, err := engine.SearchSemanticMessages(t.Context(), query.SemanticMessageSearchRequest{
+		Query: "find realtor invoice",
+		Filter: query.MessageFilter{
+			SourceID:            &accountID,
+			Sender:              "agent@example.test",
+			MessageType:         "email",
+			WithAttachmentsOnly: true,
+		},
+		Limit: 25, Offset: 5,
+	})
+	require.NoError(err)
+	assert.True(result.HasMore)
+	require.Len(result.Messages, 1)
+	message := result.Messages[0]
+	assert.Equal(int64(42), message.ID)
+	assert.Equal(int64(7), message.SourceID)
+	assert.Equal("agent@example.test", message.FromEmail)
+	assert.Equal("Agent", message.FromName)
+	assert.True(message.HasAttachments)
+	assert.Equal(int64(2048), message.SizeEstimate)
+}
+
+func TestEngineSemanticSearchPreservesConversationScope(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	conversationID := int64(9)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal("/api/v1/search", r.URL.Path)
+		assert.Equal("hybrid", r.URL.Query().Get("mode"))
+		assert.Equal("9", r.URL.Query().Get("conversation_id"))
+		writeJSONResponse(t, w, map[string]any{
+			"query": "find invoice", "mode": "hybrid", "returned": 0,
+			"pool_saturated": false, "has_more": false, "took_ms": 1,
+			"generation": map[string]any{
+				"id": 9, "model": "test-model", "dimension": 4,
+				"fingerprint": "test:4", "state": "active",
+			},
+			"results": []any{},
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	engine := NewEngineAdapter(newTestStore(srv, ""))
+	result, err := engine.SearchSemanticMessages(t.Context(), query.SemanticMessageSearchRequest{
+		Query:  "find invoice",
+		Filter: query.MessageFilter{ConversationID: &conversationID},
+	})
+
+	require.NoError(err)
+	assert.Empty(result.Messages)
+}
+
+func TestEngineSemanticSearchRejectsScopesItCannotPreserve(t *testing.T) {
+	tests := []struct {
+		name    string
+		filter  query.MessageFilter
+		wantErr string
+	}{
+		{
+			name:    "multi-source scope",
+			filter:  query.MessageFilter{SourceIDs: []int64{1, 2}},
+			wantErr: "does not support multi-account",
+		},
+		{
+			name:    "display-name scope",
+			filter:  query.MessageFilter{SenderName: "Test Sender"},
+			wantErr: "cannot preserve",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			engine := &Engine{}
+			_, err := engine.SearchSemanticMessages(t.Context(), query.SemanticMessageSearchRequest{
+				Query: "find invoice", Filter: tt.filter,
+			})
+			require.Error(t, err)
+			assert.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestEngineSemanticSearchQuotesInvalidOperatorsForDaemon(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	var requests int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		assert.Equal("email", r.URL.Query().Get("message_type"))
+		assert.Equal(`"before:not-a-date message_type:sms invoice"`, r.URL.Query().Get("q"))
+		assert.NoError(search.Parse(r.URL.Query().Get("q")).Err())
+		writeJSONResponse(t, w, map[string]any{
+			"query": "before:not-a-date message_type:sms invoice", "mode": "hybrid", "returned": 0,
+			"pool_saturated": false, "has_more": false, "took_ms": 1,
+			"generation": map[string]any{
+				"id": 9, "model": "test-model", "dimension": 4,
+				"fingerprint": "test:4", "state": "active",
+			},
+			"results": []any{},
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	engine := NewEngineAdapter(newTestStore(srv, ""))
+	result, err := engine.SearchSemanticMessages(t.Context(), query.SemanticMessageSearchRequest{
+		Query:  "before:not-a-date message_type:sms invoice",
+		Filter: query.MessageFilter{MessageType: "email"},
+	})
+	require.NoError(err)
+	assert.Empty(result.Messages)
+	assert.Equal(1, requests)
+}
+
+func TestEngineSemanticSearchIntersectsQueryAndViewMessageTypes(t *testing.T) {
+	tests := []struct {
+		name         string
+		query        string
+		wantRequests int
+		wantQuery    string
+	}{
+		{name: "matching scope", query: "message_type:email invoice", wantRequests: 1, wantQuery: "invoice"},
+		{name: "disjoint scope", query: "message_type:sms invoice", wantRequests: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests int
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				assert.Equal(t, "email", r.URL.Query().Get("message_type"))
+				assert.Equal(t, tt.wantQuery, r.URL.Query().Get("q"))
+				writeJSONResponse(t, w, map[string]any{
+					"query": tt.wantQuery, "mode": "hybrid", "returned": 0,
+					"pool_saturated": false, "has_more": false, "took_ms": 1,
+					"generation": map[string]any{
+						"id": 9, "model": "test-model", "dimension": 4,
+						"fingerprint": "test:4", "state": "active",
+					},
+					"results": []any{},
+				})
+			}))
+			t.Cleanup(srv.Close)
+
+			engine := NewEngineAdapter(newTestStore(srv, ""))
+			result, err := engine.SearchSemanticMessages(t.Context(), query.SemanticMessageSearchRequest{
+				Query:  tt.query,
+				Filter: query.MessageFilter{MessageType: "email"},
+			})
+			require.NoError(t, err)
+			assert.Empty(t, result.Messages)
+			assert.Equal(t, tt.wantRequests, requests)
+		})
+	}
+}
+
+func TestEngineSemanticSearchRejectsMessageTypeWithoutFreeText(t *testing.T) {
+	var requests int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		http.Error(w, "unexpected request", http.StatusBadRequest)
+	}))
+	t.Cleanup(srv.Close)
+
+	engine := NewEngineAdapter(newTestStore(srv, ""))
+	_, err := engine.SearchSemanticMessages(t.Context(), query.SemanticMessageSearchRequest{
+		Query:  "message_type:email",
+		Filter: query.MessageFilter{MessageType: "email"},
+	})
+
+	require.ErrorContains(t, err, "semantic search requires free text")
+	assert.Zero(t, requests)
+}
+
 func TestEngineListMessagesUsesGeneratedClientAdapter(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
 
 	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/health" {
+			writeJSONResponse(t, w, map[string]any{"status": "ok", "api_schema_version": "2.14.0"})
+			return
+		}
 		assert.Equal("/api/v1/messages/filter", r.URL.Path, "path")
 		assert.Equal("alice@example.com", r.URL.Query().Get("sender"), "sender")
+		assert.Equal("<dev_1@example.test>", r.URL.Query().Get("list_id"), "list_id")
 		assert.Equal("sms", r.URL.Query().Get("message_type"), "message_type")
 		assert.Equal("true", r.URL.Query().Get("hide_deleted"), "hide_deleted")
 		assert.Equal("25", r.URL.Query().Get("limit"), "limit")
@@ -99,9 +318,10 @@ func TestEngineListMessagesUsesGeneratedClientAdapter(t *testing.T) {
 	engine := NewEngineAdapter(store)
 
 	msgs, err := engine.ListMessages(
-		context.Background(),
+		t.Context(),
 		query.MessageFilter{
 			Sender:                "alice@example.com",
+			ListID:                "<dev_1@example.test>",
 			MessageType:           "sms",
 			HideDeletedFromSource: true,
 			Pagination:            query.Pagination{Limit: 25},
@@ -128,6 +348,7 @@ func TestEngineListAccountsUsesSourceBackedCLIAccounts(t *testing.T) {
 
 	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal("/api/v1/cli/accounts", r.URL.Path, "path")
+		assert.Equal("true", r.Header.Get(apiprotocol.AllowPendingCountsHeader), "allow pending counts")
 		writeJSONResponse(t, w, map[string]any{
 			"accounts": []map[string]any{
 				{
@@ -142,7 +363,7 @@ func TestEngineListAccountsUsesSourceBackedCLIAccounts(t *testing.T) {
 	})
 
 	engine := NewEngineAdapter(store)
-	accounts, err := engine.ListAccounts(context.Background())
+	accounts, err := engine.ListAccounts(t.Context())
 	require.NoError(err, "ListAccounts")
 	require.Len(accounts, 1, "accounts")
 	assert.Equal(int64(42), accounts[0].ID)
@@ -191,6 +412,7 @@ func TestEngineTextMethodsUseGeneratedClientAdapter(t *testing.T) {
 			})
 		case "/api/v1/text/conversations/77/messages":
 			assert.Equal("10", r.URL.Query().Get("limit"), "limit")
+			assert.Equal("hiddenneedle", r.URL.Query().Get("search_query"), "search_query")
 			writeJSONResponse(t, w, textMessagesResponseJSON("timeline body"))
 		case "/api/v1/text/search":
 			assert.Equal("dinner", r.URL.Query().Get("q"), "q")
@@ -216,7 +438,7 @@ func TestEngineTextMethodsUseGeneratedClientAdapter(t *testing.T) {
 	textEngine, ok := any(engine).(query.TextEngine)
 	require.True(ok, "daemon engine must satisfy TextEngine")
 
-	conversations, err := textEngine.ListConversations(context.Background(), query.TextFilter{
+	conversations, err := textEngine.ListConversations(t.Context(), query.TextFilter{
 		ContactPhone: "+15555550123",
 		SourceType:   "sms",
 		Pagination:   query.Pagination{Limit: 25},
@@ -228,7 +450,7 @@ func TestEngineTextMethodsUseGeneratedClientAdapter(t *testing.T) {
 	assert.Equal("Family", conversations[0].Title)
 	assert.Equal("2024-01-15T10:30:00Z", conversations[0].LastMessageAt.UTC().Format(time.RFC3339))
 
-	aggregates, err := textEngine.TextAggregate(context.Background(), query.TextViewLabels, query.TextAggregateOptions{
+	aggregates, err := textEngine.TextAggregate(t.Context(), query.TextViewLabels, query.TextAggregateOptions{
 		SearchQuery: "family",
 	})
 	require.NoError(err, "TextAggregate")
@@ -236,21 +458,24 @@ func TestEngineTextMethodsUseGeneratedClientAdapter(t *testing.T) {
 	assert.Equal("Friends", aggregates[0].Key)
 	assert.Equal(int64(3), aggregates[0].Count)
 
-	timeline, err := textEngine.ListConversationMessages(context.Background(), 77, query.TextFilter{
-		Pagination: query.Pagination{Limit: 10},
+	timeline, err := textEngine.ListConversationMessages(t.Context(), 77, query.TextFilter{
+		SearchQuery: "hiddenneedle",
+		Pagination:  query.Pagination{Limit: 10},
 	})
 	require.NoError(err, "ListConversationMessages")
 	require.Len(timeline, 1, "timeline")
 	assert.Equal("timeline body", timeline[0].BodyText)
+	assert.Equal(store.baseURL+"/messages/99", timeline[0].WebURL)
 	assert.Equal("Family", timeline[0].ConversationTitle)
 	assert.Equal("+15555550123", timeline[0].FromPhone)
 
-	searchResults, err := textEngine.TextSearch(context.Background(), "dinner", 10, 5)
+	searchResults, err := textEngine.TextSearch(t.Context(), "dinner", nil, 10, 5)
 	require.NoError(err, "TextSearch")
 	require.Len(searchResults, 1, "searchResults")
 	assert.Equal("search body", searchResults[0].BodyText)
+	assert.Equal(store.baseURL+"/messages/99", searchResults[0].WebURL)
 
-	stats, err := textEngine.GetTextStats(context.Background(), query.TextStatsOptions{SearchQuery: "family"})
+	stats, err := textEngine.GetTextStats(t.Context(), query.TextStatsOptions{SearchQuery: "family"})
 	require.NoError(err, "GetTextStats")
 	require.NotNil(stats, "stats")
 	assert.Equal(int64(3), stats.MessageCount)
@@ -277,7 +502,7 @@ func TestEngineTextAggregatePreservesExplicitYearGranularity(t *testing.T) {
 	textEngine, ok := any(engine).(query.TextEngine)
 	require.True(ok, "daemon engine must satisfy TextEngine")
 
-	rows, err := textEngine.TextAggregate(context.Background(), query.TextViewTime, query.TextAggregateOptions{
+	rows, err := textEngine.TextAggregate(t.Context(), query.TextViewTime, query.TextAggregateOptions{
 		TimeGranularity:    query.TimeYear,
 		TimeGranularitySet: true,
 	})
@@ -327,22 +552,24 @@ func TestEngineGetMessagePreservesGeneratedDetailMetadata(t *testing.T) {
 	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal("/api/v1/messages/42", r.URL.Path, "path")
 		writeJSONResponse(t, w, map[string]any{
-			"id":                42,
-			"source_message_id": "msg-42",
-			"conversation_id":   7,
-			"subject":           "Generated detail",
-			"message_type":      "sms",
-			"from":              "Alice <alice@example.com>",
-			"from_email":        "alice@example.com",
-			"from_name":         "Alice",
-			"to":                []string{"bob@example.com"},
-			"sent_at":           "2024-01-15T10:30:00Z",
-			"deleted_at":        deletedAt,
-			"snippet":           "preview",
-			"labels":            []string{"INBOX"},
-			"has_attachments":   true,
-			"size_bytes":        2048,
-			"body":              "Hello, generated world!",
+			"id":                  42,
+			"source_message_id":   "msg-42",
+			"conversation_id":     7,
+			"subject":             "Generated detail",
+			"conversation_title":  "Team chat",
+			"message_type":        "sms",
+			"from":                "Alice <alice@example.com>",
+			"from_email":          "alice@example.com",
+			"from_name":           "Alice",
+			"to":                  []string{"bob@example.com"},
+			"sent_at":             "2024-01-15T10:30:00Z",
+			"deleted_at":          deletedAt,
+			"snippet":             "preview",
+			"labels":              []string{"INBOX"},
+			"has_attachments":     true,
+			"size_bytes":          2048,
+			"body":                "Hello, generated world!",
+			"hidden_text_present": true,
 			"attachments": []map[string]any{{
 				"id":           52,
 				"filename":     "doc.pdf",
@@ -356,11 +583,14 @@ func TestEngineGetMessagePreservesGeneratedDetailMetadata(t *testing.T) {
 
 	engine := NewEngineAdapter(store)
 
-	msg, err := engine.GetMessage(context.Background(), 42)
+	msg, err := engine.GetMessage(t.Context(), 42)
 	require.NoError(err, "GetMessage")
 	require.NotNil(msg, "GetMessage returned nil")
 	assert.Equal("msg-42", msg.SourceMessageID, "SourceMessageID")
+	assert.Equal("Team chat", msg.ConversationTitle, "ConversationTitle")
+	assert.Equal(store.baseURL+"/messages/42", msg.WebURL)
 	assert.Equal("sms", msg.MessageType, "MessageType")
+	assert.True(msg.HiddenTextPresent)
 	require.NotNil(msg.DeletedAt, "DeletedAt")
 	assert.Equal(deletedAt, msg.DeletedAt.UTC().Format(time.RFC3339), "DeletedAt")
 	assert.True(msg.HasAttachments, "HasAttachments")
@@ -387,7 +617,7 @@ func TestEngineGetMessageRendersLargeIDInPath(t *testing.T) {
 
 	engine := NewEngineAdapter(store)
 
-	msg, err := engine.GetMessage(context.Background(), 24489626)
+	msg, err := engine.GetMessage(t.Context(), 24489626)
 	require.NoError(err, "GetMessage")
 	require.NotNil(msg, "GetMessage returned nil")
 	assert.Equal("Large ID detail", msg.Subject, "Subject")
@@ -421,7 +651,7 @@ func TestEngineGetMessageUsesPerCallContext(t *testing.T) {
 		}
 	})
 
-	rootCtx, cancelRoot := context.WithCancel(context.Background())
+	rootCtx, cancelRoot := context.WithCancel(t.Context())
 	t.Cleanup(cancelRoot)
 	store, err := New(Config{
 		URL:           srv.URL,
@@ -432,7 +662,7 @@ func TestEngineGetMessageUsesPerCallContext(t *testing.T) {
 	require.NoError(err, "New")
 	engine := NewEngineAdapter(store)
 
-	callCtx, cancelCall := context.WithCancel(context.Background())
+	callCtx, cancelCall := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
 		_, err := engine.GetMessage(callCtx, 42)
@@ -490,7 +720,7 @@ func TestEngineGetMessageUsesClientRootContext(t *testing.T) {
 		}
 	})
 
-	rootCtx, cancelRoot := context.WithCancel(context.Background())
+	rootCtx, cancelRoot := context.WithCancel(t.Context())
 	t.Cleanup(cancelRoot)
 	store, err := New(Config{
 		URL:           srv.URL,
@@ -504,7 +734,7 @@ func TestEngineGetMessageUsesClientRootContext(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := engine.GetMessage(context.Background(), 42)
+		_, err := engine.GetMessage(t.Context(), 42)
 		done <- err
 	}()
 
@@ -537,7 +767,7 @@ func TestEngineGetMessagePreservesNotFoundSemantics(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	engine := NewEngineAdapter(newTestStore(srv, ""))
-	msg, err := engine.GetMessage(context.Background(), 999)
+	msg, err := engine.GetMessage(t.Context(), 999)
 
 	require.NoError(t, err)
 	assert.Nil(t, msg)
@@ -568,31 +798,12 @@ func TestEngineGetMessagePreservesPhoneOnlyGeneratedSender(t *testing.T) {
 
 	engine := NewEngineAdapter(store)
 
-	msg, err := engine.GetMessage(context.Background(), 42)
+	msg, err := engine.GetMessage(t.Context(), 42)
 	require.NoError(err, "GetMessage")
 	require.NotNil(msg, "GetMessage returned nil")
 	require.Len(msg.From, 1, "len(From)")
 	assert.Equal("+15555550123", msg.From[0].Email, "From[0].Email")
 	assert.Equal("Alice", msg.From[0].Name, "From[0].Name")
-}
-
-func TestEngineGetMessageRawUsesGeneratedCLIEndpoint(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
-	raw := []byte("From: alice@example.com\r\nSubject: Raw\r\n\r\nBody")
-
-	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal("/api/v1/cli/message/raw", r.URL.Path, "path")
-		assert.Equal("42", r.URL.Query().Get("id"), "id")
-		w.Header().Set("Content-Type", "message/rfc822")
-		_, _ = w.Write(raw)
-	})
-
-	engine := NewEngineAdapter(store)
-
-	got, err := engine.GetMessageRaw(context.Background(), 42)
-	require.NoError(err, "GetMessageRaw")
-	assert.Equal(raw, got, "raw")
 }
 
 func TestEngineGetAttachmentUsesGeneratedClientAdapter(t *testing.T) {
@@ -612,7 +823,7 @@ func TestEngineGetAttachmentUsesGeneratedClientAdapter(t *testing.T) {
 
 	engine := NewEngineAdapter(store)
 
-	att, err := engine.GetAttachment(context.Background(), 42)
+	att, err := engine.GetAttachment(t.Context(), 42)
 	require.NoError(err, "GetAttachment")
 	require.NotNil(att, "attachment")
 	assert.Equal(int64(42), att.ID, "ID")
@@ -622,65 +833,208 @@ func TestEngineGetAttachmentUsesGeneratedClientAdapter(t *testing.T) {
 	assert.Equal("hash-42", att.ContentHash, "ContentHash")
 }
 
-func TestEngineGetGmailIDsByFilterUsesAuthoritativeEndpoint(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal("/api/v1/messages/gmail-ids", r.URL.Path, "path")
-		assert.Equal("alice@example.com", r.URL.Query().Get("sender"), "sender")
-		assert.Empty(r.URL.Query().Get("offset"), "offset must not be client-paginated")
-		assert.Equal("10", r.URL.Query().Get("limit"), "limit remains a staging safety cap")
-		assert.Empty(r.URL.Query().Get("sort"), "sort must not affect ID enumeration")
-		assert.Empty(r.URL.Query().Get("direction"), "direction must not affect ID enumeration")
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"gmail_ids": []string{"gm-1", "gm-2", "gm-3"},
-		})
-	}))
-	defer srv.Close()
-
-	store := newTestStore(srv, "")
-	engine := NewEngineAdapter(store)
-
-	ids, err := engine.GetGmailIDsByFilter(
-		context.Background(),
-		query.MessageFilter{
-			Sender:     "alice@example.com",
-			Pagination: query.Pagination{Offset: 50, Limit: 10},
-			Sorting:    query.MessageSorting{Field: query.MessageSortBySubject, Direction: query.SortAsc},
-		},
-	)
-	require.NoError(err, "GetGmailIDsByFilter")
-
-	assert.Equal([]string{"gm-1", "gm-2", "gm-3"}, ids)
-}
-
-func TestEngineGetGmailIDsByFilterUsesGeneratedClientAdapter(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
-
+func TestEngineGetDeletionTargetsByFilterPreservesSource(t *testing.T) {
 	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal("/api/v1/messages/gmail-ids", r.URL.Path, "path")
-		assert.Equal("alice@example.com", r.URL.Query().Get("sender"), "sender")
-		assert.Equal("sms", r.URL.Query().Get("message_type"), "message_type")
-		assert.Equal("true", r.URL.Query().Get("hide_deleted"), "hide_deleted")
+		if r.URL.Path == "/api/v1/health" {
+			writeJSONResponse(t, w, map[string]any{"status": "ok", "api_schema_version": "2.14.0"})
+			return
+		}
+		assert.Equal(t, "<dev_1@example.test>", r.URL.Query().Get("list_id"), "list_id")
 		writeJSONResponse(t, w, map[string]any{
-			"gmail_ids": []string{"gm-1", "gm-2"},
+			"gmail_ids": []string{"shared-id"},
+			"targets": []map[string]any{{
+				"message_id": 7, "source_id": 42, "source_type": "gmail",
+				"source_identifier": "account@example.invalid", "source_message_id": "shared-id",
+			}},
 		})
 	})
+	targets, err := NewEngineAdapter(store).GetDeletionTargetsByFilter(t.Context(), query.MessageFilter{
+		ListID: "<dev_1@example.test>",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []query.DeletionTarget{{
+		MessageID: 7, SourceID: 42, SourceType: "gmail",
+		SourceIdentifier: "account@example.invalid", SourceMessageID: "shared-id",
+	}}, targets)
+}
 
-	engine := NewEngineAdapter(store)
+func TestEngineGetDeletionTargetsByFilterForwardsSourceIDs(t *testing.T) {
+	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, []string{"7", "8"}, r.URL.Query()["source_ids"])
+		assert.Empty(t, r.URL.Query().Get("source_id"))
+		writeJSONResponse(t, w, map[string]any{
+			"gmail_ids":          []string{"shared-id"},
+			"applied_source_ids": []int64{8, 7},
+			"targets": []map[string]any{{
+				"message_id": 7, "source_id": 8, "source_type": "gmail",
+				"source_identifier": "account@example.invalid", "source_message_id": "shared-id",
+			}},
+		})
+	})
+	targets, err := NewEngineAdapter(store).GetDeletionTargetsByFilter(t.Context(), query.MessageFilter{
+		SourceIDs: []int64{7, 8},
+	})
+	require.NoError(t, err)
+	require.Len(t, targets, 1)
+	assert.Equal(t, int64(8), targets[0].SourceID)
+}
 
-	ids, err := engine.GetGmailIDsByFilter(
-		context.Background(),
-		query.MessageFilter{
-			Sender:                "alice@example.com",
-			MessageType:           "sms",
-			HideDeletedFromSource: true,
-		},
+func TestEngineGetDeletionTargetsBySearchUsesVersionedExactScope(t *testing.T) {
+	var targetRequests int
+	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/health":
+			writeJSONResponse(t, w, map[string]any{"status": "ok", "api_schema_version": "2.16.0"})
+		case "/api/v1/messages/gmail-ids":
+			targetRequests++
+			assert.Equal(t, "invoice", r.URL.Query().Get("q"))
+			assert.Equal(t, "deep", r.URL.Query().Get("search_mode"))
+			assert.Equal(t, "alice@example.com", r.URL.Query().Get("sender"))
+			writeJSONResponse(t, w, map[string]any{
+				"gmail_ids": []string{"gm-1"}, "search_query": "invoice", "search_mode": "deep",
+				"targets": []map[string]any{{
+					"message_id": 1, "source_id": 7, "source_type": "gmail",
+					"source_identifier": "account@example.invalid", "source_message_id": "gm-1",
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	targets, err := NewEngineAdapter(store).GetDeletionTargetsBySearch(t.Context(), search.Parse("invoice"), query.MessageFilter{
+		Sender: "alice@example.com",
+	}, query.DeletionSearchDeep)
+	require.NoError(t, err)
+	assert.Equal(t, 1, targetRequests)
+	assert.Equal(t, []query.DeletionTarget{{
+		MessageID: 1, SourceID: 7, SourceType: "gmail",
+		SourceIdentifier: "account@example.invalid", SourceMessageID: "gm-1",
+	}}, targets)
+}
+
+func TestEngineGetDeletionTargetsBySearchBoundedForwardsMaxResults(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	var targetRequests int
+	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/messages/gmail-ids":
+			targetRequests++
+			assertions.Equal("100001", r.URL.Query().Get("max_results"))
+			writeJSONResponse(t, w, map[string]any{
+				"gmail_ids": []string{"gm-1"}, "search_query": "bodyneedle",
+				"search_mode": "fast", "matched_count": 2,
+				"targets": []map[string]any{{
+					"message_id": 1, "source_id": 7, "source_type": "gmail",
+					"source_identifier": "account@example.test", "source_message_id": "gm-1",
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	_, matched, err := NewEngineAdapter(store).GetDeletionTargetsBySearchBounded(
+		t.Context(), search.Parse("bodyneedle"), query.MessageFilter{},
+		query.DeletionSearchFast, query.MaxDeletionTargetSearchResults,
 	)
-	require.NoError(err, "GetGmailIDsByFilter")
-	assert.Equal([]string{"gm-1", "gm-2"}, ids)
+	requirements.NoError(err)
+	assertions.Equal(2, matched)
+	assertions.Equal(1, targetRequests)
+}
+
+func TestEngineGetDeletionTargetsByAggregateSearchForwardsDisplayedRow(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/health":
+			writeJSONResponse(t, w, map[string]any{"status": "ok", "api_schema_version": "2.16.0"})
+		case "/api/v1/messages/gmail-ids":
+			assertions.Equal("invoice", r.URL.Query().Get("q"))
+			assertions.Equal("aggregate", r.URL.Query().Get("search_mode"))
+			assertions.Equal("senders", r.URL.Query().Get("view_type"))
+			assertions.Equal("alice@example.com", r.URL.Query().Get("aggregate_key"))
+			writeJSONResponse(t, w, map[string]any{
+				"gmail_ids": []string{"gm-1"}, "search_query": "invoice", "search_mode": "aggregate",
+				"targets": []map[string]any{{
+					"message_id": 1, "source_id": 7, "source_type": "gmail",
+					"source_identifier": "account@example.invalid", "source_message_id": "gm-1",
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	targets, err := NewEngineAdapter(store).GetDeletionTargetsByAggregateSearch(
+		t.Context(), "invoice", query.MessageFilter{Sender: "alice@example.com"},
+		query.ViewSenders, "alice@example.com")
+	requirements.NoError(err)
+	assertions.Equal([]query.DeletionTarget{{
+		MessageID: 1, SourceID: 7, SourceType: "gmail",
+		SourceIdentifier: "account@example.invalid", SourceMessageID: "gm-1",
+	}}, targets)
+}
+
+func TestEngineGetDeletionTargetsBySearchTreatsCanonicalEmptyAsFilter(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	var healthRequests, targetRequests int
+	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/health":
+			healthRequests++
+			writeJSONResponse(t, w, map[string]any{"status": "ok", "api_schema_version": "2.13.0"})
+		case "/api/v1/messages/gmail-ids":
+			targetRequests++
+			assertions.Empty(r.URL.Query().Get("q"))
+			assertions.Empty(r.URL.Query().Get("search_mode"))
+			writeJSONResponse(t, w, map[string]any{
+				"gmail_ids": []string{"gm-1"},
+				"targets": []map[string]any{{
+					"message_id": 1, "source_id": 7, "source_type": "gmail",
+					"source_identifier": "account@example.invalid", "source_message_id": "gm-1",
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	targets, err := NewEngineAdapter(store).GetDeletionTargetsBySearch(
+		t.Context(), search.Parse("subject:"), query.MessageFilter{Sender: "alice@example.com"},
+		query.DeletionSearchDeep)
+
+	requirements.NoError(err)
+	assertions.Zero(healthRequests)
+	assertions.Equal(1, targetRequests)
+	assertions.Equal([]query.DeletionTarget{{
+		MessageID: 1, SourceID: 7, SourceType: "gmail",
+		SourceIdentifier: "account@example.invalid", SourceMessageID: "gm-1",
+	}}, targets)
+}
+
+func TestEngineDeletionSearchExplicitEmptySourceIDsSkipsHTTP(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	called := false
+	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, _ *http.Request) {
+		called = true
+		http.Error(w, "unexpected request", http.StatusInternalServerError)
+	})
+	engine := NewEngineAdapter(store)
+	filter := query.MessageFilter{SourceIDs: []int64{}}
+
+	searchTargets, err := engine.GetDeletionTargetsBySearch(t.Context(), search.Parse("invoice"), filter, query.DeletionSearchDeep)
+	requirements.NoError(err)
+	assertions.Empty(searchTargets)
+
+	aggregateTargets, err := engine.GetDeletionTargetsByAggregateSearch(t.Context(), "invoice", filter, query.ViewSenders, "alice@example.com")
+	requirements.NoError(err)
+	assertions.Empty(aggregateTargets)
+	assertions.False(called, "explicit empty source scope must skip deletion HTTP requests")
 }
 
 func TestEngineSearchByDomainsUsesGeneratedClientAdapter(t *testing.T) {
@@ -694,13 +1048,14 @@ func TestEngineSearchByDomainsUsesGeneratedClientAdapter(t *testing.T) {
 		assert.Equal("example.com,test.org", r.URL.Query().Get("domains"), "domains")
 		assert.Equal(after.Format(time.RFC3339), r.URL.Query().Get("after"), "after")
 		assert.Equal(before.Format(time.RFC3339), r.URL.Query().Get("before"), "before")
-		assert.Equal("25", r.URL.Query().Get("limit"), "limit")
+		assert.Equal("1", r.URL.Query().Get("limit"), "limit")
 		assert.Equal("50", r.URL.Query().Get("offset"), "offset")
+		assert.Equal([]string{"4", "7"}, r.URL.Query()["source_ids"], "source scope")
 		writeJSONResponse(t, w, map[string]any{
 			"count":    1,
-			"has_more": false,
+			"has_more": true,
 			"offset":   50,
-			"limit":    25,
+			"limit":    1,
 			"messages": []map[string]any{
 				{
 					"id":              84,
@@ -720,17 +1075,19 @@ func TestEngineSearchByDomainsUsesGeneratedClientAdapter(t *testing.T) {
 	engine := NewEngineAdapter(store)
 
 	results, err := engine.SearchByDomains(
-		context.Background(),
+		t.Context(),
 		[]string{"example.com", "test.org"},
 		&after,
 		&before,
-		25,
+		1,
 		50,
+		[]int64{4, 7},
 	)
 	require.NoError(err, "SearchByDomains")
-	require.Len(results, 1, "results")
-	assert.Equal(int64(84), results[0].ID, "ID")
-	assert.Equal("alice@example.com", results[0].FromEmail, "FromEmail")
+	require.Len(results.Messages, 1, "results")
+	assert.Equal(int64(84), results.Messages[0].ID, "ID")
+	assert.Equal("alice@example.com", results.Messages[0].FromEmail, "FromEmail")
+	assert.True(results.HasMore, "daemon has_more survives the adapter")
 }
 
 func TestEngineTimeFiltersPreserveUTCNanoseconds(t *testing.T) {
@@ -764,11 +1121,11 @@ func TestEngineTimeFiltersPreserveUTCNanoseconds(t *testing.T) {
 	})
 	engine := NewEngineAdapter(store)
 
-	_, err := engine.Aggregate(context.Background(), query.ViewSenders, query.AggregateOptions{
+	_, err := engine.Aggregate(t.Context(), query.ViewSenders, query.AggregateOptions{
 		After: &after, Before: &before,
 	})
 	require.NoError(err)
-	_, err = engine.SearchByDomains(context.Background(), []string{"example.com"}, &after, &before, 10, 0)
+	_, err = engine.SearchByDomains(t.Context(), []string{"example.com"}, &after, &before, 10, 0, nil)
 	require.NoError(err)
 	assert.True(seen["/api/v1/aggregates"])
 	assert.True(seen["/api/v1/search/domains"])
@@ -816,7 +1173,7 @@ func TestFindSimilarMessagesUsesGeneratedClientAdapter(t *testing.T) {
 		})
 	})
 
-	resp, err := store.FindSimilarMessages(context.Background(), SimilarSearchRequest{
+	resp, err := store.FindSimilarMessages(t.Context(), SimilarSearchRequest{
 		MessageID:     42,
 		Limit:         25,
 		Account:       "alice@example.com",
@@ -861,7 +1218,7 @@ func TestEngineAggregateUsesGeneratedClientAdapter(t *testing.T) {
 
 	engine := NewEngineAdapter(store)
 
-	rows, err := engine.Aggregate(context.Background(), query.ViewSenders, query.AggregateOptions{
+	rows, err := engine.Aggregate(t.Context(), query.ViewSenders, query.AggregateOptions{
 		SourceID:      &sourceID,
 		SortField:     query.SortByName,
 		SortDirection: query.SortAsc,
@@ -874,14 +1231,40 @@ func TestEngineAggregateUsesGeneratedClientAdapter(t *testing.T) {
 	assert.Equal(int64(11), rows[0].AttachmentSize)
 }
 
+// TestEngineAggregatePreservesListsViewAcrossDaemonBoundary catches a missing
+// ViewLists mapping that silently turns remote list aggregation into senders.
+func TestEngineAggregatePreservesListsViewAcrossDaemonBoundary(t *testing.T) {
+	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/health" {
+			writeJSONResponse(t, w, map[string]any{"status": "ok", "api_schema_version": "2.14.0"})
+			return
+		}
+		assert.Equal(t, "/api/v1/aggregates", r.URL.Path)
+		assert.Equal(t, "lists", r.URL.Query().Get("view_type"))
+		writeJSONResponse(t, w, map[string]any{
+			"view_type": "lists",
+			"rows":      []map[string]any{},
+		})
+	})
+
+	_, err := NewEngineAdapter(store).Aggregate(
+		t.Context(), query.ViewLists, query.DefaultAggregateOptions())
+	require.NoError(t, err)
+}
+
 func TestEngineSubAggregateUsesGeneratedClientAdapter(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
 
 	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/health" {
+			writeJSONResponse(t, w, map[string]any{"status": "ok", "api_schema_version": "2.14.0"})
+			return
+		}
 		assert.Equal("/api/v1/aggregates/sub", r.URL.Path, "path")
 		assert.Equal("labels", r.URL.Query().Get("view_type"), "view_type")
 		assert.Equal("alice@example.com", r.URL.Query().Get("sender"), "sender")
+		assert.Equal("<dev_1@example.test>", r.URL.Query().Get("list_id"), "list_id")
 		assert.Equal("count", r.URL.Query().Get("sort"), "sort")
 		assert.Equal("desc", r.URL.Query().Get("direction"), "direction")
 		assert.Equal("10", r.URL.Query().Get("limit"), "limit")
@@ -902,8 +1285,8 @@ func TestEngineSubAggregateUsesGeneratedClientAdapter(t *testing.T) {
 	engine := NewEngineAdapter(store)
 
 	rows, err := engine.SubAggregate(
-		context.Background(),
-		query.MessageFilter{Sender: "alice@example.com"},
+		t.Context(),
+		query.MessageFilter{Sender: "alice@example.com", ListID: "<dev_1@example.test>"},
 		query.ViewLabels,
 		query.AggregateOptions{
 			SortField:       query.SortByCount,
@@ -925,6 +1308,10 @@ func TestEngineGetTotalStatsUsesGeneratedClientAdapter(t *testing.T) {
 	sourceID := int64(7)
 
 	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/health" {
+			writeJSONResponse(t, w, map[string]any{"status": "ok", "api_schema_version": "2.16.0"})
+			return
+		}
 		assert.Equal("/api/v1/stats/total", r.URL.Path, "path")
 		assert.Equal("7", r.URL.Query().Get("source_id"), "source_id")
 		assert.Equal("true", r.URL.Query().Get("attachments_only"), "attachments_only")
@@ -932,6 +1319,11 @@ func TestEngineGetTotalStatsUsesGeneratedClientAdapter(t *testing.T) {
 		assert.Equal("urgent", r.URL.Query().Get("search_query"), "search_query")
 		assert.Equal("true", r.URL.Query().Get("search_scope"), "search_scope")
 		assert.Equal("labels", r.URL.Query().Get("group_by"), "group_by")
+		assert.Equal("Alice", r.URL.Query().Get("sender_name"), "sender_name")
+		assert.Equal("Bob", r.URL.Query().Get("recipient_name"), "recipient_name")
+		assert.Equal("example.com", r.URL.Query().Get("domain"), "domain")
+		assert.Equal("Work", r.URL.Query().Get("label"), "label")
+		assert.Equal("labels", r.URL.Query().Get("empty_targets"), "empty_targets")
 		writeJSONResponse(t, w, map[string]any{
 			"message_count":           5,
 			"active_messages":         4,
@@ -947,7 +1339,14 @@ func TestEngineGetTotalStatsUsesGeneratedClientAdapter(t *testing.T) {
 
 	engine := NewEngineAdapter(store)
 
-	stats, err := engine.GetTotalStats(context.Background(), query.StatsOptions{
+	stats, err := engine.GetTotalStats(t.Context(), query.StatsOptions{
+		Filter: &query.MessageFilter{
+			SenderName:        "Alice",
+			RecipientName:     "Bob",
+			Domain:            "example.com",
+			Label:             "Work",
+			EmptyValueTargets: map[query.ViewType]bool{query.ViewLabels: true},
+		},
 		SourceID:              &sourceID,
 		WithAttachmentsOnly:   true,
 		HideDeletedFromSource: true,
@@ -965,24 +1364,30 @@ func TestEngineGetTotalStatsUsesGeneratedClientAdapter(t *testing.T) {
 }
 
 func TestEngineGetTotalStatsOmitsSearchScopeByDefault(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+
 	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "/api/v1/stats/total", r.URL.Path, "path")
+		assert.Equal("/api/v1/stats/total", r.URL.Path, "path")
 		_, hasSearchScope := r.URL.Query()["search_scope"]
-		assert.False(t, hasSearchScope, "default stats must not opt into search scope")
+		assert.False(hasSearchScope, "default stats must not opt into search scope")
 		writeJSONResponse(t, w, map[string]any{"message_count": 5})
 	})
 
 	engine := NewEngineAdapter(store)
-	stats, err := engine.GetTotalStats(context.Background(), query.StatsOptions{SearchQuery: "urgent"})
-	require.NoError(t, err, "GetTotalStats")
-	require.NotNil(t, stats, "stats")
-	assert.Equal(t, int64(5), stats.MessageCount)
+	stats, err := engine.GetTotalStats(t.Context(), query.StatsOptions{SearchQuery: "urgent"})
+	require.NoError(err, "GetTotalStats")
+	require.NotNil(stats, "stats")
+	assert.Equal(int64(5), stats.MessageCount)
 }
 
 func TestEngineGetTotalStatsForwardsSourceIDs(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+
 	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "/api/v1/stats/total", r.URL.Path, "path")
-		assert.ElementsMatch(t, []string{"8", "7", "8"}, r.URL.Query()["source_ids"], "source_ids")
+		assert.Equal("/api/v1/stats/total", r.URL.Path, "path")
+		assert.ElementsMatch([]string{"8", "7", "8"}, r.URL.Query()["source_ids"], "source_ids")
 		writeJSONResponse(t, w, map[string]any{
 			"message_count":        2,
 			"applied_search_scope": true,
@@ -991,14 +1396,72 @@ func TestEngineGetTotalStatsForwardsSourceIDs(t *testing.T) {
 	})
 
 	engine := NewEngineAdapter(store)
-	stats, err := engine.GetTotalStats(context.Background(), query.StatsOptions{
+	stats, err := engine.GetTotalStats(t.Context(), query.StatsOptions{
 		SourceIDs:   []int64{8, 7, 8},
 		SearchQuery: "urgent",
 		SearchScope: true,
 	})
-	require.NoError(t, err, "GetTotalStats")
-	require.NotNil(t, stats, "stats")
-	assert.Equal(t, int64(2), stats.MessageCount)
+	require.NoError(err, "GetTotalStats")
+	require.NotNil(stats, "stats")
+	assert.Equal(int64(2), stats.MessageCount)
+}
+
+func TestEngineGetTotalStatsUsesFilterSourceIDsAndRequiresEcho(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/health" {
+			writeJSONResponse(t, w, map[string]any{"status": "ok", "api_schema_version": "2.16.0"})
+			return
+		}
+		assertions.Equal([]string{"7", "8"}, r.URL.Query()["source_ids"])
+		writeJSONResponse(t, w, map[string]any{
+			"message_count":      2,
+			"applied_source_ids": []int64{8, 7},
+		})
+	})
+
+	stats, err := NewEngineAdapter(store).GetTotalStats(t.Context(), query.StatsOptions{
+		Filter: &query.MessageFilter{SourceIDs: []int64{7, 8}},
+	})
+	requirements.NoError(err)
+	assertions.Equal(int64(2), stats.MessageCount)
+
+	store = newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/health" {
+			writeJSONResponse(t, w, map[string]any{"status": "ok", "api_schema_version": "2.16.0"})
+			return
+		}
+		writeJSONResponse(t, w, map[string]any{"message_count": 2})
+	})
+	stats, err = NewEngineAdapter(store).GetTotalStats(t.Context(), query.StatsOptions{
+		Filter: &query.MessageFilter{SourceIDs: []int64{7, 8}},
+	})
+	requirements.ErrorContains(err, "total-stats source IDs")
+	assertions.Nil(stats)
+}
+
+func TestEngineGetTotalStatsTopLevelSourceIDOverridesFilterSourceIDs(t *testing.T) {
+	sourceID := int64(9)
+	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/health" {
+			writeJSONResponse(t, w, map[string]any{"status": "ok", "api_schema_version": "2.16.0"})
+			return
+		}
+		assert.Equal(t, "9", r.URL.Query().Get("source_id"))
+		assert.Empty(t, r.URL.Query()["source_ids"])
+		writeJSONResponse(t, w, map[string]any{
+			"message_count":      1,
+			"applied_source_ids": []int64{9},
+		})
+	})
+
+	stats, err := NewEngineAdapter(store).GetTotalStats(t.Context(), query.StatsOptions{
+		Filter:   &query.MessageFilter{SourceIDs: []int64{7, 8}},
+		SourceID: &sourceID,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), stats.MessageCount)
 }
 
 func TestEngineGetTotalStatsRequiresCapabilityEchoes(t *testing.T) {
@@ -1029,7 +1492,7 @@ func TestEngineGetTotalStatsRequiresCapabilityEchoes(t *testing.T) {
 			})
 			engine := NewEngineAdapter(store)
 
-			stats, err := engine.GetTotalStats(context.Background(), tc.opts)
+			stats, err := engine.GetTotalStats(t.Context(), tc.opts)
 			require.Error(err, "unconfirmed opt-in must fail closed")
 			assert.Nil(stats)
 			assert.Contains(err.Error(), tc.want)
@@ -1046,7 +1509,7 @@ func TestEngineGetTotalStatsRejectsMismatchedSourceIDEcho(t *testing.T) {
 	})
 	engine := NewEngineAdapter(store)
 
-	stats, err := engine.GetTotalStats(context.Background(), query.StatsOptions{
+	stats, err := engine.GetTotalStats(t.Context(), query.StatsOptions{
 		SourceIDs: []int64{7, 8},
 	})
 	require.Error(t, err, "mismatched source echo must fail closed")
@@ -1065,7 +1528,7 @@ func TestEngineGetTotalStatsExplicitEmptySourceIDsSkipsHTTP(t *testing.T) {
 	})
 	engine := NewEngineAdapter(store)
 
-	stats, err := engine.GetTotalStats(context.Background(), query.StatsOptions{
+	stats, err := engine.GetTotalStats(t.Context(), query.StatsOptions{
 		SourceIDs:   []int64{},
 		SearchQuery: "urgent",
 		SearchScope: true,
@@ -1074,6 +1537,12 @@ func TestEngineGetTotalStatsExplicitEmptySourceIDsSkipsHTTP(t *testing.T) {
 	require.NotNil(stats, "stats")
 	assert.Zero(stats.MessageCount, "explicit empty source scope")
 	assert.False(called, "explicit empty source scope must skip HTTP")
+}
+
+func TestRequireAppliedSourceIDsPreservesExplicitEmptyScope(t *testing.T) {
+	require.NoError(t, requireAppliedSourceIDs([]int64{}, []int64{}, "test"))
+	require.Error(t, requireAppliedSourceIDs([]int64{}, nil, "test"))
+	require.NoError(t, requireAppliedSourceIDs(nil, nil, "test"))
 }
 
 func TestEngineGetMessageCarriesAttachmentContentHash(t *testing.T) {
@@ -1104,7 +1573,7 @@ func TestEngineGetMessageCarriesAttachmentContentHash(t *testing.T) {
 	store := newTestStore(srv, "")
 	engine := NewEngineAdapter(store)
 
-	detail, err := engine.GetMessage(context.Background(), 42)
+	detail, err := engine.GetMessage(t.Context(), 42)
 	require.NoError(err, "GetMessage")
 	require.NotNil(detail, "detail")
 	require.Len(detail.Attachments, 1)
@@ -1135,6 +1604,7 @@ func TestEngineGetMessageSummariesByIDs_CarriesFromAndAttachmentCount(t *testing
 				{"filename": "a.pdf", "mime_type": "application/pdf", "size": 100},
 				{"filename": "b.txt", "mime_type": "text/plain", "size": 50},
 			},
+			"hidden_text_present": true,
 		})
 	}))
 	defer srv.Close()
@@ -1142,14 +1612,51 @@ func TestEngineGetMessageSummariesByIDs_CarriesFromAndAttachmentCount(t *testing
 	store := newTestStore(srv, "")
 	engine := NewEngineAdapter(store)
 
-	summaries, err := engine.GetMessageSummariesByIDs(context.Background(), []int64{42})
+	summaries, err := engine.GetMessageSummariesByIDs(t.Context(), []int64{42})
 	require.NoError(err, "GetMessageSummariesByIDs")
 	require.Len(summaries, 1)
 	s := summaries[0]
 	assert.Equal("alice@example.com", s.FromEmail, "FromEmail")
 	assert.Equal(2, s.AttachmentCount, "AttachmentCount")
 	assert.True(s.HasAttachments, "HasAttachments")
+	assert.True(s.HiddenTextPresent, "HiddenTextPresent")
 }
+
+func TestEngineGetMessageSummariesByIDsPreservesDeletedAt(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	deletedAt, err := time.Parse(time.RFC3339Nano, "2026-03-18T15:00:00.123456789-07:00")
+	require.NoError(err)
+	epoch := time.Unix(0, 0).UTC()
+	fixtures := map[string]map[string]any{
+		"/api/v1/messages/42": {"id": 42, "deleted_at": deletedAt.Format(time.RFC3339Nano)},
+		"/api/v1/messages/7":  {"id": 7},
+		"/api/v1/messages/99": {"id": 99, "deleted_at": nil},
+		"/api/v1/messages/3":  {"id": 3, "deleted_at": epoch.Format(time.RFC3339Nano)},
+	}
+	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		fixture, ok := fixtures[r.URL.Path]
+		assert.True(ok, "unexpected path: %s", r.URL.Path)
+		writeJSONResponse(t, w, fixture)
+	})
+	engine := NewEngineAdapter(store)
+	ids := []int64{42, 7, 99, 3, 42}
+	want := []*time.Time{&deletedAt, nil, nil, &epoch, &deletedAt}
+
+	summaries, err := engine.GetMessageSummariesByIDs(t.Context(), ids)
+	require.NoError(err)
+	require.Len(summaries, len(ids))
+	for i, summary := range summaries {
+		assert.Equal(ids[i], summary.ID)
+		if want[i] == nil {
+			assert.Nil(summary.DeletedAt, "message %d", summary.ID)
+			continue
+		}
+		require.NotNil(summary.DeletedAt, "message %d", summary.ID)
+		assert.Equal(want[i].UTC(), summary.DeletedAt.UTC(), "message %d", summary.ID)
+	}
+}
+
 func TestEngineSearchSerializesMessageTypes(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
@@ -1173,12 +1680,57 @@ func TestEngineSearchSerializesMessageTypes(t *testing.T) {
 	store := newTestStore(srv, "")
 	engine := NewEngineAdapter(store)
 
-	_, err := engine.Search(context.Background(), &search.Query{
+	_, err := engine.Search(t.Context(), &search.Query{
 		TextTerms:    []string{"lunch"},
 		MessageTypes: []string{"sms"},
 	}, 10, 0)
 	require.NoError(err, "Search")
 }
+
+func TestEngineSearchDeepForwardsCompleteViewFilter(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	sourceID := int64(7)
+	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/health" {
+			writeJSONResponse(t, w, map[string]any{"status": "ok", "api_schema_version": "2.16.0"})
+			return
+		}
+		assertions.Equal("/api/v1/search/deep", r.URL.Path)
+		assertions.Equal("needle", r.URL.Query().Get("q"))
+		assertions.Equal("Alice", r.URL.Query().Get("sender_name"))
+		assertions.Equal("Bob", r.URL.Query().Get("recipient_name"))
+		assertions.Equal("example.com", r.URL.Query().Get("domain"))
+		assertions.Equal("<dev@example.test>", r.URL.Query().Get("list_id"))
+		assertions.Equal("labels", r.URL.Query().Get("empty_targets"))
+		assertions.Equal("7", r.URL.Query().Get("source_id"))
+		writeJSONResponse(t, w, map[string]any{
+			"query": "needle", "messages": []map[string]any{}, "count": 0,
+			"total_count": 2,
+			"stats": map[string]any{
+				"message_count": 2, "active_messages": 2, "source_deleted_messages": 0,
+				"total_size": 300, "attachment_count": 0, "attachment_size": 0,
+				"label_count": 0, "account_count": 1,
+			},
+			"has_more": false, "offset": 0, "limit": 10,
+		})
+	})
+	engine := NewEngineAdapter(store)
+
+	result, err := engine.SearchDeepWithStats(t.Context(), search.Parse("needle"), query.MessageFilter{
+		SenderName:        "Alice",
+		RecipientName:     "Bob",
+		Domain:            "example.com",
+		ListID:            "<dev@example.test>",
+		SourceID:          &sourceID,
+		EmptyValueTargets: map[query.ViewType]bool{query.ViewLabels: true},
+	}, 10, 0)
+	requirements.NoError(err)
+	requirements.NotNil(result.Stats)
+	assertions.Equal(int64(2), result.TotalCount)
+	assertions.Equal(int64(300), result.Stats.TotalSize)
+}
+
 func TestEngineSearchForwardsMessageTypeOnlyTerms(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
@@ -1202,7 +1754,7 @@ func TestEngineSearchForwardsMessageTypeOnlyTerms(t *testing.T) {
 	store := newTestStore(srv, "")
 	engine := NewEngineAdapter(store)
 
-	msgs, err := engine.Search(context.Background(), &search.Query{
+	msgs, err := engine.Search(t.Context(), &search.Query{
 		MessageTypes: []string{"sms"},
 	}, 10, 0)
 
@@ -1252,7 +1804,7 @@ func TestEngineSearchUsesGeneratedClientAdapter(t *testing.T) {
 	engine := NewEngineAdapter(store)
 
 	msgs, err := engine.Search(
-		context.Background(),
+		t.Context(),
 		&search.Query{
 			TextTerms:    []string{"lunch"},
 			AccountIDs:   []int64{17},
@@ -1303,9 +1855,9 @@ func TestEngineDeepSearchAndStatsUseSameQuotedQuery(t *testing.T) {
 		Labels:    []string{`Project "Review"`},
 	}
 
-	_, err := engine.Search(context.Background(), q, 10, 0)
+	_, err := engine.Search(t.Context(), q, 10, 0)
 	require.NoError(err, "Search")
-	_, err = engine.GetTotalStats(context.Background(), query.StatsOptions{
+	_, err = engine.GetTotalStats(t.Context(), query.StatsOptions{
 		SearchQuery: search.Format(q),
 		SearchScope: true,
 	})
@@ -1344,13 +1896,17 @@ func TestEngineDeepSearchExplicitEmptyScopeSkipsHTTP(t *testing.T) {
 		{
 			name: "composite search",
 			run: func(engine *Engine, q *search.Query) ([]query.MessageSummary, error) {
-				return engine.Search(context.Background(), q, 10, 0)
+				return engine.Search(t.Context(), q, 10, 0)
 			},
 		},
 		{
 			name: "body search",
 			run: func(engine *Engine, q *search.Query) ([]query.MessageSummary, error) {
-				return engine.SearchMessageBodies(context.Background(), q, 10, 0)
+				result, err := engine.SearchMessageBodies(t.Context(), q, 10, 0)
+				if err != nil {
+					return nil, err
+				}
+				return result.Messages, nil
 			},
 		},
 	}
@@ -1390,21 +1946,21 @@ func TestEngineSearchMethodsRejectParsedQueryErrorsBeforeHTTP(t *testing.T) {
 		{
 			name: "composite",
 			run: func(engine *Engine, q *search.Query) error {
-				_, err := engine.Search(context.Background(), q, 10, 0)
+				_, err := engine.Search(t.Context(), q, 10, 0)
 				return err
 			},
 		},
 		{
 			name: "body",
 			run: func(engine *Engine, q *search.Query) error {
-				_, err := engine.SearchMessageBodies(context.Background(), q, 10, 0)
+				_, err := engine.SearchMessageBodies(t.Context(), q, 10, 0)
 				return err
 			},
 		},
 		{
 			name: "fast with stats",
 			run: func(engine *Engine, q *search.Query) error {
-				_, err := engine.SearchFastWithStats(context.Background(), q, "needle before:not-a-date",
+				_, err := engine.SearchFastWithStats(t.Context(), q, "needle before:not-a-date",
 					query.MessageFilter{}, query.ViewSenders, 10, 0)
 				return err
 			},
@@ -1412,14 +1968,14 @@ func TestEngineSearchMethodsRejectParsedQueryErrorsBeforeHTTP(t *testing.T) {
 		{
 			name: "fast",
 			run: func(engine *Engine, q *search.Query) error {
-				_, err := engine.SearchFast(context.Background(), q, query.MessageFilter{}, 10, 0)
+				_, err := engine.SearchFast(t.Context(), q, query.MessageFilter{}, 10, 0)
 				return err
 			},
 		},
 		{
 			name: "fast count",
 			run: func(engine *Engine, q *search.Query) error {
-				_, err := engine.SearchFastCount(context.Background(), q, query.MessageFilter{})
+				_, err := engine.SearchFastCount(t.Context(), q, query.MessageFilter{})
 				return err
 			},
 		},
@@ -1458,26 +2014,29 @@ func TestEngineSearchMethodsRejectParsedQueryErrorsBeforeHTTP(t *testing.T) {
 }
 
 func TestEngineSearchPreservesExactTimeBounds(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+
 	after := time.Date(2024, 2, 1, 10, 30, 15, 123456789,
 		time.FixedZone("UTC-5", -5*60*60))
 	before := time.Date(2024, 3, 1, 0, 0, 0, 0,
 		time.FixedZone("UTC+2", 2*60*60))
 	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
 		got := search.Parse(r.URL.Query().Get("q"))
-		if !assert.NoError(t, got.Err()) ||
-			!assert.NotNil(t, got.AfterDate) ||
-			!assert.NotNil(t, got.BeforeDate) {
+		if !assert.NoError(got.Err()) ||
+			!assert.NotNil(got.AfterDate) ||
+			!assert.NotNil(got.BeforeDate) {
 			http.Error(w, "invalid exact-time query", http.StatusBadRequest)
 			return
 		}
-		assert.True(t, after.Equal(*got.AfterDate), "after instant")
-		assert.True(t, before.Equal(*got.BeforeDate), "before instant")
+		assert.True(after.Equal(*got.AfterDate), "after instant")
+		assert.True(before.Equal(*got.BeforeDate), "before instant")
 		_, wantAfterOffset := after.Zone()
 		_, gotAfterOffset := got.AfterDate.Zone()
 		_, wantBeforeOffset := before.Zone()
 		_, gotBeforeOffset := got.BeforeDate.Zone()
-		assert.Equal(t, wantAfterOffset, gotAfterOffset, "after timezone offset")
-		assert.Equal(t, wantBeforeOffset, gotBeforeOffset, "before timezone offset")
+		assert.Equal(wantAfterOffset, gotAfterOffset, "after timezone offset")
+		assert.Equal(wantBeforeOffset, gotBeforeOffset, "before timezone offset")
 		writeJSONResponse(t, w, map[string]any{
 			"query": r.URL.Query().Get("q"), "messages": []map[string]any{},
 			"count": 0, "has_more": false, "offset": 0, "limit": 10,
@@ -1485,10 +2044,10 @@ func TestEngineSearchPreservesExactTimeBounds(t *testing.T) {
 	})
 	engine := NewEngineAdapter(store)
 
-	_, err := engine.Search(context.Background(), &search.Query{
+	_, err := engine.Search(t.Context(), &search.Query{
 		TextTerms: []string{"needle"}, AfterDate: &after, BeforeDate: &before,
 	}, 10, 0)
-	require.NoError(t, err)
+	require.NoError(err)
 }
 
 func TestEngineSearchMessageBodiesForwardsAndRequiresScopeEcho(t *testing.T) {
@@ -1499,20 +2058,22 @@ func TestEngineSearchMessageBodiesForwardsAndRequiresScopeEcho(t *testing.T) {
 		assert.Equal("bodyneedle", r.URL.Query().Get("q"), "q")
 		assert.Equal("7", r.URL.Query().Get("source_id"), "source_id")
 		writeJSONResponse(t, w, map[string]any{
-			"query":    "bodyneedle",
-			"scope":    "body",
-			"count":    1,
-			"has_more": false,
-			"offset":   2,
-			"limit":    5,
+			"query":       "bodyneedle",
+			"scope":       "body",
+			"index_state": "unverified",
+			"count":       1,
+			"has_more":    false,
+			"offset":      2,
+			"limit":       5,
 			"messages": []map[string]any{{
-				"id":         42,
-				"subject":    "body hit",
-				"from":       "sender@example.com",
-				"sent_at":    "2024-01-15T10:30:00Z",
-				"snippet":    "preview",
-				"labels":     []string{},
-				"size_bytes": 100,
+				"id":                  42,
+				"subject":             "body hit",
+				"hidden_text_present": true,
+				"from":                "sender@example.com",
+				"sent_at":             "2024-01-15T10:30:00Z",
+				"snippet":             "preview",
+				"labels":              []string{},
+				"size_bytes":          100,
 			}},
 			"body_contexts": []map[string]any{{
 				"message_id":                 42,
@@ -1523,15 +2084,17 @@ func TestEngineSearchMessageBodiesForwardsAndRequiresScopeEcho(t *testing.T) {
 	})
 	engine := NewEngineAdapter(store)
 
-	messages, err := engine.SearchMessageBodies(context.Background(), &search.Query{
+	messages, err := engine.SearchMessageBodies(t.Context(), &search.Query{
 		TextTerms:  []string{"bodyneedle"},
 		AccountIDs: []int64{7},
 	}, 5, 2)
 	require.NoError(t, err, "SearchMessageBodies")
-	require.Len(t, messages, 1)
-	assert.Equal(int64(42), messages[0].ID, "body hit ID")
-	assert.Equal([]string{"exact daemon context"}, messages[0].BodyContextSnippets)
-	assert.True(messages[0].BodyContextSnippetsTruncated)
+	require.Len(t, messages.Messages, 1)
+	assert.Equal("unverified", messages.IndexState)
+	assert.Equal(int64(42), messages.Messages[0].ID, "body hit ID")
+	assert.True(messages.Messages[0].HiddenTextPresent)
+	assert.Equal([]string{"exact daemon context"}, messages.Messages[0].BodyContextSnippets)
+	assert.True(messages.Messages[0].BodyContextSnippetsTruncated)
 }
 
 func TestBodySearchSummariesFromGeneratedRejectsInvalidCompanions(t *testing.T) {
@@ -1598,7 +2161,8 @@ func TestEngineSearchMessageBodiesFailsClosedWithoutScopeEcho(t *testing.T) {
 	})
 	engine := NewEngineAdapter(store)
 
-	messages, err := engine.SearchMessageBodies(context.Background(),
+	messages, err := engine.SearchMessageBodies(
+		t.Context(),
 		&search.Query{TextTerms: []string{"bodyneedle"}}, 5, 0)
 	require.Error(t, err, "old daemon must not produce generic false positives")
 	assert.Nil(messages, "unconfirmed results must be discarded")
@@ -1611,11 +2175,16 @@ func TestEngineSearchFastWithStatsUsesGeneratedClientAdapter(t *testing.T) {
 	assert := assert.New(t)
 
 	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/health" {
+			writeJSONResponse(t, w, map[string]any{"status": "ok", "api_schema_version": "2.14.0"})
+			return
+		}
 		assert.Equal("/api/v1/search/fast", r.URL.Path, "path")
 		gotQuery := r.URL.Query().Get("q")
 		assert.Contains(gotQuery, "lunch", "q should preserve text terms")
 		assert.Contains(gotQuery, "message_type:sms", "q should preserve message type filters")
 		assert.Equal("alice@example.com", r.URL.Query().Get("sender"), "sender")
+		assert.Equal("<dev_1@example.test>", r.URL.Query().Get("list_id"), "list_id")
 		assert.Empty(r.URL.Query()["message_type"], "message_type filter param is unsupported by fast search")
 		assert.Equal("true", r.URL.Query().Get("hide_deleted"), "hide_deleted")
 		assert.Equal("5", r.URL.Query().Get("offset"), "offset")
@@ -1653,11 +2222,12 @@ func TestEngineSearchFastWithStatsUsesGeneratedClientAdapter(t *testing.T) {
 	parsedQuery := search.Parse("message_type:sms lunch")
 
 	result, err := engine.SearchFastWithStats(
-		context.Background(),
+		t.Context(),
 		parsedQuery,
 		"message_type:sms lunch",
 		query.MessageFilter{
 			Sender:                "alice@example.com",
+			ListID:                "<dev_1@example.test>",
 			HideDeletedFromSource: true,
 		},
 		query.ViewDomains,
@@ -1694,7 +2264,7 @@ func TestEngineSearchFastWithStatsForwardsSourceIDs(t *testing.T) {
 	})
 	engine := NewEngineAdapter(store)
 
-	result, err := engine.SearchFastWithStats(context.Background(), search.Parse("needle"), "needle",
+	result, err := engine.SearchFastWithStats(t.Context(), search.Parse("needle"), "needle",
 		query.MessageFilter{SourceIDs: []int64{7, 8}}, query.ViewSenders, 10, 0)
 	require.NoError(err)
 	require.Len(result.Messages, 2)
@@ -1703,6 +2273,133 @@ func TestEngineSearchFastWithStatsForwardsSourceIDs(t *testing.T) {
 	require.NotNil(result.Stats)
 	assert.Equal(int64(2), result.Stats.MessageCount)
 	assert.Equal(int64(2), result.Stats.AccountCount)
+}
+
+func TestEngineListCollectionScopesProjectsUserCollections(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		assertions.Equal("/api/v1/cli/collections", r.URL.Path)
+		writeJSONResponse(t, w, map[string]any{
+			"collections": []map[string]any{
+				{"name": "All", "created_at": "2026-01-01T00:00:00Z", "source_ids": []int64{1, 2}},
+				{"name": "Work", "created_at": "2026-01-02T00:00:00Z", "source_ids": []int64{2, 1}},
+				{"name": "Empty", "created_at": "2026-01-03T00:00:00Z", "source_ids": nil},
+			},
+		})
+	})
+	engine := NewEngineAdapter(store)
+
+	got, err := engine.ListCollectionScopes(t.Context())
+	requirements.NoError(err)
+	requirements.Len(got, 2)
+	assertions.Equal("Work", got[0].Name)
+	assertions.Equal([]int64{2, 1}, got[0].SourceIDs)
+	assertions.Equal("Empty", got[1].Name)
+	assertions.NotNil(got[1].SourceIDs)
+	assertions.Empty(got[1].SourceIDs)
+}
+
+func TestEngineGetCollectionScope(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	calls := 0
+	client := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		assert.Equal("/api/v1/cli/collection/members", r.URL.Path)
+		name := r.URL.Query().Get("name")
+		if name == "missing" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		ids := []int64{}
+		if name == "work" {
+			ids = []int64{2, 1}
+		}
+		writeJSONResponse(t, w, map[string]any{"name": name, "source_ids": ids})
+	})
+	engine := NewEngineAdapter(client)
+	found, err := engine.GetCollectionScope(t.Context(), "work")
+	require.NoError(err)
+	assert.Equal([]int64{2, 1}, found.SourceIDs)
+	empty, err := engine.GetCollectionScope(t.Context(), "empty")
+	require.NoError(err)
+	assert.NotNil(empty.SourceIDs)
+	assert.Empty(empty.SourceIDs)
+	_, err = engine.GetCollectionScope(t.Context(), "missing")
+	require.ErrorIs(err, store.ErrCollectionNotFound)
+	_, err = engine.GetCollectionScope(t.Context(), store.DefaultCollectionName)
+	require.ErrorIs(err, store.ErrCollectionNotFound)
+	assert.Equal(3, calls)
+}
+
+func TestEngineAggregateForwardsAndConfirmsCollectionSourceIDs(t *testing.T) {
+	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, []string{"7", "8"}, r.URL.Query()["source_ids"])
+		assert.Empty(t, r.URL.Query()["source_id"])
+		writeJSONResponse(t, w, map[string]any{
+			"view_type": "senders", "rows": []map[string]any{}, "applied_source_ids": []int64{8, 7},
+		})
+	})
+	engine := NewEngineAdapter(store)
+
+	rows, err := engine.Aggregate(t.Context(), query.ViewSenders, query.AggregateOptions{SourceIDs: []int64{7, 8}})
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+}
+
+func TestEngineSubAggregateForwardsOptionSourceIDs(t *testing.T) {
+	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, []string{"7", "8"}, r.URL.Query()["source_ids"])
+		assert.Empty(t, r.URL.Query().Get("source_id"))
+		writeJSONResponse(t, w, map[string]any{
+			"view_type": "senders", "rows": []map[string]any{}, "applied_source_ids": []int64{8, 7},
+		})
+	})
+
+	rows, err := NewEngineAdapter(store).SubAggregate(t.Context(), query.MessageFilter{}, query.ViewSenders,
+		query.AggregateOptions{SourceIDs: []int64{7, 8}})
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+}
+
+func TestEngineCollectionReadsFailClosedWithoutAppliedSourceEcho(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResponse(t, w, map[string]any{"view_type": "senders", "rows": []map[string]any{}})
+	})
+	engine := NewEngineAdapter(store)
+
+	rows, err := engine.Aggregate(t.Context(), query.ViewSenders, query.AggregateOptions{SourceIDs: []int64{7, 8}})
+	requirements.Error(err)
+	assertions.Nil(rows)
+	assertions.Contains(err.Error(), "source IDs")
+	assertions.Contains(err.Error(), "upgrade")
+}
+
+func TestEngineCollectionMessageReadsForwardSourceIDsAndEmptySkipsHTTP(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	calls := 0
+	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		assertions.Equal("/api/v1/messages/filter", r.URL.Path)
+		assertions.Equal([]string{"7", "8"}, r.URL.Query()["source_ids"])
+		writeJSONResponse(t, w, map[string]any{
+			"count": 0, "has_more": false, "offset": 0, "limit": 500,
+			"messages": []map[string]any{}, "applied_source_ids": []int64{7, 8},
+		})
+	})
+	engine := NewEngineAdapter(store)
+
+	messages, err := engine.ListMessages(t.Context(), query.MessageFilter{SourceIDs: []int64{7, 8}})
+	requirements.NoError(err)
+	assertions.Empty(messages)
+	empty, err := engine.ListMessages(t.Context(), query.MessageFilter{SourceIDs: []int64{}})
+	requirements.NoError(err)
+	assertions.Empty(empty)
+	assertions.Equal(1, calls)
 }
 
 func TestEngineSearchFastWithStatsRequiresSourceIDEcho(t *testing.T) {
@@ -1730,7 +2427,7 @@ func TestEngineSearchFastWithStatsRequiresSourceIDEcho(t *testing.T) {
 			})
 			engine := NewEngineAdapter(store)
 
-			result, err := engine.SearchFastWithStats(context.Background(), search.Parse("needle"), "needle",
+			result, err := engine.SearchFastWithStats(t.Context(), search.Parse("needle"), "needle",
 				query.MessageFilter{SourceIDs: []int64{7, 8}}, query.ViewSenders, 10, 0)
 			require.Error(err, "unconfirmed fast source scope must fail closed")
 			assert.Nil(result)
@@ -1753,13 +2450,13 @@ func TestEngineFastSearchExplicitEmptySourceIDsSkipsHTTP(t *testing.T) {
 	filter := query.MessageFilter{SourceIDs: []int64{}}
 	q := search.Parse("needle")
 
-	messages, err := engine.SearchFast(context.Background(), q, filter, 10, 0)
+	messages, err := engine.SearchFast(t.Context(), q, filter, 10, 0)
 	require.NoError(err)
 	assert.Empty(messages)
-	count, err := engine.SearchFastCount(context.Background(), q, filter)
+	count, err := engine.SearchFastCount(t.Context(), q, filter)
 	require.NoError(err)
 	assert.Zero(count)
-	result, err := engine.SearchFastWithStats(context.Background(), q, "needle", filter, query.ViewSenders, 10, 0)
+	result, err := engine.SearchFastWithStats(t.Context(), q, "needle", filter, query.ViewSenders, 10, 0)
 	require.NoError(err)
 	require.NotNil(result.Stats)
 	assert.Zero(result.TotalCount)
@@ -1805,7 +2502,7 @@ func TestEngineSearchFastWithStatsUsesCanonicalParsedQuery(t *testing.T) {
 	engine := NewEngineAdapter(store)
 
 	result, err := engine.SearchFastWithStats(
-		context.Background(),
+		t.Context(),
 		q,
 		`lossy query label:Wrong`,
 		query.MessageFilter{},
@@ -1856,7 +2553,7 @@ func TestEngineSearchFastWithStatsMergesFilterMessageTypeIntoQuery(t *testing.T)
 	parsedQuery := search.Parse("lunch")
 
 	result, err := engine.SearchFastWithStats(
-		context.Background(),
+		t.Context(),
 		parsedQuery,
 		"lunch",
 		query.MessageFilter{MessageType: "sms"},
@@ -1884,7 +2581,7 @@ func TestEngineSearchFastWithStatsMessageTypeConflictReturnsNoMatches(t *testing
 	parsedQuery := search.Parse("message_type:email lunch")
 
 	result, err := engine.SearchFastWithStats(
-		context.Background(),
+		t.Context(),
 		parsedQuery,
 		"message_type:email lunch",
 		query.MessageFilter{MessageType: "sms"},
@@ -1900,4 +2597,38 @@ func TestEngineSearchFastWithStatsMessageTypeConflictReturnsNoMatches(t *testing
 	require.NotNil(result.Stats, "Stats")
 	assert.Equal(int64(0), result.Stats.MessageCount, "Stats.MessageCount")
 	assert.Equal([]string{"email"}, parsedQuery.MessageTypes, "base query MessageTypes must not be mutated")
+}
+
+func TestEngineTextSearchRejectsUnconfirmedAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		applied *int64
+	}{
+		{name: "missing confirmation"},
+		{name: "different account", applied: new(int64(2))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "1", r.URL.Query().Get("source_id"))
+				writeJSONResponse(t, w, map[string]any{
+					"applied_source_id": tc.applied,
+					"messages":          []map[string]any{{"id": 2}},
+				})
+			})
+			messages, err := NewEngineAdapter(store).TextSearch(t.Context(), "hello", new(int64(1)), 10, 0)
+			require.ErrorContains(t, err, "did not confirm text-search source ID")
+			assert.Empty(t, messages)
+		})
+	}
+}
+
+func TestEngineListVirtualAccountsFailsWhenCatalogUnavailable(t *testing.T) {
+	store := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResponse(t, w, map[string]any{
+			"accounts":                     []map[string]any{{"id": 42, "email": "a@example.com", "type": "gmail", "message_count": 1}},
+			"virtual_accounts_unavailable": true,
+		})
+	})
+	_, err := NewEngineAdapter(store).ListVirtualAccounts(t.Context())
+	require.ErrorIs(t, err, errVirtualAccountsUnavailable, "an unread catalog is not an empty one")
 }

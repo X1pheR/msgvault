@@ -3,6 +3,8 @@ package daemonclient
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"go.kenn.io/msgvault/internal/sourceprovenance"
@@ -22,35 +24,56 @@ func (c *Client) GetStats() (*store.Stats, error) {
 	return storeStatsFromGenerated(*resp.JSON200), nil
 }
 
-// VectorSearchAvailable reports whether the daemon can serve vector search,
-// so callers (e.g. the MCP server) know whether to register vector-backed
-// tools. It reads the public stats endpoint.
-//
-// Vector init is asynchronous: a daemon can be serving while the subsystem is
-// still `initializing`, at which point vector stats are nil but the tools
-// should still be registered. The daemon reports its subsystem state in
-// `vector_status` (values from internal/api/vector_status.go:
-// disabled/initializing/ready/stale/error). Any non-disabled status is treated
-// as capable — including `error`, so a tool call surfaces the daemon's 503
-// detail rather than the tool silently going missing. Older daemons that omit
-// `vector_status` fall back to the `vector_search.enabled` flag.
-func (c *Client) VectorSearchAvailable(ctx context.Context) (bool, error) {
+// VectorSearchAvailableForMessageType reports whether the daemon's text-vector
+// lane can serve searches for messageType. An empty advertised scope means the
+// text index covers every message type.
+func (c *Client) VectorSearchAvailableForMessageType(ctx context.Context, messageType string) (bool, error) {
+	stats, err := c.vectorSearchStats(ctx)
+	if err != nil {
+		return false, err
+	}
+	if !vectorSearchAvailable(stats) {
+		return false, nil
+	}
+	if len(stats.VectorTextMessageTypes) == 0 {
+		return true, nil
+	}
+	messageType = strings.TrimSpace(messageType)
+	return slices.ContainsFunc(stats.VectorTextMessageTypes, func(indexedType string) bool {
+		return strings.EqualFold(strings.TrimSpace(indexedType), messageType)
+	}), nil
+}
+
+func (c *Client) vectorSearchStats(ctx context.Context) (*generated.StatsResponse, error) {
 	resp, err := APIResponse(c, func(client *apiclient.Client) (*generated.GetStatsResp, error) {
 		return client.GetStatsWithResponse(ctx)
 	})
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if resp == nil || resp.JSON200 == nil {
-		return false, nil
+		return &generated.StatsResponse{}, nil
 	}
-	if status := resp.JSON200.VectorStatus; status != nil && *status != "" {
-		return *status != vectorStatusDisabled, nil
+	return resp.JSON200, nil
+}
+
+func vectorSearchAvailable(stats *generated.StatsResponse) bool {
+	if stats == nil {
+		return false
 	}
-	if resp.JSON200.VectorSearch == nil {
-		return false, nil
+	// Newer daemons report the text lane separately: a multimodal-only
+	// daemon is vector-"ready" without serving semantic message search, so
+	// the shared status must not enable text-vector tools there.
+	if textStatus := stats.VectorTextStatus; textStatus != nil && *textStatus != "" {
+		return *textStatus != vectorStatusDisabled
 	}
-	return resp.JSON200.VectorSearch.Enabled, nil
+	if status := stats.VectorStatus; status != nil && *status != "" {
+		return *status != vectorStatusDisabled
+	}
+	if stats.VectorSearch == nil {
+		return false
+	}
+	return stats.VectorSearch.Enabled
 }
 
 // vectorStatusDisabled mirrors api.VectorStatusDisabled. It is duplicated here
@@ -79,25 +102,26 @@ func generatedMessageToAPIMessage(m generated.MessageSummary) store.APIMessage {
 		}
 	}
 	return store.APIMessage{
-		ID:              m.ID,
-		SourceID:        int64Value(m.SourceID),
-		SourceMessageID: stringValue(m.SourceMessageID),
-		ConversationID:  int64Value(m.ConversationID),
-		Subject:         m.Subject,
-		MessageType:     stringValue(m.MessageType),
-		From:            m.From,
-		FromEmail:       stringValue(m.FromEmail),
-		FromName:        stringValue(m.FromName),
-		FromPhone:       stringValue(m.FromPhone),
-		To:              m.To,
-		Cc:              m.Cc,
-		Bcc:             m.Bcc,
-		SentAt:          parseTime(m.SentAt),
-		DeletedAt:       deletedAt,
-		Snippet:         m.Snippet,
-		Labels:          m.Labels,
-		HasAttachments:  m.HasAttachments,
-		SizeEstimate:    m.SizeBytes,
+		ID:                m.ID,
+		SourceID:          int64Value(m.SourceID),
+		SourceMessageID:   stringValue(m.SourceMessageID),
+		ConversationID:    int64Value(m.ConversationID),
+		Subject:           m.Subject,
+		MessageType:       stringValue(m.MessageType),
+		From:              m.From,
+		FromEmail:         stringValue(m.FromEmail),
+		FromName:          stringValue(m.FromName),
+		FromPhone:         stringValue(m.FromPhone),
+		To:                m.To,
+		Cc:                m.Cc,
+		Bcc:               m.Bcc,
+		SentAt:            parseTime(m.SentAt),
+		DeletedAt:         deletedAt,
+		Snippet:           m.Snippet,
+		Labels:            m.Labels,
+		HasAttachments:    m.HasAttachments,
+		HiddenTextPresent: m.HiddenTextPresent,
+		SizeEstimate:      m.SizeBytes,
 	}
 }
 
@@ -124,28 +148,40 @@ func generatedDetailToAPIMessage(m *generated.MessageDetail) *store.APIMessage {
 		}
 	}
 	msg := &store.APIMessage{
-		ID:                   m.ID,
-		SourceID:             int64Value(m.SourceID),
-		SourceMessageID:      stringValue(m.SourceMessageID),
-		ConversationID:       int64Value(m.ConversationID),
+		RelatedMessageID:     m.RelatedMessageID,
 		SourceConversationID: stringValue(m.SourceConversationID),
-		Subject:              m.Subject,
-		MessageType:          stringValue(m.MessageType),
-		From:                 m.From,
-		FromEmail:            stringValue(m.FromEmail),
-		FromName:             stringValue(m.FromName),
-		FromPhone:            stringValue(m.FromPhone),
-		To:                   m.To,
-		Cc:                   m.Cc,
-		Bcc:                  m.Bcc,
-		SentAt:               parseTime(m.SentAt),
-		DeletedAt:            deletedAt,
-		Snippet:              m.Snippet,
-		Labels:               m.Labels,
-		HasAttachments:       m.HasAttachments,
-		SizeEstimate:         m.SizeBytes,
-		Body:                 m.Body,
-		Attachments:          apiAttachmentsFromGenerated(m.Attachments),
+		ConversationTitle:    stringValue(m.ConversationTitle),
+
+		ID:                m.ID,
+		IsFromMe:          boolValue(m.IsFromMe),
+		SenderAuth:        senderAuthFromGenerated(m.SenderAuth),
+		Calendar:          calendarProjectionFromGenerated(m.Calendar),
+		SourceID:          int64Value(m.SourceID),
+		SourceMessageID:   stringValue(m.SourceMessageID),
+		ConversationID:    int64Value(m.ConversationID),
+		Subject:           m.Subject,
+		MessageType:       stringValue(m.MessageType),
+		From:              m.From,
+		FromEmail:         stringValue(m.FromEmail),
+		FromName:          stringValue(m.FromName),
+		FromPhone:         stringValue(m.FromPhone),
+		To:                m.To,
+		Cc:                m.Cc,
+		Bcc:               m.Bcc,
+		SentAt:            parseTime(m.SentAt),
+		DeletedAt:         deletedAt,
+		Snippet:           m.Snippet,
+		Labels:            m.Labels,
+		HasAttachments:    m.HasAttachments,
+		HiddenTextPresent: m.HiddenTextPresent,
+		SizeEstimate:      m.SizeBytes,
+		Body:              m.Body,
+		BodyText:          m.Body,
+		BodyHTML:          stringValue(m.BodyHTML),
+		Attachments:       apiAttachmentsFromGenerated(m.Attachments),
+	}
+	if m.BodyText != nil {
+		msg.BodyText = *m.BodyText
 	}
 	if m.SourceProvenance != nil {
 		msg.SourceProvenance = &sourceprovenance.Source{
@@ -173,6 +209,7 @@ func apiAttachmentsFromGenerated(attachments []generated.AttachmentInfo) []store
 			MimeType:    a.MimeType,
 			Size:        a.SizeBytes,
 			ContentHash: stringValue(a.ContentHash),
+			Docbank:     docbankRefsFromGenerated(a.Docbank),
 			URL:         stringValue(a.URL),
 		}
 	}

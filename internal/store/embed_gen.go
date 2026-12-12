@@ -2,7 +2,12 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -33,16 +38,17 @@ var embedGenStampChunkRows = 500
 // the embeddings upsert — the worker orders the steps (upsert, then
 // stamp) and relies on idempotency, see internal/vector/embed/worker.go.
 func (s *Store) ScanForEmbedding(ctx context.Context, target int64, afterID int64, limit int) ([]int64, error) {
-	return s.ScanForEmbeddingScoped(ctx, target, afterID, limit, nil)
+	return s.ScanForEmbeddingScoped(ctx, target, afterID, limit, nil, nil)
 }
 
 // ScanForEmbeddingScoped is ScanForEmbedding limited to the supplied message
-// types. An empty messageTypes slice means the full live corpus.
-func (s *Store) ScanForEmbeddingScoped(ctx context.Context, target int64, afterID int64, limit int, messageTypes []string) ([]int64, error) {
+// types and source IDs. Empty messageTypes and sourceIDs slices mean the
+// full live corpus.
+func (s *Store) ScanForEmbeddingScoped(ctx context.Context, target int64, afterID int64, limit int, messageTypes []string, sourceIDs []int64) ([]int64, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
-	liveWhere, liveArgs := liveMessagesWhereWithMessageTypes(messageTypes)
+	liveWhere, liveArgs := liveMessagesWhereScoped(messageTypes, sourceIDs)
 	q := `SELECT id FROM messages
 	       WHERE (embed_gen IS NULL OR embed_gen <> ?)
 	         AND ` + liveWhere + `
@@ -80,32 +86,32 @@ func (s *Store) ScanForEmbeddingScoped(ctx context.Context, target int64, afterI
 // embedding. Idempotent: re-stamping an already-stamped row is a no-op.
 //
 // The ids are processed in chunks (see embedGenStampChunkRows) to stay
-// under the driver's bind limit; chunks are not wrapped in a single
-// transaction because each chunk's UPDATE is independently idempotent and
-// the cross-DB worker contract already tolerates a partial stamp (the
-// next scan re-finds any unstamped rows and re-runs an idempotent batch).
+// under the driver's bind limit. One policy-fenced transaction validates the
+// captured revision and prevents a transition from interleaving with stamps.
 func (s *Store) SetEmbedGen(ctx context.Context, ids []int64, target int64) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	for start := 0; start < len(ids); start += embedGenStampChunkRows {
-		end := min(start+embedGenStampChunkRows, len(ids))
-		chunk := ids[start:end]
+	return s.withConversationPolicyPublication(ctx, func(tx *sql.Tx) error {
+		for start := 0; start < len(ids); start += embedGenStampChunkRows {
+			end := min(start+embedGenStampChunkRows, len(ids))
+			chunk := ids[start:end]
 
-		placeholders := make([]string, len(chunk))
-		args := make([]any, 0, 1+len(chunk))
-		args = append(args, target)
-		for i, id := range chunk {
-			placeholders[i] = "?"
-			args = append(args, id)
+			placeholders := make([]string, len(chunk))
+			args := make([]any, 0, 1+len(chunk))
+			args = append(args, target)
+			for i, id := range chunk {
+				placeholders[i] = "?"
+				args = append(args, id)
+			}
+			q := `UPDATE messages SET embed_gen = ? WHERE id IN (` +
+				strings.Join(placeholders, ",") + `) AND ` + FullMessageWhere("messages")
+			if _, err := tx.ExecContext(ctx, s.Rebind(q), args...); err != nil {
+				return fmt.Errorf("set embed_gen: %w", err)
+			}
 		}
-		q := `UPDATE messages SET embed_gen = ? WHERE id IN (` +
-			strings.Join(placeholders, ",") + `)`
-		if _, err := s.db.ExecContext(ctx, q, args...); err != nil {
-			return fmt.Errorf("set embed_gen: %w", err)
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // EmbedGenStamp pairs a message id with the last_modified token captured
@@ -121,8 +127,250 @@ func (s *Store) SetEmbedGen(ctx context.Context, ids []int64, target int64) erro
 // time.Time back. The WHERE comparison runs entirely server-side against the
 // stored value.
 type EmbedGenStamp struct {
-	ID           int64
-	LastModified any
+	ID                int64
+	LastModified      any
+	EmbeddingRevision int64
+}
+
+// EmbedGenMetadataVersion is the store-owned compare-and-set token for
+// conversation metadata used by a contextual document. It intentionally does
+// not depend on internal/vector/embed, which already imports store.
+//
+// Digest is the canonical SHA-256 digest of the conversation id and title,
+// followed by each participant in participant-id order with its role, rendered
+// display name, and driver-canonical updated_at text. The encoding is kept
+// byte-compatible with embed.conversationMetadataDigest.
+type EmbedGenMetadataVersion struct {
+	ConversationID int64
+	Digest         string
+}
+
+// SetEmbedGenGroupIfUnchanged atomically stamps every member of one published
+// document. It returns false without stamping any member when a source token,
+// live membership, conversation identity, or metadata digest no longer matches
+// the assembly snapshot.
+//
+// SQLite starts with BEGIN IMMEDIATE, so a writer cannot enter between verify
+// and stamp. PostgreSQL first takes the embedding-change clock's exclusive
+// transaction lock, then locks every message and every metadata row used by
+// the digest. Persistence takes the shared clock lock before its row locks, so
+// this ordering prevents a message/conversation lock inversion. Locking the
+// conversation row also serializes membership inserts via their foreign-key
+// check, closing the phantom-member race.
+//
+// The embed_gen update fires the row-level last_modified trigger. This group
+// path restores each verified token inside the same write transaction because
+// contextual document revisions include those tokens. Without the restore,
+// the worker's own coverage bookkeeping changes the revision and an initial
+// reconciliation pays to publish the same document again. The ordinary
+// per-message stamp keeps its established row-watermark behavior. covered
+// counts members that were not already stamped for target.
+func (s *Store) SetEmbedGenGroupIfUnchanged(
+	ctx context.Context,
+	versions []EmbedGenStamp,
+	metadataVersion EmbedGenMetadataVersion,
+	target int64,
+) (stamped bool, covered int, retErr error) {
+	if len(versions) == 0 {
+		return false, 0, nil
+	}
+	seen := make(map[int64]struct{}, len(versions))
+	for _, version := range versions {
+		if version.ID == 0 {
+			return false, 0, nil
+		}
+		if _, duplicate := seen[version.ID]; duplicate {
+			return false, 0, nil
+		}
+		seen[version.ID] = struct{}{}
+	}
+	orderedVersions := append([]EmbedGenStamp(nil), versions...)
+	sort.Slice(orderedVersions, func(i, j int) bool {
+		return orderedVersions[i].ID < orderedVersions[j].ID
+	})
+
+	if !s.IsPostgreSQL() {
+		release, err := s.AcquireSQLiteConversationPolicyFence(ctx, ConversationPolicyShared)
+		if err != nil {
+			return false, 0, err
+		}
+		defer release()
+	}
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return false, 0, fmt.Errorf("acquire embed_gen group connection: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(ctx, s.dialect.BeginWriteSQL()); err != nil {
+		return false, 0, fmt.Errorf("begin embed_gen group transaction: %w", err)
+	}
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		rollbackCtx, cancel := context.WithTimeout(
+			context.WithoutCancel(ctx), manualTransactionCleanupTimeout)
+		defer cancel()
+		if _, rollbackErr := conn.ExecContext(rollbackCtx, "ROLLBACK"); rollbackErr != nil && retErr == nil {
+			retErr = fmt.Errorf("rollback embed_gen group transaction: %w", rollbackErr)
+		}
+	}()
+	if s.IsPostgreSQL() {
+		if err := s.LockPostgresConversationPolicyTx(ctx, conn, ConversationPolicyShared); err != nil {
+			return false, 0, err
+		}
+	}
+	if err := s.CheckConversationPolicyPublicationTx(ctx, conn, nil); err != nil {
+		return false, 0, err
+	}
+
+	if s.IsPostgreSQL() {
+		if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_xact_lock(
+			hashtextextended('msgvault.embedding_change_clock', 0))`); err != nil {
+			return false, 0, fmt.Errorf("lock embed_gen group journal boundary: %w", err)
+		}
+	}
+
+	lastModified := "last_modified"
+	if !s.IsPostgreSQL() {
+		lastModified = "CAST(last_modified AS TEXT)"
+	}
+	newlyCovered := 0
+	for _, version := range orderedVersions {
+		query := fmt.Sprintf(`SELECT id, embed_gen, embedding_revision FROM messages
+			WHERE id = ? AND %s = ?
+			  AND embedding_revision = ?
+			  AND deleted_at IS NULL AND deleted_from_source_at IS NULL AND `+FullMessageWhere("messages"), lastModified)
+		args := []any{version.ID, version.LastModified, version.EmbeddingRevision}
+		if metadataVersion.ConversationID != 0 {
+			query += ` AND conversation_id = ?`
+			args = append(args, metadataVersion.ConversationID)
+		}
+		query += s.dialect.SelectForUpdate()
+		var id int64
+		var previousGen sql.NullInt64
+		var currentEmbeddingRevision int64
+		err := conn.QueryRowContext(ctx, s.dialect.Rebind(query), args...).Scan(&id, &previousGen, &currentEmbeddingRevision)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, 0, nil
+		}
+		if err != nil {
+			return false, 0, fmt.Errorf("lock embed_gen group member %d: %w", version.ID, err)
+		}
+		if !previousGen.Valid || previousGen.Int64 != target {
+			newlyCovered++
+		}
+	}
+
+	if metadataVersion.ConversationID != 0 {
+		digest, found, err := s.embedGenMetadataDigest(ctx, conn, metadataVersion.ConversationID)
+		if err != nil {
+			return false, 0, err
+		}
+		if !found || digest != metadataVersion.Digest {
+			return false, 0, nil
+		}
+	}
+
+	for _, version := range orderedVersions {
+		res, err := conn.ExecContext(ctx, s.dialect.Rebind(
+			`UPDATE messages SET embed_gen = ? WHERE id = ? AND last_modified = ? AND embedding_revision = ?`),
+			target, version.ID, version.LastModified, version.EmbeddingRevision)
+		if err != nil {
+			return false, 0, fmt.Errorf("stamp embed_gen group member %d: %w", version.ID, err)
+		}
+		matched, err := res.RowsAffected()
+		if err != nil {
+			return false, 0, fmt.Errorf("rows affected for embed_gen group member %d: %w", version.ID, err)
+		}
+		if matched != 1 {
+			return false, 0, nil
+		}
+		restored, err := conn.ExecContext(ctx, s.dialect.Rebind(
+			`UPDATE messages SET last_modified = ? WHERE id = ? AND embed_gen = ?`),
+			version.LastModified, version.ID, target)
+		if err != nil {
+			return false, 0, fmt.Errorf("restore embed_gen group member %d revision token: %w", version.ID, err)
+		}
+		restoredRows, err := restored.RowsAffected()
+		if err != nil {
+			return false, 0, fmt.Errorf("rows affected restoring embed_gen group member %d revision token: %w", version.ID, err)
+		}
+		if restoredRows != 1 {
+			return false, 0, nil
+		}
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return false, 0, fmt.Errorf("commit embed_gen group transaction: %w", err)
+	}
+	committed = true
+	return true, newlyCovered, nil
+}
+
+// ParticipantRevisionSQLite and ParticipantRevisionPostgres render
+// participants.updated_at (aliased p) for the embedding metadata digest. The
+// coverage CAS here and the assembler's snapshot read must produce
+// byte-identical revisions, so both use these exact expressions. The
+// PostgreSQL form is pinned with to_char because CAST(timestamptz AS TEXT)
+// renders per-session TimeZone/DateStyle — a divergence would make the CAS
+// miss on every scope and republish forever.
+const (
+	ParticipantRevisionSQLite   = "CAST(p.updated_at AS TEXT)"
+	ParticipantRevisionPostgres = "to_char(p.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US')"
+)
+
+func (s *Store) embedGenMetadataDigest(
+	ctx context.Context, conn *sql.Conn, conversationID int64,
+) (string, bool, error) {
+	var id int64
+	var title string
+	err := conn.QueryRowContext(ctx, s.dialect.Rebind(
+		`SELECT id, COALESCE(title, '') FROM conversations WHERE id = ?`+
+			s.dialect.SelectForUpdate()), conversationID).Scan(&id, &title)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("lock embedding conversation %d: %w", conversationID, err)
+	}
+
+	lockClause := s.dialect.SelectForUpdate()
+	participantRevision := ParticipantRevisionSQLite
+	if lockClause != "" {
+		lockClause = " FOR UPDATE OF cp, p"
+		participantRevision = ParticipantRevisionPostgres
+	}
+	rows, err := conn.QueryContext(ctx, s.dialect.Rebind(fmt.Sprintf(`
+		SELECT cp.participant_id, COALESCE(cp.role, ''),
+		       COALESCE(NULLIF(TRIM(p.display_name), ''),
+		                NULLIF(p.email_address, ''), NULLIF(p.phone_number, ''), ''),
+		       %s
+		FROM conversation_participants cp
+		JOIN participants p ON p.id = cp.participant_id
+		WHERE cp.conversation_id = ?
+		ORDER BY cp.participant_id`+lockClause, participantRevision)), conversationID)
+	if err != nil {
+		return "", false, fmt.Errorf("lock embedding conversation participants %d: %w", conversationID, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%d\x00%s\x00", id, title)
+	for rows.Next() {
+		var participantID int64
+		var role, displayName, revision string
+		if err := rows.Scan(&participantID, &role, &displayName, &revision); err != nil {
+			return "", false, fmt.Errorf("scan embedding conversation participant %d: %w", conversationID, err)
+		}
+		_, _ = fmt.Fprintf(h, "%d\x00%s\x00%s\x00%v\x00",
+			participantID, role, displayName, revision)
+	}
+	if err := rows.Err(); err != nil {
+		return "", false, fmt.Errorf("iterate embedding conversation participants %d: %w", conversationID, err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), true, nil
 }
 
 // SetEmbedGenIfUnchanged stamps embed_gen = target on each message, but
@@ -148,13 +396,14 @@ type EmbedGenStamp struct {
 // re-finds it on account of the bumped last_modified.
 //
 // Each row is a separate UPDATE because every message carries a distinct
-// last_modified token. Statements are not wrapped in one transaction: each is
-// independently correct, and the cross-DB worker contract already tolerates a
-// partial stamp (the next scan re-finds any unstamped row and re-runs an
-// idempotent batch). Used by the embed worker's content read→stamp path; the
-// backfill path keeps the plain SetEmbedGen (it has no read→stamp window).
+// last_modified token. The UPDATEs share one policy-fenced transaction that
+// validates the original work revision and stamps only currently full
+// messages, so a driver error stamps nothing: the worker counts the whole batch
+// as failed, and the next scan re-finds every row and re-runs the idempotent
+// batch. Used by the embed worker's content read→stamp path; the backfill path
+// keeps the plain SetEmbedGen (it has no read→stamp window).
 //
-// Returns the ids whose per-row UPDATE matched 0 rows — the CAS MISSES. A miss
+// Returns newly covered rows and IDs whose content token no longer matches. A miss
 // means last_modified moved between the worker's content read and this stamp
 // (a concurrent repair/edit bumped it via the DB triggers), so the row was NOT
 // stamped and stays "needs embedding". The worker surfaces these (logs them and
@@ -176,22 +425,48 @@ type EmbedGenStamp struct {
 // update) bumps last_modified and clears embed_gen (repair) / re-finds it, and a
 // full rebuild or the auto-backstop re-embeds it regardless. See
 // docs/usage/vector-search.md ("CAS resolution").
-func (s *Store) SetEmbedGenIfUnchanged(ctx context.Context, items []EmbedGenStamp, target int64) (missed []int64, err error) {
-	for _, it := range items {
-		q := `UPDATE messages SET embed_gen = ? WHERE id = ? AND last_modified = ?`
-		res, err := s.db.ExecContext(ctx, q, target, it.ID, it.LastModified)
-		if err != nil {
-			return missed, fmt.Errorf("set embed_gen if unchanged (id=%d): %w", it.ID, err)
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return missed, fmt.Errorf("rows affected (id=%d): %w", it.ID, err)
-		}
-		if n == 0 {
-			missed = append(missed, it.ID)
-		}
+func (s *Store) SetEmbedGenIfUnchanged(ctx context.Context, items []EmbedGenStamp, target int64) (missed []int64, covered int, err error) {
+	type stampResult struct {
+		missed  []int64
+		covered int
 	}
-	return missed, nil
+	result, err := retryBusyWrite(ctx, s, "set embed_gen if unchanged", func() (*stampResult, error) {
+		attempt := &stampResult{}
+		err := s.withConversationPolicyPublication(ctx, func(tx *sql.Tx) error {
+			for _, it := range items {
+				q := `UPDATE messages SET embed_gen = ? WHERE id = ? AND last_modified = ? AND embedding_revision = ? AND (embed_gen IS NULL OR embed_gen <> ?)` + " AND " + FullMessageWhere("messages")
+				res, err := tx.ExecContext(ctx, s.dialect.Rebind(q), target, it.ID, it.LastModified, it.EmbeddingRevision, target)
+				if err != nil {
+					return fmt.Errorf("set embed_gen if unchanged (id=%d): %w", it.ID, err)
+				}
+				n, err := res.RowsAffected()
+				if err != nil {
+					return fmt.Errorf("rows affected (id=%d): %w", it.ID, err)
+				}
+				if n == 0 {
+					var alreadyCovered bool
+					err := tx.QueryRowContext(ctx, s.dialect.Rebind(`SELECT EXISTS(SELECT 1 FROM messages WHERE id = ? AND last_modified = ? AND embedding_revision = ? AND embed_gen = ? AND `+FullMessageWhere("messages")+`)`), it.ID, it.LastModified, it.EmbeddingRevision, target).Scan(&alreadyCovered)
+					if err != nil {
+						return fmt.Errorf("read existing embed_gen (id=%d): %w", it.ID, err)
+					}
+					if !alreadyCovered {
+						attempt.missed = append(attempt.missed, it.ID)
+					}
+				} else {
+					attempt.covered++
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return attempt, nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return result.missed, result.covered, nil
 }
 
 // ResetEmbedGen clears embed_gen (sets it back to NULL) on the given
@@ -200,6 +475,18 @@ func (s *Store) SetEmbedGenIfUnchanged(ctx context.Context, items []EmbedGenStam
 // worker re-embeds it with the corrected content on its next run. Chunked
 // to stay under the driver's bind limit; idempotent.
 func (s *Store) ResetEmbedGen(ctx context.Context, ids []int64) error {
+	return s.resetEmbedGen(ctx, ids, true)
+}
+
+// ResetEmbedGenCoverage clears generation coverage without changing the
+// message input revision. Contextual generation builds use this when a
+// provider rejects an unchanged document: an active generation can still have
+// a valid vector for the current inputs.
+func (s *Store) ResetEmbedGenCoverage(ctx context.Context, ids []int64) error {
+	return s.resetEmbedGen(ctx, ids, false)
+}
+
+func (s *Store) resetEmbedGen(ctx context.Context, ids []int64, advanceRevision bool) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -213,8 +500,11 @@ func (s *Store) ResetEmbedGen(ctx context.Context, ids []int64) error {
 			placeholders[i] = "?"
 			args = append(args, id)
 		}
-		q := `UPDATE messages SET embed_gen = NULL WHERE id IN (` +
-			strings.Join(placeholders, ",") + `)`
+		set := `embed_gen = NULL`
+		if advanceRevision {
+			set += `, embedding_revision = embedding_revision + 1`
+		}
+		q := `UPDATE messages SET ` + set + ` WHERE id IN (` + strings.Join(placeholders, ",") + `)`
 		if _, err := s.db.ExecContext(ctx, q, args...); err != nil {
 			return fmt.Errorf("reset embed_gen: %w", err)
 		}
@@ -233,13 +523,13 @@ func (s *Store) ResetEmbedGen(ctx context.Context, ids []int64) error {
 //     messages with no extractable body that were stamped terminal but
 //     never produced a vector. It is therefore an UPPER bound on the true
 //     embedded count; the embedded/blank split is resolved at the display
-//     layer via the backend's EmbeddedMessageCount (the embeddings table
-//     lives in a separate DB on SQLite, so this single-DB query cannot do
-//     it). blank = stamped - embedded.
+//     layer with the vector backend (the embeddings table lives in a
+//     separate DB on SQLite, so this single-DB query cannot do it; see
+//     ScanEmbeddingCoverage). blank = stamped - embedded.
 //   - blank:    the 3rd return value is always 0 here — it cannot be
 //     computed without the embeddings table. The real blank count is
-//     derived by the caller as stamped - backend.EmbeddedMessageCount(gen)
-//     (see cmd/msgvault/cmd/embeddings_manage.go). Kept in the signature
+//     derived by the caller as stamped - embedded (see
+//     countEmbeddingCoverage in cmd/msgvault/cmd). Kept in the signature
 //     so callers that only need missing (the scheduler/CLI activation gate)
 //     do not have to change.
 //   - missing:  live messages still needing work for activeGen
@@ -250,27 +540,169 @@ func (s *Store) ResetEmbedGen(ctx context.Context, ids []int64) error {
 // activeGen == 0 means "no active/target generation"; then everything
 // live is missing and stamped is 0.
 func (s *Store) CoverageCounts(ctx context.Context, activeGen int64) (live, stamped, blank, missing int64, err error) {
-	return s.CoverageCountsScoped(ctx, activeGen, nil)
+	return s.CoverageCountsScoped(ctx, activeGen, nil, nil)
 }
 
-// CoverageCountsScoped is CoverageCounts limited to the supplied message types.
-// An empty messageTypes slice means the full live corpus.
-func (s *Store) CoverageCountsScoped(ctx context.Context, activeGen int64, messageTypes []string) (live, stamped, blank, missing int64, err error) {
-	live, err = s.countLiveMessagesScoped(ctx, messageTypes)
-	if err != nil {
-		return 0, 0, 0, 0, err
+// EmbeddingCoverageScan configures ScanEmbeddingCoverage. Empty MessageTypes
+// and SourceIDs mean the full live corpus.
+type EmbeddingCoverageScan struct {
+	MessageTypes []string
+	SourceIDs    []int64
+	// BatchSize caps how many IDs one VisitStamped call receives.
+	BatchSize int
+	// VisitStamped receives stamped live messages, mapped to the embedding
+	// revision the snapshot read for each, while the snapshot is still open.
+	VisitStamped func(revisions map[int64]int64) error
+}
+
+// ScanEmbeddingCoverage counts live and stamped messages for activeGen from
+// one repeatable read snapshot and streams the stamped IDs to
+// scan.VisitStamped in batches. A caller that intersects each batch with
+// vectors in a separate database preserves the coverage partition even when
+// an embedding batch commits during the scan.
+func (s *Store) ScanEmbeddingCoverage(
+	ctx context.Context, activeGen int64, scan EmbeddingCoverageScan,
+) (live, stamped int64, err error) {
+	if scan.BatchSize < 1 {
+		return 0, 0, fmt.Errorf("embedding coverage batch size must be positive, got %d", scan.BatchSize)
 	}
-	if activeGen != 0 {
-		liveWhere, liveArgs := liveMessagesWhereWithMessageTypes(messageTypes)
-		q := `SELECT COUNT(*) FROM messages
-		       WHERE embed_gen = ? AND ` + liveWhere
-		args := append([]any{activeGen}, liveArgs...)
-		if err := s.db.QueryRowContext(ctx, q, args...).Scan(&stamped); err != nil {
-			return 0, 0, 0, 0, fmt.Errorf("count stamped: %w", err)
+	err = s.withReadSnapshotContext(ctx, func(tx *loggedTx) error {
+		liveWhere, liveArgs := liveMessagesWhereScoped(scan.MessageTypes, scan.SourceIDs)
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM messages WHERE `+liveWhere,
+			liveArgs...).Scan(&live); err != nil {
+			return fmt.Errorf("count live messages: %w", err)
 		}
+		if activeGen == 0 {
+			return nil
+		}
+		stamped, err = visitStampedMessages(ctx, tx, activeGen, scan)
+		return err
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	return live, stamped, nil
+}
+
+func visitStampedMessages(
+	ctx context.Context, tx *loggedTx, activeGen int64, scan EmbeddingCoverageScan,
+) (int64, error) {
+	liveWhere, liveArgs := liveMessagesWhereScoped(scan.MessageTypes, scan.SourceIDs)
+	query := `SELECT id, embedding_revision FROM messages WHERE embed_gen = ? AND ` + liveWhere + ` ORDER BY id`
+	rows, err := tx.QueryContext(ctx, query, append([]any{activeGen}, liveArgs...)...)
+	if err != nil {
+		return 0, fmt.Errorf("list stamped live messages: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var stamped int64
+	batch := make(map[int64]int64, scan.BatchSize)
+	for rows.Next() {
+		var messageID, revision int64
+		if err := rows.Scan(&messageID, &revision); err != nil {
+			return 0, fmt.Errorf("scan stamped live message: %w", err)
+		}
+		stamped++
+		batch[messageID] = revision
+		if len(batch) == scan.BatchSize {
+			if err := scan.VisitStamped(batch); err != nil {
+				return 0, err
+			}
+			batch = make(map[int64]int64, scan.BatchSize)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("iterate stamped live messages: %w", err)
+	}
+	if len(batch) > 0 {
+		if err := scan.VisitStamped(batch); err != nil {
+			return 0, err
+		}
+	}
+	return stamped, nil
+}
+
+// CoverageCountsScoped is CoverageCounts limited to the supplied message
+// types and source IDs. Empty messageTypes and sourceIDs slices mean the
+// full live corpus.
+func (s *Store) CoverageCountsScoped(ctx context.Context, activeGen int64, messageTypes []string, sourceIDs []int64) (live, stamped, blank, missing int64, err error) {
+	q, args := coverageCountsScopedQuery(activeGen, messageTypes, sourceIDs)
+	if err := s.db.QueryRowContext(ctx, q, args...).Scan(&live, &stamped); err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("count live embedding coverage: %w", err)
 	}
 	missing = max(live-stamped, 0)
 	return live, stamped, 0, missing, nil
+}
+
+// CoverageCountsScopedUnbounded counts like CoverageCountsScoped without
+// PostgreSQL's pool-wide statement timeout, so on a large archive the count is
+// bounded only by ctx. The timeout is lifted for this transaction alone.
+func (s *Store) CoverageCountsScopedUnbounded(ctx context.Context, activeGen int64, messageTypes []string, sourceIDs []int64) (live, stamped, blank, missing int64, err error) {
+	q, args := coverageCountsScopedQuery(activeGen, messageTypes, sourceIDs)
+	err = s.runMaintenance(ctx, func(ctx context.Context, tx *loggedTx) error {
+		return tx.QueryRowContext(ctx, q, args...).Scan(&live, &stamped)
+	})
+	if err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("count live embedding coverage: %w", err)
+	}
+	missing = max(live-stamped, 0)
+	return live, stamped, 0, missing, nil
+}
+
+func coverageCountsScopedQuery(activeGen int64, messageTypes []string, sourceIDs []int64) (string, []any) {
+	liveWhere, liveArgs := liveMessagesWhereScoped(messageTypes, sourceIDs)
+	q := `SELECT COUNT(*),
+		COALESCE(SUM(CASE WHEN ? <> 0 AND embed_gen = ? THEN 1 ELSE 0 END), 0)
+		FROM messages WHERE ` + liveWhere
+	return q, append([]any{activeGen, activeGen}, liveArgs...)
+}
+
+// EmbeddingConvergenceCounts partitions message coverage for the contextual
+// worker without changing the historical CoverageCounts contract. Contextual
+// rows are exactly live Beeper and meeting-transcript messages. Every other
+// live message type is ordinary. The three total fields always equal the sum
+// of their contextual and ordinary counterparts.
+type EmbeddingConvergenceCounts struct {
+	Live    int64
+	Stamped int64
+	Missing int64
+
+	ContextualLive    int64
+	ContextualStamped int64
+	ContextualMissing int64
+
+	OrdinaryLive    int64
+	OrdinaryStamped int64
+	OrdinaryMissing int64
+}
+
+// ContextualConvergenceCounts reports the coverage partition used by
+// contextual-generation convergence checks. activeGen == 0 stamps no row, so
+// every live row is missing in both partitions.
+func (s *Store) ContextualConvergenceCounts(ctx context.Context, activeGen int64) (EmbeddingConvergenceCounts, error) {
+	liveWhere := LiveMessagesWhere("", true)
+	query := `SELECT
+		COUNT(*),
+		COALESCE(SUM(CASE WHEN ? <> 0 AND embed_gen = ? THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN message_type IN ('beeper', 'meeting_transcript') THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN message_type IN ('beeper', 'meeting_transcript')
+		                       AND ? <> 0 AND embed_gen = ? THEN 1 ELSE 0 END), 0)
+		FROM messages WHERE ` + liveWhere
+	var counts EmbeddingConvergenceCounts
+	err := s.db.QueryRowContext(ctx, s.dialect.Rebind(query),
+		activeGen, activeGen, activeGen, activeGen).Scan(
+		&counts.Live, &counts.Stamped,
+		&counts.ContextualLive, &counts.ContextualStamped,
+	)
+	if err != nil {
+		return EmbeddingConvergenceCounts{}, fmt.Errorf("count contextual embedding convergence: %w", err)
+	}
+	counts.Missing = max(counts.Live-counts.Stamped, 0)
+	counts.ContextualMissing = max(counts.ContextualLive-counts.ContextualStamped, 0)
+	counts.OrdinaryLive = max(counts.Live-counts.ContextualLive, 0)
+	counts.OrdinaryStamped = max(counts.Stamped-counts.ContextualStamped, 0)
+	counts.OrdinaryMissing = max(counts.OrdinaryLive-counts.OrdinaryStamped, 0)
+	return counts, nil
 }
 
 // MissingCount returns just the "missing" coverage figure for activeGen
@@ -278,13 +710,14 @@ func (s *Store) CoverageCountsScoped(ctx context.Context, activeGen int64, messa
 // activeGen). It is a thin accessor for the scheduler/CLI activation
 // gates, which only consult the missing count; missing = live - stamped.
 func (s *Store) MissingCount(ctx context.Context, activeGen int64) (int64, error) {
-	return s.MissingCountScoped(ctx, activeGen, nil)
+	return s.MissingCountScoped(ctx, activeGen, nil, nil)
 }
 
-// MissingCountScoped is MissingCount limited to the supplied message types.
-// An empty messageTypes slice means the full live corpus.
-func (s *Store) MissingCountScoped(ctx context.Context, activeGen int64, messageTypes []string) (int64, error) {
-	live, err := s.countLiveMessagesScoped(ctx, messageTypes)
+// MissingCountScoped is MissingCount limited to the supplied message types
+// and source IDs. Empty messageTypes and sourceIDs slices mean the full
+// live corpus.
+func (s *Store) MissingCountScoped(ctx context.Context, activeGen int64, messageTypes []string, sourceIDs []int64) (int64, error) {
+	live, err := s.countLiveMessagesScoped(ctx, messageTypes, sourceIDs)
 	if err != nil {
 		return 0, err
 	}
@@ -292,7 +725,7 @@ func (s *Store) MissingCountScoped(ctx context.Context, activeGen int64, message
 		return live, nil
 	}
 	var stamped int64
-	liveWhere, liveArgs := liveMessagesWhereWithMessageTypes(messageTypes)
+	liveWhere, liveArgs := liveMessagesWhereScoped(messageTypes, sourceIDs)
 	q := `SELECT COUNT(*) FROM messages
 	       WHERE embed_gen = ? AND ` + liveWhere
 	args := append([]any{activeGen}, liveArgs...)
@@ -304,9 +737,9 @@ func (s *Store) MissingCountScoped(ctx context.Context, activeGen int64, message
 
 // countLiveMessages returns the total live-message count. Shared by
 // CoverageCounts; kept separate so the live-predicate stays in one place.
-func (s *Store) countLiveMessagesScoped(ctx context.Context, messageTypes []string) (int64, error) {
+func (s *Store) countLiveMessagesScoped(ctx context.Context, messageTypes []string, sourceIDs []int64) (int64, error) {
 	var n int64
-	liveWhere, args := liveMessagesWhereWithMessageTypes(messageTypes)
+	liveWhere, args := liveMessagesWhereScoped(messageTypes, sourceIDs)
 	q := `SELECT COUNT(*) FROM messages WHERE ` + liveWhere
 	if err := s.db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
 		return 0, fmt.Errorf("count live messages: %w", err)
@@ -314,19 +747,30 @@ func (s *Store) countLiveMessagesScoped(ctx context.Context, messageTypes []stri
 	return n, nil
 }
 
-func liveMessagesWhereWithMessageTypes(messageTypes []string) (string, []any) {
-	where := LiveMessagesWhere("", true)
+// liveMessagesWhereScoped builds the live-messages predicate narrowed by the
+// embed build scope: message_type IN (...) and/or source_id IN (...). Empty
+// slices leave that dimension unrestricted.
+func liveMessagesWhereScoped(messageTypes []string, sourceIDs []int64) (string, []any) {
+	where := LiveMessagesWhere("", true) + " AND " + FullMessageWhere("messages")
+	var args []any
 	types := normalizeMessageTypes(messageTypes)
-	if len(types) == 0 {
-		return where, nil
+	if len(types) > 0 {
+		placeholders := make([]string, len(types))
+		for i, typ := range types {
+			placeholders[i] = "?"
+			args = append(args, typ)
+		}
+		where += " AND message_type IN (" + strings.Join(placeholders, ",") + ")"
 	}
-	placeholders := make([]string, len(types))
-	args := make([]any, len(types))
-	for i, typ := range types {
-		placeholders[i] = "?"
-		args[i] = typ
+	ids := normalizeScopeSourceIDs(sourceIDs)
+	if len(ids) > 0 {
+		placeholders := make([]string, len(ids))
+		for i, id := range ids {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		where += " AND source_id IN (" + strings.Join(placeholders, ",") + ")"
 	}
-	where += " AND message_type IN (" + strings.Join(placeholders, ",") + ")"
 	return where, args
 }
 
@@ -346,6 +790,27 @@ func normalizeMessageTypes(messageTypes []string) []string {
 		}
 		seen[typ] = struct{}{}
 		out = append(out, typ)
+	}
+	return out
+}
+
+// normalizeScopeSourceIDs de-duplicates scope source IDs and drops
+// non-positive values so the IN clause binds a minimal, valid set.
+func normalizeScopeSourceIDs(sourceIDs []int64) []int64 {
+	if len(sourceIDs) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(sourceIDs))
+	out := make([]int64, 0, len(sourceIDs))
+	for _, id := range sourceIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
 	}
 	return out
 }

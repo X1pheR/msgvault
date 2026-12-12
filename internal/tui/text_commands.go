@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	tea "charm.land/bubbletea/v2"
@@ -29,14 +30,25 @@ type textAggregateLoadedMsg struct {
 // textMessagesLoadedMsg is sent when text conversation messages are loaded.
 type textMessagesLoadedMsg struct {
 	messages               []query.MessageSummary
+	query                  string
 	err                    error
 	requestID              uint64
+	presentationGeneration uint64
+}
+
+type textMessageLoadedMsg struct {
+	detail                 *query.MessageDetail
+	err                    error
+	requestID              uint64
+	conversationID         int64
+	messageID              int64
 	presentationGeneration uint64
 }
 
 // textSearchResultMsg is sent when text search results are loaded.
 type textSearchResultMsg struct {
 	messages               []query.MessageSummary
+	query                  string
 	err                    error
 	requestID              uint64
 	presentationGeneration uint64
@@ -57,6 +69,7 @@ func (m *Model) nextTextRequestID() uint64 {
 func (m *Model) loadTextConversations() tea.Cmd {
 	te := m.textEngine
 	filter := m.textState.filter
+	filter.SourceID = m.textState.sourceID
 	requestID := m.nextTextRequestID()
 	presentationGeneration := m.presentationGeneration
 	return safeCmdWithPanic(
@@ -91,6 +104,7 @@ func (m *Model) loadTextAggregate() tea.Cmd {
 	te := m.textEngine
 	vt := m.textState.viewType
 	filter := m.textState.filter
+	filter.SourceID = m.textState.sourceID
 	requestID := m.nextTextRequestID()
 	presentationGeneration := m.presentationGeneration
 	return safeCmdWithPanic(
@@ -133,6 +147,7 @@ func (m *Model) loadTextMessages() tea.Cmd {
 	te := m.textEngine
 	convID := m.textState.selectedConvID
 	filter := m.textState.filter
+	filter.SourceID = m.textState.sourceID
 	requestID := m.nextTextRequestID()
 	presentationGeneration := m.presentationGeneration
 	return safeCmdWithPanic(
@@ -141,7 +156,7 @@ func (m *Model) loadTextMessages() tea.Cmd {
 				context.Background(), convID, filter,
 			)
 			return textMessagesLoadedMsg{
-				messages: msgs, err: err, requestID: requestID,
+				messages: msgs, query: filter.SearchQuery, err: err, requestID: requestID,
 				presentationGeneration: presentationGeneration,
 			}
 		},
@@ -155,18 +170,70 @@ func (m *Model) loadTextMessages() tea.Cmd {
 	)
 }
 
+func (m *Model) loadTextMessage(messageID int64) tea.Cmd {
+	engine := m.engine
+	requestID := m.nextTextRequestID()
+	conversationID := m.textState.selectedConvID
+	presentationGeneration := m.presentationGeneration
+	return safeCmdWithPanic(
+		func() tea.Msg {
+			detail, err := engine.GetMessage(context.Background(), messageID)
+			if err == nil && detail == nil {
+				err = errors.New("message detail is empty")
+			}
+			return textMessageLoadedMsg{
+				detail: detail, err: err, requestID: requestID,
+				conversationID: conversationID, messageID: messageID,
+				presentationGeneration: presentationGeneration,
+			}
+		},
+		func(r any) tea.Msg {
+			return textMessageLoadedMsg{
+				err: fmt.Errorf("text message detail panic: %v", r), requestID: requestID,
+				conversationID: conversationID, messageID: messageID,
+				presentationGeneration: presentationGeneration,
+			}
+		},
+	)
+}
+
+func (m Model) handleTextMessageLoaded(msg textMessageLoadedMsg) (tea.Model, tea.Cmd) {
+	if m.mode != modeTexts || m.presentationGeneration != msg.presentationGeneration ||
+		m.textRequestID != msg.requestID || m.textState.level != textLevelDetail ||
+		m.textState.selectedConvID != msg.conversationID ||
+		m.textState.selectedMessageID != msg.messageID {
+		return m, nil
+	}
+	m.finishModePresentation(modeTexts, msg.presentationGeneration)
+	if msg.err != nil {
+		m.err = query.HintRepairEncoding(msg.err)
+		m.modal = modalError
+		m.modalResult = m.err.Error()
+		return m, nil
+	}
+	m.err = nil
+	if m.modal == modalError {
+		m.modal = modalNone
+	}
+	m.messageDetail = msg.detail
+	m.detailScroll = 0
+	m.updateDetailLineCount()
+	return m, nil
+}
+
 // loadTextSearch executes a text message search.
 func (m *Model) loadTextSearch(searchQuery string) tea.Cmd {
 	te := m.textEngine
+	sourceID := m.textState.sourceID
 	requestID := m.nextTextRequestID()
 	presentationGeneration := m.presentationGeneration
 	return safeCmdWithPanic(
 		func() tea.Msg {
 			msgs, err := te.TextSearch(
-				context.Background(), searchQuery, 100, 0,
+				context.Background(), searchQuery, sourceID, 100, 0,
 			)
 			return textSearchResultMsg{
-				messages: msgs, err: err, requestID: requestID,
+				messages: msgs, query: searchQuery, err: err, requestID: requestID,
 				presentationGeneration: presentationGeneration,
 			}
 		},
@@ -190,7 +257,23 @@ func (m *Model) loadTextData() tea.Cmd {
 		return m.loadTextConversations()
 	case textLevelTimeline:
 		return m.loadTextMessages()
+	case textLevelDetail:
+		return nil
 	default:
 		return m.loadTextAggregate()
+	}
+}
+
+func (m *Model) textPresentationLoadCmd() tea.Cmd {
+	switch {
+	case m.textState.level == textLevelDetail:
+		if m.messageDetail == nil && m.textState.selectedMessageID > 0 {
+			return m.loadTextMessage(m.textState.selectedMessageID)
+		}
+		return nil
+	case m.textState.level == textLevelTimeline && m.textState.globalSearchTimeline:
+		return nil
+	default:
+		return m.loadTextData()
 	}
 }

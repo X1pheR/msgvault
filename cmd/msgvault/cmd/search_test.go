@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -8,11 +9,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -20,7 +21,83 @@ import (
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/testutil"
 )
+
+func TestSummaryTableText(t *testing.T) {
+	tests := []struct {
+		name, subject, snippet, want string
+	}{
+		{"subject wins", "Quarterly review", "When: tomorrow", "Quarterly review"},
+		{"chat uses snippet", "", "are we still on for Friday", "are we still on for Friday"},
+		{"blank subject uses snippet", "   ", "see attached", "see attached"},
+		{"escape-only subject uses snippet", "\x1b[31m", "line one\n\tline two", "line one line two"},
+		{"control-only subject uses snippet", "\x00\x07", "see attached", "see attached"},
+		{"whitespace collapses", "", "line one\n\tline two  ", "line one line two"},
+		{"terminal controls removed", "", "hi\x1b]0;bad title\a there\x1b[31m!", "hi there!"},
+		{"empty", "", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, summaryTableText(tt.subject, tt.snippet))
+		})
+	}
+}
+
+func TestFormatSummarySize(t *testing.T) {
+	assert.Equal(t, "-", formatSummarySize(0))
+	assert.Equal(t, "-", formatSummarySize(-1))
+	assert.Equal(t, "1.0K", formatSummarySize(1043))
+}
+
+func TestWriteSearchResultsTableShowsChatSnippetAndUnknownSize(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	results := []query.MessageSummary{
+		{ID: 101, SentAt: time.Date(2026, 11, 5, 17, 0, 0, 0, time.UTC), FromEmail: "alice@example.com", Subject: "Concert tickets", Snippet: "When: Nov 5", SizeEstimate: 1043},
+		{ID: 102, SentAt: time.Date(2026, 8, 11, 15, 46, 5, 0, time.UTC), FromName: "Bob\x1b[31m Example", Snippet: "this is the\nband", HasAttachments: true, AttachmentCount: 1},
+	}
+	var buf bytes.Buffer
+	require.NoError(writeSearchResultsTable(&buf, results))
+	lines := strings.Split(buf.String(), "\n")
+	require.GreaterOrEqual(len(lines), 4)
+	assert.Contains(lines[2], "Concert tickets")
+	assert.Contains(lines[2], "1.0K")
+	assert.Contains(lines[3], "this is the band")
+	assert.Contains(lines[3], "Bob Example")
+	assert.NotContains(lines[3], "0B")
+	assert.NotContains(buf.String(), "\x1b")
+	assert.True(strings.HasSuffix(strings.TrimRight(lines[3], " "), " -"))
+	assert.Contains(buf.String(), "Showing 2 results")
+}
+
+// These entry points write to a real pipe, so terminal-only limits must not apply.
+func TestSearchTableFullTextInPipe(t *testing.T) {
+	assert := assert.New(t)
+	from := strings.Repeat("sender", 10) + "@example.com"
+	subject := strings.Repeat("long subject ", 10) + "final words"
+	snippet := strings.Repeat("chat snippet ", 10) + "last words"
+	done := captureStdout(t)
+	err := outputSearchResultsTable([]query.MessageSummary{
+		{ID: 1, FromEmail: from, Subject: "\x1b[31m" + subject + "\n"},
+		{ID: 2, FromName: from, Snippet: "\t" + snippet + "\x1b[0m"},
+	})
+	output := done()
+	require.NoError(t, err)
+	assert.Contains(output, from)
+	assert.Contains(output, subject)
+	assert.Contains(output, snippet)
+	assert.NotContains(output, "\x1b")
+}
+
+type failingSearchWriter struct{}
+
+func (failingSearchWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestWriteSearchResultsTableReturnsWriterError(t *testing.T) {
+	err := writeSearchResultsTable(failingSearchWriter{}, []query.MessageSummary{{ID: 1}})
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+}
 
 // captureStdout redirects os.Stdout to a pipe and returns a function
 // that restores the original stdout and returns captured output.
@@ -82,6 +159,8 @@ func captureStderr(t *testing.T) func() string {
 }
 
 func resetSearchFlags() {
+	searchShowSnippet = false
+	searchSort = ""
 	searchAccount = ""
 	searchCollection = ""
 	searchLimit = 50
@@ -89,19 +168,14 @@ func resetSearchFlags() {
 	searchJSON = false
 	searchMode = "fts"
 	searchExplain = false
+	searchIncludeCold = false
+	searchDeletionScope = "active"
 	searchMessageTypes = nil
 	// Cobra remembers per-flag `Changed` state on the global searchCmd
 	// across test invocations. Without clearing it, mutually-exclusive
 	// pairs (--account / --collection) trip when a subsequent test only
 	// passes one of them.
 	searchCmd.Flags().VisitAll(func(f *pflag.Flag) { f.Changed = false })
-}
-
-func TestSearchCmd_HelpMentionsMeetingTranscripts(t *testing.T) {
-	assert.Contains(t, searchCmd.Long, "meeting_transcript", "operator help")
-	messageTypeFlag := searchCmd.Flags().Lookup("message-type")
-	require.NotNil(t, messageTypeFlag)
-	assert.Contains(t, messageTypeFlag.Usage, "meeting_transcript", "flag help")
 }
 
 func TestSummaryFromDisplayFallsBackForPhoneMessages(t *testing.T) {
@@ -136,6 +210,9 @@ func TestSummaryFromDisplayFallsBackForPhoneMessages(t *testing.T) {
 }
 
 func TestSearchCmd_AccountFlagForwardsToRemoteHTTP(t *testing.T) {
+	cfg := testConfigValue()
+	useLocal := false
+
 	require := require.New(t)
 	assert := assert.New(t)
 	savedCfg := cfg
@@ -158,11 +235,14 @@ func TestSearchCmd_AccountFlagForwardsToRemoteHTTP(t *testing.T) {
 	defer srv.Close()
 
 	cfg = &config.Config{}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 	cfg.Remote.URL = srv.URL
 	cfg.Remote.AllowInsecure = true
 	useLocal = false
 
 	root := newTestRootCmd()
+	root.SetContext(testCtx)
 	root.AddCommand(searchCmd)
 	root.SetArgs([]string{"search", "--account", "alice@example.com", "hello"})
 
@@ -172,6 +252,9 @@ func TestSearchCmd_AccountFlagForwardsToRemoteHTTP(t *testing.T) {
 }
 
 func TestSearchCmd_MessageTypeFlagForwardsToRemoteMode(t *testing.T) {
+	cfg := testConfigValue()
+	useLocal := false
+
 	savedCfg := cfg
 	savedUseLocal := useLocal
 	defer func() {
@@ -194,11 +277,14 @@ func TestSearchCmd_MessageTypeFlagForwardsToRemoteMode(t *testing.T) {
 	defer srv.Close()
 
 	cfg = &config.Config{}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 	cfg.Remote.URL = srv.URL
 	cfg.Remote.AllowInsecure = true
 	useLocal = false
 
 	root := newTestRootCmd()
+	root.SetContext(testCtx)
 	root.AddCommand(searchCmd)
 	root.SetArgs([]string{"search", "--message-type", "sms", "lunch"})
 
@@ -207,7 +293,121 @@ func TestSearchCmd_MessageTypeFlagForwardsToRemoteMode(t *testing.T) {
 	assert.Equal(t, "lunch", gotQuery, "remote query should keep search terms")
 }
 
+func TestSearchCmd_MessageTypeFlagAcceptsImportedTypes(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	defer resetSearchFlags()
+
+	var gotType string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotType = r.URL.Query().Get("message_type")
+		w.Header().Set("Content-Type", "application/json")
+		assert.NoError(json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{}}), "write response")
+	}))
+	defer srv.Close()
+
+	run := func(messageType string) error {
+		resetSearchFlags()
+		cfg := &config.Config{}
+		cfg.Remote.URL = srv.URL
+		cfg.Remote.AllowInsecure = true
+		root := newTestRootCmd()
+		root.SetContext(testInvocationContext(t.Context(), cfg, invocationOptions{}))
+		root.AddCommand(searchCmd)
+		root.SetArgs([]string{"search", "--message-type", messageType, "release"})
+		return root.Execute()
+	}
+
+	// A type no list in msgvault knows: imports choose their own.
+	require.NoError(run("bookmark"), "an imported type should be forwarded")
+	assert.Equal("bookmark", gotType, "message_type query")
+
+	gotType = ""
+	err := run("Feed-Item")
+	require.Error(err, "a malformed type should fail before the request")
+	assert.Contains(err.Error(), `invalid --message-type: "Feed-Item"`)
+	assert.Empty(gotType, "no request for a malformed type")
+}
+
+func TestSearchCmd_DeletionScopeForwardsToRemoteFTS(t *testing.T) {
+	cfg := testConfigValue()
+	useLocal := false
+
+	savedCfg := cfg
+	savedUseLocal := useLocal
+	defer func() {
+		cfg = savedCfg
+		useLocal = savedUseLocal
+		resetSearchFlags()
+	}()
+
+	searchRequests := &atomic.Int32{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/health" {
+			_, _ = w.Write([]byte(`{"status":"ok","api_schema_version":"2.12.0"}`))
+			return
+		}
+		searchRequests.Add(1)
+		assert.Equal(t, "/api/v1/cli/search", r.URL.Path, "path")
+		assert.Equal(t, "deleted", r.URL.Query().Get("deletion_scope"), "deletion_scope query")
+		_, _ = w.Write([]byte(`{"results":[]}`))
+	}))
+	defer srv.Close()
+
+	cfg = &config.Config{}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
+	cfg.Remote.URL = srv.URL
+	cfg.Remote.AllowInsecure = true
+	useLocal = false
+
+	root := newTestRootCmd()
+	root.SetContext(testCtx)
+	root.AddCommand(searchCmd)
+	root.SetArgs([]string{"search", "--deletion-scope", "deleted", "statement"})
+
+	err := root.Execute()
+	require.NoError(t, err, "source-deleted FTS search")
+	assert.Equal(t, int32(1), searchRequests.Load(), "search endpoint calls")
+}
+
+func TestSearchCmd_DeletionScopeRejectsInvalidValue(t *testing.T) {
+	defer resetSearchFlags()
+
+	root := newTestRootCmd()
+	root.AddCommand(searchCmd)
+	root.SetArgs([]string{"search", "--deletion-scope", "trash", "statement"})
+
+	err := root.Execute()
+	require.Error(t, err, "invalid deletion scope")
+	assert.ErrorContains(t, err, `invalid --deletion-scope: "trash" (want active|deleted|any)`)
+}
+
+func TestSearchCmd_DeletionScopeRejectsVectorAndHybrid(t *testing.T) {
+	for _, mode := range []string{"vector", "hybrid"} {
+		t.Run(mode, func(t *testing.T) {
+			defer resetSearchFlags()
+
+			root := newTestRootCmd()
+			root.AddCommand(searchCmd)
+			root.SetArgs([]string{
+				"search", "--mode", mode,
+				"--deletion-scope", "any", "statement",
+			})
+
+			err := root.Execute()
+			require.Error(t, err, "non-active semantic deletion scope")
+			assert.ErrorContains(t, err,
+				"--deletion-scope=any is only supported with --mode=fts; vector and hybrid indexes cover active messages only")
+		})
+	}
+}
+
 func TestSearchCmd_FTSUsesLocalDaemonHTTPAndPreservesJSONOutput(t *testing.T) {
+	cfg := testConfigValue()
+	useLocal := false
+
 	require := require.New(t)
 	assert := assert.New(t)
 	dataDir := t.TempDir()
@@ -227,10 +427,12 @@ func TestSearchCmd_FTSUsesLocalDaemonHTTPAndPreservesJSONOutput(t *testing.T) {
 		Data:    config.DataConfig{DataDir: dataDir},
 		Remote:  config.RemoteConfig{URL: "http://configured-daemonclient.invalid"},
 	}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{useLocal: true})
 	useLocal = true
 
 	done := captureStdout(t)
 	root := newTestRootCmd()
+	root.SetContext(testCtx)
 	root.AddCommand(searchCmd)
 	root.SetArgs([]string{"search", "--json", "lunch"})
 
@@ -240,10 +442,14 @@ func TestSearchCmd_FTSUsesLocalDaemonHTTPAndPreservesJSONOutput(t *testing.T) {
 
 	assert.Equal(1, int(searchRequests.Load()), "search endpoint calls")
 	assert.Contains(out, `"subject": "Lunch"`, "JSON output should preserve local result shape")
+	assert.Contains(out, `"hidden_text_present": true`)
 	assert.NotContains(out, `"total"`, "local JSON search output is a bare result array")
 }
 
 func TestSearchCmd_FTSCollectionSearchUsesDaemonHTTPAndPreservesBanner(t *testing.T) {
+	cfg := testConfigValue()
+	useLocal := false
+
 	require := require.New(t)
 	assert := assert.New(t)
 	dataDir := t.TempDir()
@@ -263,11 +469,15 @@ func TestSearchCmd_FTSCollectionSearchUsesDaemonHTTPAndPreservesBanner(t *testin
 		Data:    config.DataConfig{DataDir: dataDir},
 		Remote:  config.RemoteConfig{URL: "http://configured-daemonclient.invalid"},
 	}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 	useLocal = true
+	invocationFromContext(testCtx).options.useLocal = true
 
 	doneOut := captureStdout(t)
 	doneErr := captureStderr(t)
 	root := newTestRootCmd()
+	root.SetContext(testCtx)
 	root.AddCommand(searchCmd)
 	root.SetArgs([]string{"search", "--collection", "Important", "--json"})
 
@@ -328,6 +538,7 @@ func searchHTTPDaemon(t *testing.T) (*httptest.Server, *atomic.Int32) {
 				"conversation_id": 7,
 				"subject": "Lunch",
 				"snippet": "see you there",
+				"hidden_text_present": true,
 				"from_email": "alice@example.com",
 				"sent_at": "2024-01-02T03:04:05Z",
 				"size_estimate": 123,
@@ -342,26 +553,35 @@ func searchHTTPDaemon(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	return server, searchRequests
 }
 
-// TestSearchCmd_PrintsBackgroundIndexNote verifies the CLI caveats results
-// whenever the daemon reports the FTS index is not yet known complete: a
-// rebuild in progress (index_state="building") and an unfinished completeness
-// probe (index_state="checking") get distinct notes; a complete index gets
-// none.
+// TestSearchCmd_PrintsBackgroundIndexNote keeps index advice separate from JSON results.
 func TestSearchCmd_PrintsBackgroundIndexNote(t *testing.T) {
+	cfg := testConfigValue()
+	useLocal := false
+
 	tests := []struct {
 		name       string
 		indexState string
 		wantNote   string
 	}{
 		{
-			name:       "building warns about the rebuild",
-			indexState: "building",
-			wantNote:   "the search index is being rebuilt in the background; results may be incomplete",
+			name:       "awaiting owner warns",
+			indexState: "awaiting_owner",
+			wantNote:   "run rebuild-fts with owner access",
 		},
 		{
-			name:       "checking warns the probe has not finished",
+			name:       "unverified check warns",
+			indexState: "unverified",
+			wantNote:   "couldn't check the text-search index, so results may miss messages. Search again or run msgvault rebuild-fts.",
+		},
+		{
+			name:       "building warns about rebuilding or awaiting rebuild",
+			indexState: "building",
+			wantNote:   "the search index is rebuilding or awaiting a rebuild in the background; results may be incomplete",
+		},
+		{
+			name:       "checking alone prints no note",
 			indexState: "checking",
-			wantNote:   "search index completeness is still being verified in the background; results may be incomplete",
+			wantNote:   "",
 		},
 		{
 			name:       "complete index prints no note",
@@ -408,13 +628,16 @@ func TestSearchCmd_PrintsBackgroundIndexNote(t *testing.T) {
 				HomeDir: dataDir,
 				Data:    config.DataConfig{DataDir: dataDir},
 			}
+			testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+			invocationFromContext(testCtx).options.useLocal = true
 			useLocal = true
 
 			doneOut := captureStdout(t)
 			doneErr := captureStderr(t)
 			root := newTestRootCmd()
+			root.SetContext(testCtx)
 			root.AddCommand(searchCmd)
-			root.SetArgs([]string{"search", "lunch"})
+			root.SetArgs([]string{"search", "lunch", "--json"})
 
 			err := root.Execute()
 			out := doneOut()
@@ -422,8 +645,10 @@ func TestSearchCmd_PrintsBackgroundIndexNote(t *testing.T) {
 			require.NoError(err, "search command")
 
 			assert.Contains(out, "Lunch", "results still print")
+			assert.True(strings.HasPrefix(strings.TrimSpace(out), "["), "JSON remains an array")
+			assert.NotContains(out, "Note:")
 			if tt.wantNote == "" {
-				assert.NotContains(errOut, "Note:", "no index note for a complete index")
+				assert.NotContains(errOut, "Note:", "no index note without a known gap")
 			} else {
 				assert.Contains(errOut, tt.wantNote, "index state note")
 			}
@@ -432,24 +657,24 @@ func TestSearchCmd_PrintsBackgroundIndexNote(t *testing.T) {
 }
 
 func TestSearchCmd_AccountFlagWithoutQuery(t *testing.T) {
+	cfg := testConfigValue()
+	useLocal := false
+
 	require := require.New(t)
 	assert := assert.New(t)
 	tmpDir := t.TempDir()
 	dbPath := tmpDir + "/msgvault.db"
 
-	s, err := store.Open(dbPath)
-	require.NoError(err, "open store")
-	require.NoError(s.InitSchema(), "init schema")
-	t.Cleanup(func() { _ = s.Close() })
+	s := testutil.NewSQLiteTestStoreAt(t, dbPath)
 
 	// Seed two accounts with one message each.
 	src1, err := s.GetOrCreateSource("gmail", "alice@example.com")
 	require.NoError(err, "create source 1")
 	src2, err := s.GetOrCreateSource("gmail", "bob@example.com")
 	require.NoError(err, "create source 2")
-	conv1, err := s.EnsureConversation(src1.ID, "c1", "")
+	conv1, err := s.EnsureConversation(t.Context(), src1.ID, "c1", "")
 	require.NoError(err, "create conv 1")
-	conv2, err := s.EnsureConversation(src2.ID, "c2", "")
+	conv2, err := s.EnsureConversation(t.Context(), src2.ID, "c2", "")
 	require.NoError(err, "create conv 2")
 	_, err = s.UpsertMessage(&store.Message{
 		SourceID: src1.ID, ConversationID: conv1,
@@ -480,12 +705,16 @@ func TestSearchCmd_AccountFlagWithoutQuery(t *testing.T) {
 		Data:    config.DataConfig{DataDir: tmpDir},
 		Remote:  config.RemoteConfig{URL: "http://configured-daemonclient.invalid"},
 	}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 	useLocal = true
+	invocationFromContext(testCtx).options.useLocal = true
 
 	// Search with --account only (no query terms) — must succeed.
 	done := captureStdout(t)
 
 	root := newTestRootCmd()
+	root.SetContext(testCtx)
 	root.AddCommand(searchCmd)
 	root.SetArgs([]string{
 		"search", "--account", "alice@example.com", "--json",
@@ -500,18 +729,18 @@ func TestSearchCmd_AccountFlagWithoutQuery(t *testing.T) {
 }
 
 func TestSearchCmd_MessageTypeFlagScopesResults(t *testing.T) {
+	cfg := testConfigValue()
+	useLocal := false
+
 	require := require.New(t)
 	assert := assert.New(t)
 	tmpDir := t.TempDir()
 	dbPath := tmpDir + "/msgvault.db"
 
-	s, err := store.Open(dbPath)
-	require.NoError(err, "open store")
-	require.NoError(s.InitSchema(), "init schema")
-	t.Cleanup(func() { _ = s.Close() })
+	s := testutil.NewSQLiteTestStoreAt(t, dbPath)
 	src, err := s.GetOrCreateSource("gmail", "alice@example.com")
 	require.NoError(err, "create source")
-	emailConv, err := s.EnsureConversation(src.ID, "email-thread", "")
+	emailConv, err := s.EnsureConversation(t.Context(), src.ID, "email-thread", "")
 	require.NoError(err, "create email conversation")
 	calendarConv, err := s.EnsureConversationWithType(src.ID, "calendar-thread", "calendar_event", "")
 	require.NoError(err, "create calendar conversation")
@@ -544,10 +773,14 @@ func TestSearchCmd_MessageTypeFlagScopesResults(t *testing.T) {
 		Data:    config.DataConfig{DataDir: tmpDir},
 		Remote:  config.RemoteConfig{URL: "http://configured-daemonclient.invalid"},
 	}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 	useLocal = true
+	invocationFromContext(testCtx).options.useLocal = true
 
 	done := captureStdout(t)
 	root := newTestRootCmd()
+	root.SetContext(testCtx)
 	root.AddCommand(searchCmd)
 	root.SetArgs([]string{
 		"search", "--message-type", "calendar_event", "--json",
@@ -560,6 +793,8 @@ func TestSearchCmd_MessageTypeFlagScopesResults(t *testing.T) {
 }
 
 func TestSearchCmd_InvalidQueryFailsFastWithoutDB(t *testing.T) {
+	cfg := testConfigValue()
+
 	savedCfg := cfg
 	defer func() { cfg = savedCfg; resetSearchFlags() }()
 
@@ -569,8 +804,11 @@ func TestSearchCmd_InvalidQueryFailsFastWithoutDB(t *testing.T) {
 		HomeDir: "/nonexistent",
 		Data:    config.DataConfig{DataDir: "/nonexistent"},
 	}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 
 	root := newTestRootCmd()
+	root.SetContext(testCtx)
 	root.AddCommand(searchCmd)
 	root.SetArgs([]string{"search", "before:not-a-date"})
 
@@ -584,17 +822,17 @@ func TestSearchCmd_InvalidQueryFailsFastWithoutDB(t *testing.T) {
 }
 
 func TestSearchCmd_AccountFlagDoesNotLeakAcrossInvocations(t *testing.T) {
+	cfg := testConfigValue()
+	useLocal := false
+
 	require := require.New(t)
 	tmpDir := t.TempDir()
 	dbPath := tmpDir + "/msgvault.db"
 
-	s, err := store.Open(dbPath)
-	require.NoError(err, "open store")
-	require.NoError(s.InitSchema(), "init schema")
-	t.Cleanup(func() { _ = s.Close() })
+	s := testutil.NewSQLiteTestStoreAt(t, dbPath)
 	src, err := s.GetOrCreateSource("gmail", "alice@example.com")
 	require.NoError(err, "create source")
-	conv, err := s.EnsureConversation(src.ID, "c1", "")
+	conv, err := s.EnsureConversation(t.Context(), src.ID, "c1", "")
 	require.NoError(err, "create conv")
 	_, err = s.UpsertMessage(&store.Message{
 		SourceID: src.ID, ConversationID: conv,
@@ -623,11 +861,15 @@ func TestSearchCmd_AccountFlagDoesNotLeakAcrossInvocations(t *testing.T) {
 		Data:    config.DataConfig{DataDir: tmpDir},
 		Remote:  config.RemoteConfig{URL: "http://configured-daemonclient.invalid"},
 	}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 	useLocal = true
+	invocationFromContext(testCtx).options.useLocal = true
 
 	// First invocation: search with --account.
 	done := captureStdout(t)
 	root := newTestRootCmd()
+	root.SetContext(testCtx)
 	root.AddCommand(searchCmd)
 	root.SetArgs([]string{
 		"search", "--account", "alice@example.com", "--json",
@@ -640,7 +882,9 @@ func TestSearchCmd_AccountFlagDoesNotLeakAcrossInvocations(t *testing.T) {
 	// Must not carry over the previous account filter.
 	resetSearchFlags()
 	done = captureStdout(t)
+	testCtx2 := testInvocationContext(t.Context(), cfg, invocationOptions{useLocal: true})
 	root2 := newTestRootCmd()
+	root2.SetContext(testCtx2)
 	root2.AddCommand(searchCmd)
 	root2.SetArgs([]string{
 		"search", "--account", "", "--json", "test msg",
@@ -653,12 +897,17 @@ func TestSearchCmd_AccountFlagDoesNotLeakAcrossInvocations(t *testing.T) {
 }
 
 func TestSearchCmd_NoQueryNoAccount(t *testing.T) {
+	cfg := testConfigValue()
+
 	savedCfg := cfg
 	defer func() { cfg = savedCfg; resetSearchFlags() }()
 
 	cfg = &config.Config{}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 
 	root := newTestRootCmd()
+	root.SetContext(testCtx)
 	root.AddCommand(searchCmd)
 	root.SetArgs([]string{"search"})
 
@@ -671,22 +920,22 @@ func TestSearchCmd_NoQueryNoAccount(t *testing.T) {
 // collection containing only the first, then runs FTS search with
 // --collection. Only the first account's message must come back.
 func TestSearchCmd_CollectionFlagScopesResults(t *testing.T) {
+	cfg := testConfigValue()
+	useLocal := false
+
 	require := require.New(t)
 	assert := assert.New(t)
 	tmpDir := t.TempDir()
 	dbPath := tmpDir + "/msgvault.db"
 
-	s, err := store.Open(dbPath)
-	require.NoError(err, "open store")
-	require.NoError(s.InitSchema(), "init schema")
-	t.Cleanup(func() { _ = s.Close() })
+	s := testutil.NewSQLiteTestStoreAt(t, dbPath)
 	src1, err := s.GetOrCreateSource("gmail", "alice@example.com")
 	require.NoError(err, "create source 1")
 	src2, err := s.GetOrCreateSource("gmail", "bob@example.com")
 	require.NoError(err, "create source 2")
-	conv1, err := s.EnsureConversation(src1.ID, "c1", "")
+	conv1, err := s.EnsureConversation(t.Context(), src1.ID, "c1", "")
 	require.NoError(err, "create conv 1")
-	conv2, err := s.EnsureConversation(src2.ID, "c2", "")
+	conv2, err := s.EnsureConversation(t.Context(), src2.ID, "c2", "")
 	require.NoError(err, "create conv 2")
 	_, err = s.UpsertMessage(&store.Message{
 		SourceID: src1.ID, ConversationID: conv1,
@@ -719,10 +968,14 @@ func TestSearchCmd_CollectionFlagScopesResults(t *testing.T) {
 		Data:    config.DataConfig{DataDir: tmpDir},
 		Remote:  config.RemoteConfig{URL: "http://configured-daemonclient.invalid"},
 	}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 	useLocal = true
+	invocationFromContext(testCtx).options.useLocal = true
 
 	done := captureStdout(t)
 	root := newTestRootCmd()
+	root.SetContext(testCtx)
 	root.AddCommand(searchCmd)
 	root.SetArgs([]string{
 		"search", "--collection", "alice-only", "--json",
@@ -737,13 +990,13 @@ func TestSearchCmd_CollectionFlagScopesResults(t *testing.T) {
 // TestSearchCmd_CollectionFlagUnknown returns a clear error when the
 // named collection does not exist.
 func TestSearchCmd_CollectionFlagUnknown(t *testing.T) {
+	cfg := testConfigValue()
+	useLocal := false
+
 	require := require.New(t)
 	tmpDir := t.TempDir()
 	dbPath := tmpDir + "/msgvault.db"
-	s, err := store.Open(dbPath)
-	require.NoError(err, "open store")
-	require.NoError(s.InitSchema(), "init schema")
-	t.Cleanup(func() { _ = s.Close() })
+	s := testutil.NewSQLiteTestStoreAt(t, dbPath)
 	startStoreQueryAPIDaemon(t, tmpDir, s)
 
 	savedCfg := cfg
@@ -758,14 +1011,18 @@ func TestSearchCmd_CollectionFlagUnknown(t *testing.T) {
 		Data:    config.DataConfig{DataDir: tmpDir},
 		Remote:  config.RemoteConfig{URL: "http://configured-daemonclient.invalid"},
 	}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 	useLocal = true
+	invocationFromContext(testCtx).options.useLocal = true
 
 	root := newTestRootCmd()
+	root.SetContext(testCtx)
 	root.AddCommand(searchCmd)
 	root.SetArgs([]string{
 		"search", "--collection", "does-not-exist", "anything",
 	})
-	err = root.Execute()
+	err := root.Execute()
 	require.Error(err, "expected error for unknown collection")
 	assert.ErrorContains(t, err, "no collection")
 }
@@ -775,6 +1032,8 @@ func TestSearchCmd_CollectionFlagUnknown(t *testing.T) {
 // FTS allows queryless scoped searches; vector/hybrid don't, because
 // the embeddings client needs text to vectorize.
 func TestSearchCmd_VectorOrHybridRequireQueryText(t *testing.T) {
+	cfg := testConfigValue()
+
 	for _, mode := range []string{"vector", "hybrid"} {
 		t.Run(mode, func(t *testing.T) {
 			savedCfg := cfg
@@ -801,6 +1060,8 @@ func TestSearchCmd_VectorOrHybridRequireQueryText(t *testing.T) {
 // like `from:alice` would fail at the engine layer; reject it at the
 // CLI surface instead.
 func TestSearchCmd_VectorOrHybridRejectFilterOnlyQuery(t *testing.T) {
+	cfg := testConfigValue()
+
 	for _, mode := range []string{"vector", "hybrid"} {
 		t.Run(mode, func(t *testing.T) {
 			savedCfg := cfg
@@ -820,30 +1081,43 @@ func TestSearchCmd_VectorOrHybridRejectFilterOnlyQuery(t *testing.T) {
 	}
 }
 
-// TestSearchCmd_MutualExclusion confirms --account and --collection are rejected together.
-func TestSearchCmd_MutualExclusion(t *testing.T) {
-	var a, b string
-	cmd := &cobra.Command{Use: "search-test", SilenceErrors: true}
-	sub := &cobra.Command{Use: "search", RunE: func(cmd *cobra.Command, args []string) error { return nil }}
-	sub.Flags().StringVar(&a, "account", "", "")
-	sub.Flags().StringVar(&b, "collection", "", "")
-	sub.MarkFlagsMutuallyExclusive("account", "collection")
-	cmd.AddCommand(sub)
-	cmd.SetArgs([]string{"search", "--account", "alpha@example.com", "--collection", "work"})
+func TestOutputSearchResultsJSONShowsDeletedFromSourceOnlyWhenPresent(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	deletedAt := time.Date(2026, time.August, 17, 20, 19, 46, 0, time.FixedZone("UTC+2", 2*60*60))
+	done := captureStdout(t)
+	require.NoError(outputSearchResultsJSON([]query.MessageSummary{
+		{ID: 1, DeletedAt: &deletedAt},
+		{ID: 2},
+	}))
+	var got []map[string]any
+	require.NoError(json.Unmarshal([]byte(done()), &got))
+	require.Len(got, 2)
+	assert.Equal("2026-08-17T18:19:46Z", got[0]["deleted_from_source_at"])
+	assert.NotContains(got[1], "deleted_from_source_at")
+}
 
-	err := cmd.Execute()
-	require.Error(t, err, "expected error when both --account and --collection are set")
-	msg := err.Error()
-	assert.Contains(t, msg, "account", "error should mention account flag name")
-	assert.Contains(t, msg, "collection", "error should mention collection flag name")
-	_ = a
-	_ = b
+func TestOutputSearchResultsJSONHiddenTextPresent(t *testing.T) {
+	assert, require := assert.New(t), require.New(t)
+	done := captureStdout(t)
+	require.NoError(outputSearchResultsJSON([]query.MessageSummary{
+		{ID: 1, HiddenTextPresent: true},
+		{ID: 2},
+	}))
+	var rows []map[string]any
+	require.NoError(json.Unmarshal([]byte(done()), &rows))
+	require.Len(rows, 2)
+	assert.Equal(true, rows[0]["hidden_text_present"])
+	assert.Equal(false, rows[1]["hidden_text_present"])
 }
 
 // Zero-match searches in --json mode must emit a valid empty JSON
 // array, never the "No messages found." prose — agents pipe this
 // straight into jq.
 func TestSearchCmd_JSONEmptyResultsEmitEmptyArray(t *testing.T) {
+	cfg := testConfigValue()
+	useLocal := false
+
 	assert := assert.New(t)
 	require := require.New(t)
 	savedCfg := cfg
@@ -861,11 +1135,14 @@ func TestSearchCmd_JSONEmptyResultsEmitEmptyArray(t *testing.T) {
 	defer srv.Close()
 
 	cfg = &config.Config{}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 	cfg.Remote.URL = srv.URL
 	cfg.Remote.AllowInsecure = true
 	useLocal = false
 
 	root := newTestRootCmd()
+	root.SetContext(testCtx)
 	root.AddCommand(searchCmd)
 	root.SetArgs([]string{"search", "--json", "nothing-matches"})
 
@@ -878,4 +1155,14 @@ func TestSearchCmd_JSONEmptyResultsEmitEmptyArray(t *testing.T) {
 	require.NoError(json.Unmarshal([]byte(out), &results),
 		"--json output must be valid JSON with zero results, got: %q", out)
 	assert.Empty(results)
+}
+
+func TestOutputSearchResultsJSONIncludesBrowserURL(t *testing.T) {
+	assert, require := assert.New(t), require.New(t)
+	done := captureStdout(t)
+	require.NoError(outputSearchResultsJSON([]query.MessageSummary{{ID: 42, WebURL: "https://archive.example/messages/42"}}))
+	var result []map[string]any
+	require.NoError(json.Unmarshal([]byte(done()), &result))
+	require.Len(result, 1)
+	assert.Equal("https://archive.example/messages/42", result[0]["web_url"])
 }

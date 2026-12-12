@@ -4,22 +4,41 @@ package jsonexact
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"strings"
 )
 
-// Validate rejects unknown or case-variant object keys recursively before the
-// standard library's case-insensitive struct decoding can accept them. Value
-// type validation remains the responsibility of the caller's typed decoder.
+// Validate rejects duplicate, unknown, or case-variant object keys recursively.
+// Raw JSON values are opaque. Value type validation remains the responsibility
+// of the caller's typed decoder.
 func Validate(data []byte, target any) error {
 	targetType := reflect.TypeOf(target)
 	if targetType == nil {
 		return errors.New("JSON exact-key target must not be nil")
 	}
+	if err := validateUniqueMembers(data); err != nil {
+		return err
+	}
 	return validate(data, targetType, "$", map[reflect.Type]map[string]reflect.Type{})
+}
+
+func validateUniqueMembers(data []byte) error {
+	decoder := jsontext.NewDecoder(bytes.NewReader(data))
+	if _, err := decoder.ReadValue(); err != nil {
+		return fmt.Errorf("decode JSON value: %w", err)
+	}
+	if _, err := decoder.ReadValue(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("multiple top-level JSON values")
+		}
+		return fmt.Errorf("decode trailing JSON value: %w", err)
+	}
+	return nil
 }
 
 func validate(
@@ -29,13 +48,13 @@ func validate(
 	for targetType.Kind() == reflect.Pointer {
 		targetType = targetType.Elem()
 	}
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+	if targetType == reflect.TypeFor[jsontext.Value]() || bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
 		return nil
 	}
 
 	switch targetType.Kind() {
 	case reflect.Struct:
-		var object map[string]json.RawMessage
+		var object map[string]jsontext.Value
 		if err := json.Unmarshal(data, &object); err != nil {
 			return fmt.Errorf("decode object at %s: %w", path, err)
 		}
@@ -50,7 +69,7 @@ func validate(
 			}
 		}
 	case reflect.Slice, reflect.Array:
-		var items []json.RawMessage
+		var items []jsontext.Value
 		if err := json.Unmarshal(data, &items); err != nil {
 			return fmt.Errorf("decode array at %s: %w", path, err)
 		}
@@ -77,7 +96,7 @@ func jsonFields(
 		if !field.IsExported() {
 			continue
 		}
-		name := strings.Split(field.Tag.Get("json"), ",")[0]
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
 		switch name {
 		case "-":
 			continue

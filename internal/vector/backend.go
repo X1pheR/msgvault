@@ -2,11 +2,170 @@ package vector
 
 import (
 	"context"
+	"errors"
 	"time"
+
+	"go.kenn.io/msgvault/internal/jobctx"
+	"go.kenn.io/msgvault/internal/search"
 )
 
 // GenerationID identifies one index generation.
 type GenerationID int64
+
+// DocumentInput preserves one document boundary around its ordered embedding
+// inputs. Providers may partially complete only a leading document prefix.
+type DocumentInput struct {
+	Chunks []string
+}
+
+// DocumentEmbedder embeds documents in one or more provider requests and
+// returns the completed leading document prefix with any error.
+type DocumentEmbedder interface {
+	EmbedDocuments(ctx context.Context, documents []DocumentInput) ([][][]float32, error)
+}
+
+// DocumentRequestEmbedder reports each packed request before dispatch and after completion.
+type DocumentRequestEmbedder interface {
+	DocumentEmbedder
+	EmbedDocumentRequests(ctx context.Context, documents []DocumentInput, started func(first, count int), completed DocumentRequestFunc) error
+}
+
+// DocumentRequestFunc receives one completed provider request: the index of
+// its first document and its documents' vectors. An error stops the requests
+// that remain.
+type DocumentRequestFunc func(first int, vectors [][][]float32) error
+
+// EmbedDocumentRequests calls started before dispatch, then passes each response to completed
+// before the next request is sent, so the caller can save it first. A
+// provider that does not expose its requests reports its completed prefix once.
+func EmbedDocumentRequests(
+	ctx context.Context, embedder DocumentEmbedder, documents []DocumentInput, started func(first, count int), completed DocumentRequestFunc,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if jobctx.PreemptionRequested(ctx) {
+		return jobctx.ErrYieldedToWaiter
+	}
+	if requests, ok := embedder.(DocumentRequestEmbedder); ok {
+		return requests.EmbedDocumentRequests(ctx, documents, started, completed)
+	}
+	if started != nil {
+		started(0, len(documents))
+	}
+	vectors, err := embedder.EmbedDocuments(ctx, documents)
+	if len(vectors) > 0 {
+		if completedErr := completed(0, vectors); completedErr != nil {
+			return errors.Join(completedErr, err)
+		}
+	}
+	return err
+}
+
+// SourceBasis identifies the source text used for chunk offsets.
+type SourceBasis uint8
+
+const (
+	// SourceBasisSubjectBody is the ordinary subject-prefix-plus-body source.
+	// It is zero so existing Chunk and ChunkHit values keep their meaning.
+	SourceBasisSubjectBody SourceBasis = iota
+	// SourceBasisBody is the body-only source used by contextual documents.
+	SourceBasisBody
+)
+
+// DocumentState describes whether a document key currently owns message
+// vectors or records a completed tombstone publication.
+type DocumentState string
+
+const (
+	DocumentCurrent    DocumentState = "current"
+	DocumentTombstoned DocumentState = "tombstoned"
+)
+
+// DocumentPublication is the complete desired state for one semantic
+// document. Members are ordered and must be unique within the whole scope
+// publication.
+type DocumentPublication struct {
+	Key            string
+	Kind           string
+	Revision       string
+	SourceSequence int64
+	Members        []int64
+	// PreserveVectors reuses the current persisted vectors only when the
+	// document key, kind, revision, scope, and ordered members still match.
+	PreserveVectors bool
+}
+
+// DocumentScopePublication is the complete desired state for one affected
+// scope inside a bounded publication batch.
+type DocumentScopePublication struct {
+	ScopeKey       string
+	SourceSequence int64
+	Documents      []DocumentPublication
+	Chunks         []Chunk
+	// FenceOnly advances the scope source-sequence fence only when the
+	// current document revisions and memberships still match Documents.
+	// It preserves vectors and returns ErrDocumentFenceChanged on a mismatch.
+	FenceOnly bool
+}
+
+// DocumentRecord is the durable publication ledger row plus its ordered
+// current membership. Tombstoned records have an empty Members slice.
+type DocumentRecord struct {
+	GenerationID      GenerationID
+	Key               string
+	Kind              string
+	ScopeKey          string
+	State             DocumentState
+	PublishedRevision string
+	SourceSequence    int64
+	Members           []int64
+}
+
+// DocumentProgress contains vector-side cursors used by contextual change
+// draining and resumable reconciliation.
+type DocumentProgress struct {
+	ChangeSequence  int64
+	ReconcileCursor string
+	JournalCursor   string
+}
+
+// DocumentPublisher atomically publishes every replacement document and
+// tombstone for one affected scope or one bounded scope batch. Implementations
+// enforce one current document owner for each (generation, message) pair.
+type DocumentPublisher interface {
+	PublishScope(ctx context.Context, gen GenerationID, scopeKey string, sourceSequence int64, docs []DocumentPublication, chunks []Chunk) error
+	PublishScopes(ctx context.Context, gen GenerationID, scopes []DocumentScopePublication) error
+	GetDocument(ctx context.Context, gen GenerationID, key string) (DocumentRecord, error)
+	ListDocumentsForScope(ctx context.Context, gen GenerationID, scopeKey string) ([]DocumentRecord, error)
+	ListDocumentsAfter(ctx context.Context, gen GenerationID, afterKey string, limit int) ([]DocumentRecord, error)
+	GetDocumentProgress(ctx context.Context, gen GenerationID) (DocumentProgress, error)
+	AdvanceDocumentChangeWatermark(ctx context.Context, gen GenerationID, sequence int64) error
+	SetDocumentReconcileCursor(ctx context.Context, gen GenerationID, cursor string) error
+	SetDocumentJournalCursor(ctx context.Context, gen GenerationID, cursor string) error
+	ResetDocumentReconcileCursor(ctx context.Context, gen GenerationID) error
+}
+
+// DocumentJournalRetention reports the oldest source-journal watermark still
+// needed by an active or building contextual generation. When tracked is
+// false, no live contextual generation has durable document progress.
+type DocumentJournalRetention interface {
+	MinimumDocumentChangeWatermark(ctx context.Context) (sequence int64, tracked bool, err error)
+}
+
+// DocumentJournalLifecycle atomically disables and prunes source mutation
+// capture when no active or building contextual generation still owns durable
+// document progress. Implementations recheck that predicate while holding the
+// source journal lock so a starting contextual worker cannot lose mutations.
+type DocumentJournalLifecycle interface {
+	CleanupDocumentJournalIfUnused(ctx context.Context) error
+}
+
+// ConvergedGenerationActivator promotes a contextual generation only while
+// the source journal still equals the sequence checked by the caller.
+type ConvergedGenerationActivator interface {
+	ActivateGenerationIfConverged(ctx context.Context, gen GenerationID, expectedSequence int64) error
+}
 
 // GenerationState is one of: building, active, retired.
 type GenerationState string
@@ -43,33 +202,34 @@ type Generation struct {
 // Backends key vectors by (GenerationID, MessageID, ChunkIndex). Search
 // returns at most one Hit per MessageID; if multiple chunks of the same
 // message match, the backend keeps the best-scoring chunk and discards
-// the rest. ChunkCharStart/ChunkCharEnd are 0-based offsets into the
-// preprocessed text and are stored for debugging only — search results
-// do not currently surface "which chunk matched".
+// the rest. ChunkCharStart/ChunkCharEnd are 0-based offsets into the source
+// text identified by SourceBasis and are stored for debugging only — search
+// results do not currently surface "which chunk matched".
 type Chunk struct {
-	MessageID      int64
-	ChunkIndex     int
-	Vector         []float32
-	SourceCharLen  int
-	ChunkCharStart int
-	ChunkCharEnd   int
-	Truncated      bool
+	MessageID  int64
+	ChunkIndex int
+	Vector     []float32
+	// EmbeddingRevision is the message-input revision captured before this
+	// vector was built. Search compares it with the live archive revision so a
+	// still-valid active-generation vector remains visible during a rebuild of
+	// another generation.
+	EmbeddingRevision int64
+	SourceCharLen     int
+	ChunkCharStart    int
+	ChunkCharEnd      int
+	SourceBasis       SourceBasis
+	Truncated         bool
 }
 
 // Filter carries the structured filters pushed into both signal CTEs
-// in hybrid search. Values are pre-resolved to IDs at the Go layer
-// (addresses → participant IDs, labels → label IDs) so backend code
-// only deals in integers.
+// in hybrid search. Sender terms remain values; recipient addresses and labels
+// resolve to IDs at the Go layer.
 //
-// Semantics match the existing SQLite search path (internal/store/api.go,
-// internal/query/sqlite.go): each repeated same-field operator becomes
-// its own AND'd EXISTS clause at the message level, so a query like
-// `from:alice from:bob` requires the message to have one `from`
-// participant matching "alice" AND another (or the same) matching
-// "bob". Within a group, IDs are OR'd (any matching participant
-// satisfies the group); across groups they are AND'd.
+// SenderTerms require each from: value to match sender metadata. Other repeated
+// operators use independent message-level requirements; ID groups are OR within
+// each group and AND across groups.
 //
-//   - Sender/To/Cc/Bcc/LabelGroups are AND-of-OR groups: each inner
+//   - Sender/SenderExact/RecipientAny/To/Cc/Bcc/LabelGroups are AND-of-OR groups: each inner
 //     slice is one search-token resolution (substring → matching IDs).
 //     SenderGroups is at the message level too — multiple `from`
 //     recipient rows on a single message can satisfy different tokens.
@@ -79,30 +239,54 @@ type Chunk struct {
 //     internal/store/api.go so the vector and SQLite paths agree.
 //   - SubjectSubstrings each add one `m.subject LIKE ? ESCAPE '\'`
 //     condition, ANDed together (all substrings must match).
+//   - ListIDSubstrings each add one case-insensitive `m.list_id LIKE ?`
+//     condition, ANDed together (all substrings must match).
+//   - ListIDExactGroups are AND-of-OR case-insensitive exact membership groups.
+//   - ListID restricts m.list_id by case-insensitive equality.
 //   - MessageTypes restricts m.message_type by exact value.
 //   - After/Before are half-open against m.sent_at:
 //     `>= After` and `< Before`.
 //   - LargerThan/SmallerThan compare against m.size_estimate.
 type Filter struct {
-	SourceIDs         []int64   // from [server/sources].identifier; empty = no source filter
-	SenderGroups      [][]int64 // one inner slice per `from:` token; AND across, OR within
-	ToGroups          [][]int64 // one inner slice per `to:` token; AND across, OR within
-	CcGroups          [][]int64 // one inner slice per `cc:` token; AND across, OR within
-	BccGroups         [][]int64 // one inner slice per `bcc:` token; AND across, OR within
-	LabelGroups       [][]int64 // one inner slice per `label:` token; AND across, OR within
-	HasAttachment     *bool
-	After, Before     *time.Time
-	LargerThan        *int64   // `larger:` — strictly greater than
-	SmallerThan       *int64   // `smaller:` — strictly less than
-	SubjectSubstrings []string // one per `subject:` term (ANDed)
-	MessageTypes      []string // exact m.message_type values; empty = unrestricted
+	// AccountScopes intersect; each matches its addresses or unattributed rows.
+	AccountScopes []search.AccountScope
+
+	MessageIDs         []int64   // exact bounded candidate population; empty = unrestricted
+	SourceIDs          []int64   // from [server/sources].identifier; empty = no source filter
+	ConversationIDs    []int64   // exact messages.conversation_id values; empty = unrestricted
+	SenderTerms        []string  // each normalized from: value; message and participant metadata
+	SenderDomain       string    // exact domain on a from row
+	SenderGroups       [][]int64 // structured domain selections; AND across, OR within
+	SenderExactGroups  [][]int64 // exact structured sender; from rows OR messages.sender_id
+	RecipientAnyGroups [][]int64 // exact structured recipient; to/cc/bcc rows are OR'd
+	ToGroups           [][]int64 // one inner slice per `to:` token; AND across, OR within
+	CcGroups           [][]int64 // one inner slice per `cc:` token; AND across, OR within
+	BccGroups          [][]int64 // one inner slice per `bcc:` token; AND across, OR within
+	LabelGroups        [][]int64 // one inner slice per `label:` token; AND across, OR within
+	HasAttachment      *bool
+	After, Before      *time.Time
+	LargerThan         *int64   // `larger:` — strictly greater than
+	SmallerThan        *int64   // `smaller:` — strictly less than
+	SubjectSubstrings  []string // one per `subject:` term (ANDed)
+	FilenameSubstrings []string // ANDed literal attachment-name substrings
+	ListIDSubstrings   []string // one per `list:` term (ANDed, literal substring)
+	ListID             string   // exact structured List-Id; empty = unrestricted
+	MessageTypes       []string // exact m.message_type values; empty = unrestricted
+
+	ListIDExactGroups [][]string // exact structured groups (AND across, OR within)
 }
 
 // IsEmpty reports whether the filter has no restrictions. A zero-value
 // Filter is empty and backends should skip filter resolution entirely.
 func (f Filter) IsEmpty() bool {
-	return len(f.SourceIDs) == 0 &&
+	return len(f.AccountScopes) == 0 && len(f.MessageIDs) == 0 &&
+		len(f.SourceIDs) == 0 &&
+		len(f.ConversationIDs) == 0 &&
+		len(f.SenderTerms) == 0 &&
+		f.SenderDomain == "" &&
 		len(f.SenderGroups) == 0 &&
+		len(f.SenderExactGroups) == 0 &&
+		len(f.RecipientAnyGroups) == 0 &&
 		len(f.ToGroups) == 0 &&
 		len(f.CcGroups) == 0 &&
 		len(f.BccGroups) == 0 &&
@@ -113,7 +297,25 @@ func (f Filter) IsEmpty() bool {
 		f.LargerThan == nil &&
 		f.SmallerThan == nil &&
 		len(f.SubjectSubstrings) == 0 &&
+		len(f.FilenameSubstrings) == 0 &&
+		len(f.ListIDSubstrings) == 0 &&
+		len(f.ListIDExactGroups) == 0 &&
+		f.ListID == "" &&
 		len(f.MessageTypes) == 0
+}
+
+const MaxFilterMessageIDs = 2_000
+
+var ErrFilterTooLarge = errors.New("vector message ID filter exceeds 2000 IDs")
+
+func ValidateFilter(filter Filter) error {
+	if err := search.ValidateAccountScopes(filter.AccountScopes); err != nil {
+		return err
+	}
+	if len(filter.MessageIDs) > MaxFilterMessageIDs {
+		return ErrFilterTooLarge
+	}
+	return nil
 }
 
 // Hit is one search result.
@@ -124,12 +326,13 @@ type Hit struct {
 }
 
 // ChunkHit scores one embedded chunk against a query vector.
-// ChunkCharStart/ChunkCharEnd are rune offsets into the preprocessed
-// embed text (subject prefix + body), matching embeddings.chunk_char_*.
+// ChunkCharStart/ChunkCharEnd are rune offsets into the source text identified
+// by SourceBasis, matching embeddings.chunk_char_*.
 type ChunkHit struct {
 	ChunkIndex     int
 	ChunkCharStart int
 	ChunkCharEnd   int
+	SourceBasis    SourceBasis
 	Score          float64 // backend-native; higher is better (1 - distance)
 }
 
@@ -138,6 +341,22 @@ type ChunkHit struct {
 type ChunkScoringBackend interface {
 	Backend
 	ScoreMessageChunks(ctx context.Context, gen GenerationID, messageID int64, queryVec []float32) ([]ChunkHit, error)
+}
+
+// PersonBackend is the separate person-owned vector capability. Person IDs
+// never enter the message-owned Backend methods or result types.
+type PersonBackend interface {
+	PersonCoverageCounter
+	UpsertPersons(ctx context.Context, gen GenerationID, persons []PersonEmbedding) error
+	ListPersonRevisions(ctx context.Context, gen GenerationID) (map[int64]string, error)
+	DeletePersonsNotIn(ctx context.Context, gen GenerationID, currentPersonIDs []int64) error
+	SearchPeople(ctx context.Context, gen GenerationID, queryVec []float32, k int, personIDs []int64) ([]PersonHit, error)
+}
+
+// PersonCoverageCounter reports terminal person publications that have no
+// searchable vector for a generation.
+type PersonCoverageCounter interface {
+	CountRejectedPersons(ctx context.Context, gen GenerationID) (int64, error)
 }
 
 // Stats reports the size of one generation (or 0 for totals).
@@ -152,8 +371,17 @@ type Stats struct {
 	StorageBytes int64
 }
 
+// BuildScopeBackend can pin coverage gates to a new scope over shared storage.
+// The original backend retains ownership of the shared storage handle.
+type BuildScopeBackend interface {
+	Backend
+	WithBuildScope(scope BuildScope) Backend
+}
+
 // Backend is the minimum contract a vector store must implement.
 type Backend interface {
+	EmbeddingCheckpoints() EmbeddingCheckpoints
+
 	// CreateGeneration starts (or resumes) a building generation.
 	// fingerprint is stored verbatim on the row; pass
 	// Config.GenerationFingerprint() so a later config change (model,
@@ -235,11 +463,75 @@ type Backend interface {
 	Close() error
 }
 
+// SearchMetadata reports bounded-search behavior that cannot be inferred from
+// result length. Exact backends may omit this optional capability.
+type SearchMetadata struct {
+	// CandidatePoolOmitted reports an eligible identity outside the retained
+	// union after a retrieval method actually exceeded KPerSignal.
+	CandidatePoolOmitted bool
+	PoolSaturated        bool
+	// Accelerator identifies the SQLite retrieval path: vec1_ivf_opq,
+	// exact-filter, exact, or exact-fallback. Other backends leave it empty.
+	Accelerator string
+}
+
+// MetadataSearchingBackend is an optional search capability for backends with
+// explicit candidate work ceilings.
+type MetadataSearchingBackend interface {
+	SearchWithMetadata(
+		ctx context.Context,
+		gen GenerationID,
+		queryVec []float32,
+		k int,
+		filter Filter,
+	) ([]Hit, SearchMetadata, error)
+}
+
 // FilteredCoverageBackend is the optional exact-coverage capability used by
-// analytical search. The caller resolves the canonical filtered population in
-// DuckDB; the vector backend intersects that population with one generation.
+// callers that resolve a canonical message-ID population in another database.
+// The vector backend intersects that population with one generation.
 type FilteredCoverageBackend interface {
 	EmbeddedMessageCountForIDs(ctx context.Context, gen GenerationID, messageIDs []int64) (int64, error)
+}
+
+// CoverageSnapshotBackend intersects a generation with live, stamped messages
+// captured from one main-database read snapshot, each mapped to the embedding
+// revision that snapshot read. Implementations count only vectors for the
+// supplied population at those revisions and do not re-read mutable message
+// lifecycle state. Callers page at FilteredCoverageBatchSize.
+type CoverageSnapshotBackend interface {
+	EmbeddedMessageCountForSnapshot(ctx context.Context, gen GenerationID, stampedRevisions map[int64]int64) (int64, error)
+}
+
+// EmbeddingCoverage partitions the in-scope live messages for one generation:
+// Stamped messages carry the generation's embed_gen, and Embedded counts the
+// stamped messages that also have at least one vector.
+type EmbeddingCoverage struct {
+	Live     int64
+	Stamped  int64
+	Embedded int64
+}
+
+// CoverageCountingBackend is implemented by backends whose vectors share the
+// main database. It reads every coverage count from one statement, so the
+// counts describe one snapshot without moving message IDs to the client.
+type CoverageCountingBackend interface {
+	EmbeddingCoverage(ctx context.Context, gen GenerationID, scope BuildScope) (EmbeddingCoverage, error)
+}
+
+// OrphanEmbeddingPruner removes message embeddings whose authoritative
+// message row no longer exists. Soft-deleted messages still exist and are
+// deliberately retained. The return value counts distinct
+// (generation, message) pairs, not chunks.
+type OrphanEmbeddingPruner interface {
+	PruneOrphanEmbeddings(ctx context.Context) (int64, error)
+}
+
+// IneligibleEmbeddingPruner reconciles message/context vectors against current
+// archive policy across every generation. Counts are generation/message pairs.
+// Call without holding a policy fence; the backend owns each bounded batch.
+type IneligibleEmbeddingPruner interface {
+	PruneIneligibleEmbeddings(ctx context.Context) (int64, error)
 }
 
 // FilteredCoverageBatchSize is the maximum number of canonical message IDs a
@@ -249,21 +541,22 @@ type FilteredCoverageBackend interface {
 const FilteredCoverageBatchSize = 256
 
 // FusingBackend is an optional capability implemented by backends that
-// can fuse FTS5 + ANN in a single SQL query. The hybrid engine checks
+// can fuse FTS + vector results. The hybrid engine checks
 // for this via type assertion.
 //
-// FusedSearch returns the RRF-ordered hits, a saturation flag, and
-// any error. saturated is true when either the BM25 or the ANN
+// FusedSearch returns the RRF-ordered hits, search metadata, and
+// any error. PoolSaturated is true when either the BM25 or the ANN
 // per-signal pool produced MORE THAN KPerSignal candidates — each pool
 // is over-fetched by one probe row (cap KPerSignal+1) and that probe
 // slot filled, so the final result set may have truncated
 // potentially-relevant hits. (The over-fetch/probe is the implementation's
-// chosen way to detect the cap; both concrete backends use it.) Callers
-// surface this to clients as pool_saturated so the user can raise
+// chosen way to detect the cap; both concrete backends use it.) Bounded
+// ANN search also sets it when its work ceiling leaves the pool underfilled.
+// Callers surface this to clients as pool_saturated so the user can raise
 // KPerSignal or narrow the query.
 type FusingBackend interface {
 	Backend
-	FusedSearch(ctx context.Context, req FusedRequest) (hits []FusedHit, saturated bool, err error)
+	FusedSearch(ctx context.Context, req FusedRequest) (hits []FusedHit, metadata SearchMetadata, err error)
 }
 
 // FusedRequest is the parameter bundle for a single-query fused hybrid search.
@@ -294,4 +587,33 @@ type FusedHit struct {
 	BM25Score      float64 // math.NaN() if missing
 	VectorScore    float64 // math.NaN() if missing
 	SubjectBoosted bool
+}
+
+// ScopePublicationMessageIDs includes preserved members as well as new chunks.
+func ScopePublicationMessageIDs(scopes []DocumentScopePublication) []int64 {
+	seen := make(map[int64]bool)
+	var ids []int64
+	add := func(id int64) {
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	for _, scope := range scopes {
+		for _, doc := range scope.Documents {
+			for _, id := range doc.Members {
+				add(id)
+			}
+		}
+		for _, chunk := range scope.Chunks {
+			add(chunk.MessageID)
+		}
+	}
+	return ids
+}
+
+// IneligibleVisualPruner reconciles current and pending visual tokens in every
+// generation, retaining current eligible publications and releasing W per batch.
+type IneligibleVisualPruner interface {
+	PruneIneligibleVisuals(ctx context.Context) (int64, error)
 }

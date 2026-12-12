@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -13,17 +15,25 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
+
 	"go.kenn.io/msgvault/internal/api"
+	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/daemonclient"
 	"go.kenn.io/msgvault/internal/deletion"
+	"go.kenn.io/msgvault/internal/gmail"
+	"go.kenn.io/msgvault/internal/msgraph"
+	"go.kenn.io/msgvault/internal/msmail"
 	"go.kenn.io/msgvault/internal/oauth"
+	"go.kenn.io/msgvault/internal/sourceops"
 	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/textutil"
 )
 
 var listDeletionsJSON bool
@@ -41,6 +51,11 @@ full, untruncated batch IDs suitable for show-deletion and delete-staged.`,
 }
 
 func runListDeletions(cmd *cobra.Command, args []string) error {
+	state := invocationFromCommand(cmd)
+	if state == nil || state.cfg == nil {
+		return errors.New("configuration is unavailable")
+	}
+	cfg := state.cfg
 	if !isDaemonCLISubprocess() {
 		return runDaemonCLICommandHTTPFromCobra(cmd, args)
 	}
@@ -124,7 +139,7 @@ func writeDeletionsJSON(w io.Writer, groups ...[]*deletion.Manifest) error {
 		for _, m := range manifests {
 			out = append(out, map[string]any{
 				"id":            m.ID,
-				"status":        m.Status,
+				statusValue:     m.Status,
 				"message_count": len(m.GmailIDs),
 				"description":   m.Description,
 				"account":       m.Filters.Account,
@@ -132,9 +147,9 @@ func writeDeletionsJSON(w io.Writer, groups ...[]*deletion.Manifest) error {
 			})
 		}
 	}
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	return enc.Encode(out)
+	enc := jsontext.NewEncoder(w, jsontext.WithIndentPrefix(""), jsontext.WithIndent("  "))
+
+	return json.MarshalEncode(enc, out, json.Deterministic(true))
 }
 
 var showDeletionCmd = &cobra.Command{
@@ -145,6 +160,11 @@ var showDeletionCmd = &cobra.Command{
 }
 
 func runShowDeletion(cmd *cobra.Command, args []string) error {
+	state := invocationFromCommand(cmd)
+	if state == nil || state.cfg == nil {
+		return errors.New("configuration is unavailable")
+	}
+	cfg := state.cfg
 	batchID := strings.TrimSpace(args[0])
 	if batchID == "" {
 		return errors.New("batch ID is required")
@@ -183,6 +203,11 @@ Examples:
 }
 
 func runCancelDeletion(cmd *cobra.Command, args []string) error {
+	state := invocationFromCommand(cmd)
+	if state == nil || state.cfg == nil {
+		return errors.New("configuration is unavailable")
+	}
+	cfg := state.cfg
 	if cancelAll && len(args) > 0 {
 		return usageErr(cmd, errors.New("cannot use --all with a batch ID argument"))
 	}
@@ -272,15 +297,17 @@ func runCancelDeletion(cmd *cobra.Command, args []string) error {
 var (
 	// deletePermanent opts in to permanent batch deletion. Default is
 	// trash (30-day Gmail recovery), which is the safer choice for the
-	// v1 release: every other rung of the deletion progression
+	// deletion progression: every other rung
 	// (dedup-hide, local hard delete) is locally reversible, so the
 	// remote rung should be too unless the user explicitly says
 	// otherwise.
 	deletePermanent bool
+	deleteHeadless  bool
 	deleteYes       bool
 	deleteDryRun    bool
 	deleteList      bool
 	deleteAccount   string
+	deleteSourceID  int64
 	// deletePlannedBatchIDs is an internal daemon-runner guard. The
 	// foreground CLI receives this exact set from the planning endpoint after
 	// showing the summary and confirmation prompt, then passes it to the
@@ -299,25 +326,35 @@ const (
 	deleteStagedScopeEscalationHeadline      = "PERMISSION UPGRADE REQUIRED"
 )
 
-// remoteDeleteEnvVar gates execution of staged deletions against Gmail
-// for the v1 release. Staging, listing, and inspecting manifests stay
-// available unconditionally so the rest of the pipeline can be exercised;
-// only the destructive Gmail-API call is gated.
+// remoteDeleteEnvVar enables staged deletion execution for one command.
+// Durable consent comes from the invoking CLI's deletion.remote_enabled
+// config. Staging, listing, and inspecting manifests stay available
+// unconditionally; only the destructive source-server call is gated.
 const remoteDeleteEnvVar = "MSGVAULT_ENABLE_REMOTE_DELETE"
 
-func remoteDeleteEnabled() bool {
-	return os.Getenv(remoteDeleteEnvVar) == "1"
+func remoteDeleteEnabled(daemonSubprocess bool, state *invocation) bool {
+	var currentCfg *config.Config
+	if state != nil {
+		currentCfg = state.cfg
+	}
+	return os.Getenv(remoteDeleteEnvVar) == "1" ||
+		(!daemonSubprocess && currentCfg != nil && currentCfg.Deletion.RemoteEnabled)
 }
 
 type deleteStagedPlanOptions struct {
-	BatchID             string
-	PlannedBatchIDs     []string
-	Permanent           bool
-	Yes                 bool
-	DryRun              bool
-	List                bool
-	Account             string
-	RemoteDeleteEnabled bool
+	Invocation               *invocation
+	BatchID                  string
+	PlannedBatchIDs          []string
+	Permanent                bool
+	Yes                      bool
+	DryRun                   bool
+	List                     bool
+	Account                  string
+	SourceID                 int64
+	SourceIDSet              bool
+	ResolvedSourceType       string
+	ResolvedSourceIdentifier string
+	RemoteDeleteEnabled      bool
 }
 
 type deleteStagedPlan struct {
@@ -325,6 +362,7 @@ type deleteStagedPlan struct {
 	Manifests                 []*deletion.Manifest
 	PlannedBatchIDs           []string
 	PlanFingerprint           string
+	ManifestDigests           map[string]string
 	Stdout                    string
 	NeedsExecution            bool
 	NeedsConfirmation         bool
@@ -334,12 +372,23 @@ type deleteStagedPlan struct {
 	ScopeEscalationBodyLines  []string
 	ScopeEscalationCancelHint string
 	ScopeEscalationAccount    string
+	ScopeEscalationSourceType string
 	ScopeEscalationOAuthApp   string
 	BlockedError              string
 	RemoteDeleteEnvVar        string
 }
 
 func buildDeleteStagedPlan(opts deleteStagedPlanOptions) (deleteStagedPlan, error) {
+	if opts.Invocation == nil || opts.Invocation.cfg == nil {
+		return deleteStagedPlan{}, errors.New("configuration is unavailable")
+	}
+	cfg := opts.Invocation.cfg
+	if opts.SourceIDSet && opts.SourceID <= 0 {
+		return deleteStagedPlan{}, newDeleteStagedUsageError(errors.New("source ID must be positive"))
+	}
+	if opts.SourceIDSet && strings.TrimSpace(opts.Account) != "" {
+		return deleteStagedPlan{}, newDeleteStagedUsageError(errors.New("cannot use --account with --source-id"))
+	}
 	deletionsDir := filepath.Join(cfg.Data.DataDir, "deletions")
 	manager, err := deletion.NewManager(deletionsDir)
 	if err != nil {
@@ -386,13 +435,26 @@ func buildDeleteStagedPlan(opts deleteStagedPlanOptions) (deleteStagedPlan, erro
 			}
 		}
 	}
-
+	var filterErr error
+	manifests, filterErr = filterDeleteStagedManifests(manifests, opts)
+	if filterErr != nil {
+		return deleteStagedPlan{}, filterErr
+	}
 	var out strings.Builder
+	manifestDigests := make(map[string]string, len(manifests))
+	for _, manifest := range manifests {
+		digest, err := manifest.Digest()
+		if err != nil {
+			return deleteStagedPlan{}, fmt.Errorf("validate batch %s: %w", manifest.ID, err)
+		}
+		manifestDigests[manifest.ID] = digest
+	}
 	plan := deleteStagedPlan{
 		Manager:            manager,
 		Manifests:          manifests,
 		PlannedBatchIDs:    deleteStagedManifestIDs(manifests),
 		PlanFingerprint:    fingerprintDeleteStagedPlan(manifests),
+		ManifestDigests:    manifestDigests,
 		RemoteDeleteEnvVar: remoteDeleteEnvVar,
 	}
 	if len(manifests) == 0 {
@@ -416,7 +478,9 @@ func buildDeleteStagedPlan(opts deleteStagedPlanOptions) (deleteStagedPlan, erro
 			totalMessages += len(m.GmailIDs)
 		}
 		fmt.Fprintf(&out, "\nTotal: %d messages across %d batch(es)\n", totalMessages, len(manifests))
-		out.WriteString("\nUse 'msgvault delete-staged' to execute, or 'msgvault show-deletion <id>' for details.\n")
+		out.WriteString("\nUse 'msgvault show-deletion <id>' for details.\n")
+		out.WriteString("To execute, set '[deletion] remote_enabled = true' in the invoking CLI's config.toml for durable consent, then run 'msgvault delete-staged'.\n")
+		out.WriteString("One-command alternative: MSGVAULT_ENABLE_REMOTE_DELETE=1 msgvault delete-staged.\n")
 		plan.Stdout = out.String()
 		return plan, nil
 	}
@@ -425,7 +489,7 @@ func buildDeleteStagedPlan(opts deleteStagedPlanOptions) (deleteStagedPlan, erro
 	// scopes requested by the caller — is derived from opts.Permanent, while
 	// execution honors the method a resumed batch was started with. Refuse
 	// rather than let those disagree: resuming a permanent-delete batch
-	// without --permanent would print "trash (30-day recovery)" and take a
+	// without --permanent would print "trash (recoverable)" and take a
 	// trash confirmation for what is actually an unrecoverable deletion.
 	if err := assertDeleteStagedMethodMatchesFlag(manifests, opts.Permanent); err != nil {
 		return deleteStagedPlan{}, err
@@ -436,7 +500,7 @@ func buildDeleteStagedPlan(opts deleteStagedPlanOptions) (deleteStagedPlan, erro
 		totalMessages += len(m.GmailIDs)
 	}
 
-	method := "trash (30-day recovery)"
+	method := "trash (recoverable)"
 	if opts.Permanent {
 		method = "PERMANENT DELETE (fast, no recovery)"
 	}
@@ -455,14 +519,16 @@ func buildDeleteStagedPlan(opts deleteStagedPlanOptions) (deleteStagedPlan, erro
 		plan.Stdout = out.String()
 		return plan, nil
 	}
+	if err := requireSingleDeletionSourceTuple(
+		manifests, opts.SourceIDSet || strings.TrimSpace(opts.Account) != "",
+	); err != nil {
+		return deleteStagedPlan{}, err
+	}
 
 	plan.NeedsExecution = true
 	if !opts.RemoteDeleteEnabled {
 		plan.BlockedError = fmt.Sprintf(
-			"remote deletion is gated in this release; "+
-				"set %s=1 to opt in "+
-				"(use 'msgvault delete-staged --list' or --dry-run to inspect "+
-				"staged batches without executing)",
+			"remote deletion is gated; set [deletion] remote_enabled = true in the invoking CLI's config.toml for durable consent; one-command alternative: %s=1",
 			remoteDeleteEnvVar,
 		)
 		plan.Stdout = out.String()
@@ -478,6 +544,71 @@ func buildDeleteStagedPlan(opts deleteStagedPlanOptions) (deleteStagedPlan, erro
 	}
 	plan.Stdout = out.String()
 	return plan, nil
+}
+
+func requireSingleDeletionSourceTuple(manifests []*deletion.Manifest, selectorSet bool) error {
+	var sourceType, identifier string
+	hasUnboundLegacy := false
+	for _, manifest := range manifests {
+		if manifest.Version != 2 || manifest.Source == nil {
+			if manifest.Version == 1 && strings.TrimSpace(manifest.Filters.Account) == "" {
+				hasUnboundLegacy = true
+			}
+			continue
+		}
+		if sourceType == "" {
+			sourceType, identifier = manifest.Source.Type, manifest.Source.Identifier
+			continue
+		}
+		if sourceType != manifest.Source.Type || identifier != manifest.Source.Identifier {
+			return newDeleteStagedUsageError(errors.New(
+				"pending batches target multiple sources; select one batch or use --source-id"))
+		}
+	}
+	if hasUnboundLegacy && !selectorSet {
+		return newDeleteStagedUsageError(errors.New(
+			"legacy deletion manifest does not identify a source; use --account or --source-id"))
+	}
+	return nil
+}
+
+func filterDeleteStagedManifests(manifests []*deletion.Manifest, opts deleteStagedPlanOptions) ([]*deletion.Manifest, error) {
+	if len(opts.PlannedBatchIDs) > 0 {
+		// The daemon planner already selected these exact IDs against the
+		// current source catalog. The subprocess still verifies the plan
+		// fingerprint and resolves the selector again before any remote call.
+		return manifests, nil
+	}
+	if !opts.SourceIDSet && strings.TrimSpace(opts.Account) == "" {
+		return manifests, nil
+	}
+	explicit := opts.BatchID != "" || len(opts.PlannedBatchIDs) > 0
+	filtered := make([]*deletion.Manifest, 0, len(manifests))
+	for _, manifest := range manifests {
+		var matches bool
+		switch {
+		case opts.SourceIDSet:
+			matches = manifest.Version == 2 && manifest.Source != nil &&
+				manifest.Source.Type == opts.ResolvedSourceType &&
+				manifest.Source.Identifier == opts.ResolvedSourceIdentifier
+			if manifest.Version == 1 {
+				legacyAccount := strings.TrimSpace(manifest.Filters.Account)
+				matches = legacyAccount == "" || legacyAccount == opts.ResolvedSourceIdentifier
+			}
+		case manifest.Version == 2 && manifest.Source != nil:
+			matches = manifest.Source.Identifier == opts.Account
+		default:
+			matches = manifest.Filters.Account == "" || manifest.Filters.Account == opts.Account
+		}
+		if matches {
+			filtered = append(filtered, manifest)
+			continue
+		}
+		if explicit {
+			return nil, newDeleteStagedUsageError(fmt.Errorf("batch %s does not match the requested source", manifest.ID))
+		}
+	}
+	return filtered, nil
 }
 
 // assertDeleteStagedMethodMatchesFlag rejects a run whose --permanent flag
@@ -531,30 +662,7 @@ func fingerprintDeleteStagedPlan(manifests []*deletion.Manifest) string {
 	if len(manifests) == 0 {
 		return ""
 	}
-	type manifestFingerprint struct {
-		ID          string           `json:"id"`
-		Status      deletion.Status  `json:"status"`
-		Description string           `json:"description"`
-		Account     string           `json:"account,omitempty"`
-		GmailIDs    []string         `json:"gmail_ids"`
-		Execution   *deletion.Method `json:"execution_method,omitempty"`
-	}
-	parts := make([]manifestFingerprint, 0, len(manifests))
-	for _, manifest := range manifests {
-		part := manifestFingerprint{
-			ID:          manifest.ID,
-			Status:      manifest.Status,
-			Description: manifest.Description,
-			Account:     manifest.Filters.Account,
-			GmailIDs:    append([]string(nil), manifest.GmailIDs...),
-		}
-		if manifest.Execution != nil {
-			method := manifest.Execution.Method
-			part.Execution = &method
-		}
-		parts = append(parts, part)
-	}
-	data, err := json.Marshal(parts)
+	data, err := json.Marshal(manifests, json.Deterministic(true))
 	if err != nil {
 		panic(fmt.Sprintf("marshal deletion plan fingerprint: %v", err))
 	}
@@ -589,106 +697,135 @@ func isDeleteStagedUsageError(err error) bool {
 }
 
 func resolveDeleteStagedTarget(
+	ctx context.Context,
 	st *store.Store,
 	manifests []*deletion.Manifest,
 	requestedAccount string,
 ) (deleteStagedTarget, error) {
-	if requestedAccount != "" {
-		return resolveExplicitDeleteStagedTarget(st, manifests, requestedAccount)
-	}
+	return resolveDeleteStagedTargetWithSourceID(ctx, st, manifests, requestedAccount, 0, false)
+}
 
-	accountSet := make(map[string]bool)
+func resolveDeleteStagedTargetWithSourceID(
+	ctx context.Context,
+	st *store.Store,
+	manifests []*deletion.Manifest,
+	requestedAccount string,
+	requestedSourceID int64,
+	requestedSourceIDSet bool,
+) (deleteStagedTarget, error) {
+	var durable *deletion.SourceReference
 	for _, manifest := range manifests {
-		if manifest.Filters.Account != "" {
-			accountSet[manifest.Filters.Account] = true
+		if err := manifest.ValidateVersion(); err != nil {
+			return deleteStagedTarget{}, fmt.Errorf("batch %s: %w", manifest.ID, err)
+		}
+		if manifest.Version != 2 {
+			continue
+		}
+		if durable == nil {
+			copyRef := *manifest.Source
+			durable = &copyRef
+			continue
+		}
+		if durable.Type != manifest.Source.Type || durable.Identifier != manifest.Source.Identifier {
+			return deleteStagedTarget{}, newDeleteStagedUsageError(errors.New(
+				"pending batches target multiple sources; select one batch or use --source-id"))
 		}
 	}
 
-	accounts := make([]string, 0, len(accountSet))
-	for account := range accountSet {
-		accounts = append(accounts, account)
-	}
-	slices.Sort(accounts)
-	switch len(accounts) {
-	case 0:
-		return deleteStagedTarget{}, newDeleteStagedUsageError(errors.New("no account in deletion manifest - use --account flag"))
-	case 1:
-		src, err := lookupDeleteStagedSyncableSource(st, accounts[0])
+	if durable != nil {
+		source, err := st.GetSourceByTypeAndIdentifier(ctx, durable.Type, durable.Identifier)
 		if err != nil {
 			return deleteStagedTarget{}, err
 		}
-		return deleteStagedTarget{Account: accounts[0], Source: src}, nil
-	default:
-		return deleteStagedTarget{}, newDeleteStagedUsageError(
-			fmt.Errorf("multiple accounts in pending batches (%v) - use --account flag to specify which account", accounts),
-		)
+		if !canDeleteAtSource(source.SourceType) {
+			return deleteStagedTarget{}, fmt.Errorf("source %d is not a gmail, imap or msmail source", source.ID)
+		}
+		if requestedSourceIDSet {
+			selected, selectErr := sourceops.ResolveExactOneContext(ctx, st, sourceops.Selector{
+				SourceID: requestedSourceID, SourceIDSet: true,
+			})
+			if selectErr != nil {
+				return deleteStagedTarget{}, selectErr
+			}
+			if selected.SourceType != durable.Type || selected.Identifier != durable.Identifier {
+				return deleteStagedTarget{}, newDeleteStagedUsageError(fmt.Errorf(
+					"requested source ID resolves to %s/%s, which does not match manifest source %s/%s",
+					selected.SourceType, selected.Identifier, durable.Type, durable.Identifier))
+			}
+		}
+		if strings.TrimSpace(requestedAccount) != "" {
+			selected, selectErr := sourceops.ResolveExactOneContext(ctx, st, sourceops.Selector{Account: requestedAccount})
+			if selectErr != nil {
+				return deleteStagedTarget{}, selectErr
+			}
+			if selected.SourceType != durable.Type || selected.Identifier != durable.Identifier {
+				return deleteStagedTarget{}, newDeleteStagedUsageError(fmt.Errorf(
+					"requested account resolves to %s/%s, which does not match manifest source %s/%s",
+					selected.SourceType, selected.Identifier, durable.Type, durable.Identifier))
+			}
+		}
+		for _, manifest := range manifests {
+			if manifest.Version == 1 && manifest.Filters.Account != "" && manifest.Filters.Account != source.Identifier {
+				return deleteStagedTarget{}, newDeleteStagedUsageError(fmt.Errorf(
+					"batch %s is for account %s, not %s", manifest.ID, manifest.Filters.Account, source.Identifier))
+			}
+		}
+		return deleteStagedTarget{Account: source.Identifier, Source: source}, nil
 	}
-}
 
-func resolveExplicitDeleteStagedTarget(
-	st *store.Store,
-	manifests []*deletion.Manifest,
-	requestedAccount string,
-) (deleteStagedTarget, error) {
-	resolved, err := st.GetSourcesByIdentifierOrDisplayName(requestedAccount)
+	selector := sourceops.Selector{Account: requestedAccount, SourceID: requestedSourceID, SourceIDSet: requestedSourceIDSet}
+	if !requestedSourceIDSet && strings.TrimSpace(requestedAccount) == "" {
+		accountSet := make(map[string]struct{})
+		for _, manifest := range manifests {
+			if manifest.Filters.Account != "" {
+				accountSet[manifest.Filters.Account] = struct{}{}
+			}
+		}
+		if len(accountSet) != 1 {
+			return deleteStagedTarget{}, newDeleteStagedUsageError(errors.New(
+				"legacy deletion manifests do not identify one unambiguous account; use --account or --source-id"))
+		}
+		for account := range accountSet {
+			selector.Account = account
+		}
+	}
+	source, err := sourceops.ResolveExactOneContext(ctx, st, selector)
 	if err != nil {
-		return deleteStagedTarget{}, fmt.Errorf("look up source for %s: %w", requestedAccount, err)
+		return deleteStagedTarget{}, err
 	}
-	var syncable []*store.Source
-	for _, candidate := range resolved {
-		if candidate.SourceType == sourceTypeGmail || candidate.SourceType == sourceTypeIMAP {
-			syncable = append(syncable, candidate)
-		}
+	if !canDeleteAtSource(source.SourceType) {
+		return deleteStagedTarget{}, fmt.Errorf("source %d is not a gmail, imap or msmail source", source.ID)
 	}
-	if len(syncable) == 0 {
-		return deleteStagedTarget{}, fmt.Errorf("no gmail or imap source found for %s", requestedAccount)
-	}
-	if len(syncable) > 1 {
-		var types []string
-		for _, candidate := range syncable {
-			types = append(types, fmt.Sprintf("%s (%s)", candidate.Identifier, candidate.SourceType))
-		}
-		return deleteStagedTarget{}, fmt.Errorf("multiple accounts match %q: %s\nUse the full identifier with --account to disambiguate", requestedAccount, strings.Join(types, ", "))
-	}
-
-	found := syncable[0]
-	account := found.Identifier
 	for _, manifest := range manifests {
-		if manifest.Filters.Account != "" && manifest.Filters.Account != account {
-			return deleteStagedTarget{}, fmt.Errorf("batch %s is for account %s, not %s - filter batches by account or execute separately", manifest.ID, manifest.Filters.Account, account)
+		if manifest.Filters.Account != "" && manifest.Filters.Account != source.Identifier {
+			return deleteStagedTarget{}, newDeleteStagedUsageError(fmt.Errorf(
+				"batch %s is for account %s, not %s", manifest.ID, manifest.Filters.Account, source.Identifier))
 		}
 	}
-	return deleteStagedTarget{Account: account, Source: found}, nil
+	return deleteStagedTarget{Account: source.Identifier, Source: source}, nil
 }
 
-func lookupDeleteStagedSyncableSource(st *store.Store, account string) (*store.Source, error) {
-	sources, err := st.GetSourcesByIdentifier(account)
-	if err != nil {
-		return nil, fmt.Errorf("look up source for %s: %w", account, err)
-	}
-	for _, candidate := range sources {
-		if candidate.SourceType == sourceTypeGmail || candidate.SourceType == sourceTypeIMAP {
-			return candidate, nil
-		}
-	}
-	return nil, fmt.Errorf("no gmail or imap source found for %s", account)
+// canDeleteAtSource reports whether delete-staged has a client for a source type.
+func canDeleteAtSource(sourceType string) bool {
+	return slices.Contains(sourceops.ExecutableDeletionSourceTypes(), sourceType)
 }
 
 type deleteStagedScopeEscalation struct {
 	Needed            bool
 	Account           string
 	BatchDelete       bool
-	ClientSecretsPath string
+	ClientSecretsPath config.OAuthApp
 	Headline          string
 	BodyLines         []string
 	CancelHint        string
 }
 
-func deleteStagedScopeEscalationForSource(
+func deleteStagedScopeEscalationForSource(ctx context.Context,
 	account string,
 	src *store.Source,
 	permanent bool,
-	clientSecretsPath string,
+	clientSecretsPath config.OAuthApp,
+	state *invocation,
 ) (deleteStagedScopeEscalation, error) {
 	if src == nil || src.SourceType != sourceTypeGmail {
 		return deleteStagedScopeEscalation{}, nil
@@ -697,28 +834,88 @@ func deleteStagedScopeEscalationForSource(
 	if permanent {
 		requiredScopes = oauth.ScopesDeletion
 	}
-	oauthMgr, err := oauth.NewManagerWithScopes(clientSecretsPath, cfg.TokensDir(), logger, requiredScopes)
-	if err != nil {
-		return deleteStagedScopeEscalation{}, wrapOAuthError(fmt.Errorf("create oauth manager: %w", err))
+	state = invocationState(ctx, state)
+	if state == nil || state.cfg == nil || state.logger == nil {
+		return deleteStagedScopeEscalation{}, errors.New("configuration is unavailable")
 	}
-	if !oauthMgr.HasScopeMetadata(account) {
-		if permanent && oauthMgr.HasToken(account) {
+	oauthMgr, err := oauth.NewManagerWithCredentials(ctx, clientSecretsPath, state.cfg.TokensDir(), state.cfg.OAuth.Tokens, state.logger, requiredScopes)
+	if err != nil {
+		return deleteStagedScopeEscalation{}, wrapOAuthError(fmt.Errorf("create oauth manager: %w", err), state.cfg)
+	}
+	info, err := oauthMgr.InspectToken(ctx, account)
+	if err != nil && oauthMgr.CommandTokens() {
+		return deleteStagedScopeEscalation{}, err
+	}
+	if len(info.Scopes) == 0 {
+		if permanent && info.Exists {
 			return newDeleteStagedScopeEscalation(account, permanent, clientSecretsPath), nil
 		}
 		return deleteStagedScopeEscalation{}, nil
 	}
-	for _, scope := range requiredScopes {
-		if !oauthMgr.HasScope(account, scope) {
-			return newDeleteStagedScopeEscalation(account, permanent, clientSecretsPath), nil
-		}
+	if grantCoversDeletion(info.Scopes, permanent) {
+		return deleteStagedScopeEscalation{}, nil
 	}
-	return deleteStagedScopeEscalation{}, nil
+	return newDeleteStagedScopeEscalation(account, permanent, clientSecretsPath), nil
+}
+
+// msmailScopeEscalation reports whether a Graph mail token lacks
+// Mail.ReadWrite. Trash and permanent delete need the same scope.
+func msmailScopeEscalation(account string, src *store.Source, state *invocation) (deleteStagedScopeEscalation, error) {
+	if state == nil || state.cfg == nil || state.logger == nil {
+		return deleteStagedScopeEscalation{}, errors.New("configuration is unavailable")
+	}
+	mgr, err := newGraphMailWriteManager(state, src)
+	if err != nil {
+		return deleteStagedScopeEscalation{}, err
+	}
+	ok, err := mgr.HasScopes(account)
+	if err != nil {
+		return deleteStagedScopeEscalation{}, fmt.Errorf("read Microsoft Graph mail token for %s: %w", account, err)
+	}
+	if ok {
+		return deleteStagedScopeEscalation{}, nil
+	}
+	return deleteStagedScopeEscalation{
+		Needed:   true,
+		Account:  account,
+		Headline: deleteStagedScopeEscalationHeadline,
+		BodyLines: []string{
+			"Deletion requires the Microsoft Graph Mail.ReadWrite permission.",
+			"",
+			"Your current token can only read mail. Sign in to grant read and",
+			"write access to this mailbox. Your existing token keeps working",
+			"until the new grant succeeds.",
+		},
+		CancelHint: "Cancelled.",
+	}, nil
+}
+
+// grantCoversDeletion reports whether an account's granted scopes already
+// permit the requested deletion, so no re-consent prompt is needed.
+//
+// Trashing is a capability question, not a scope-list question: gmail.modify
+// grants it, and the broader full-access scope grants it too, being a superset.
+// Requiring every member of oauth.Scopes would prompt an account that holds
+// full access but not modify to "upgrade" to permissions it already exceeds —
+// reachable as soon as read-only accounts exist, since narrowing to read-only
+// and later escalating for permanent deletion produces exactly that grant.
+//
+// Permanent deletion still requires the full-access scope; modify does not
+// cover batchDelete.
+func grantCoversDeletion(grantedScopes []string, permanent bool) bool {
+	if slices.Contains(grantedScopes, oauth.ScopeGmailFull) {
+		return true
+	}
+	if permanent {
+		return false
+	}
+	return slices.Contains(grantedScopes, oauth.ScopeGmailModify)
 }
 
 func newDeleteStagedScopeEscalation(
 	account string,
 	permanent bool,
-	clientSecretsPath string,
+	clientSecretsPath config.OAuthApp,
 ) deleteStagedScopeEscalation {
 	bodyLines, cancelHint := deletionScopeEscalationPrompt(permanent)
 	return deleteStagedScopeEscalation{
@@ -737,24 +934,41 @@ var deleteStagedCmd = &cobra.Command{
 	Short: "Execute staged deletions",
 	Long: `Execute pending deletion batches.
 
-By default, messages are moved to Gmail trash (recoverable for 30 days).
-Use --permanent for batch-API permanent deletion (fast, no recovery).
+By default, messages are moved to the trash: Gmail Trash (recoverable for
+30 days), or Deleted Items for Microsoft Graph mail.
+Use --permanent for permanent deletion (no recovery).
 The default is trash because every other rung of the deletion progression
 in msgvault is locally reversible; the remote rung is too unless the user
 explicitly opts out of recoverability.
 
-Execution is gated for the v1 release. Set MSGVAULT_ENABLE_REMOTE_DELETE=1 to
-opt in. Read-only modes (--list, --dry-run) work without the gate.
+Starting in v0.20.0, remote deletion remains permanently opt-in. In the
+invoking CLI's config.toml, enable it durably with:
+
+  [deletion]
+  remote_enabled = true
+
+Or enable one command with MSGVAULT_ENABLE_REMOTE_DELETE=1. Both mechanisms
+are permanent; there is no planned automatic removal of the guardrail. A
+remote daemon's deletion section is not policy for a command invoked
+elsewhere. Staging and read-only modes (--list, --dry-run) work without the
+gate.
 
 Examples:
   msgvault delete-staged --list         # Show staged batches (always allowed)
   msgvault delete-staged --dry-run      # Preview without executing (always allowed)
-  MSGVAULT_ENABLE_REMOTE_DELETE=1 msgvault delete-staged
-  MSGVAULT_ENABLE_REMOTE_DELETE=1 msgvault delete-staged batch-123
-  MSGVAULT_ENABLE_REMOTE_DELETE=1 msgvault delete-staged --permanent
-  MSGVAULT_ENABLE_REMOTE_DELETE=1 msgvault delete-staged --yes`,
+  msgvault delete-staged                 # With durable config consent
+  msgvault delete-staged batch-123       # With durable config consent
+  msgvault delete-staged --permanent     # With durable config consent
+  MSGVAULT_ENABLE_REMOTE_DELETE=1 msgvault delete-staged --yes  # One command`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if !isDaemonCLISubprocess() {
+		state := invocationFromCommand(cmd)
+		if state == nil || state.cfg == nil {
+			return errors.New("configuration is unavailable")
+		}
+		cfg := state.cfg
+		logger := state.logger
+		daemonSubprocess := isDaemonCLISubprocess()
+		if !daemonSubprocess {
 			return runDeleteStagedHTTP(cmd, args)
 		}
 
@@ -779,6 +993,7 @@ Examples:
 			batchID = args[0]
 		}
 		plan, err := buildDeleteStagedPlan(deleteStagedPlanOptions{
+			Invocation:          state,
 			BatchID:             batchID,
 			PlannedBatchIDs:     deletePlannedBatchIDs,
 			Permanent:           deletePermanent,
@@ -786,7 +1001,9 @@ Examples:
 			DryRun:              deleteDryRun,
 			List:                deleteList,
 			Account:             deleteAccount,
-			RemoteDeleteEnabled: remoteDeleteEnabled(),
+			SourceID:            deleteSourceID,
+			SourceIDSet:         cmd.Flags().Changed("source-id"),
+			RemoteDeleteEnabled: remoteDeleteEnabled(daemonSubprocess, invocationFromCommand(cmd)),
 		})
 		if err != nil {
 			return err
@@ -812,7 +1029,7 @@ Examples:
 		manager := plan.Manager
 		manifests := plan.Manifests
 
-		release, err := acquireDirectSQLiteWriteLock(cfg)
+		release, err := acquireDirectSQLiteWriteLock(cmd.Context(), cfg, state)
 		if err != nil {
 			return err
 		}
@@ -829,11 +1046,17 @@ Examples:
 		if err := s.InitSchema(); err != nil {
 			return fmt.Errorf("init schema: %w", err)
 		}
-		if err := runStartupMigrations(s); err != nil {
+		if err := runStartupMigrationsContext(cmd.Context(), s, state); err != nil {
 			return fmt.Errorf("startup migrations: %w", err)
 		}
-
-		target, err := resolveDeleteStagedTarget(s, manifests, deleteAccount)
+		// Resolve the target before any durable claim. The digest-checked claim
+		// below rejects a manifest replacement between this preflight and the
+		// remote call, while the direct write lock keeps the source catalog
+		// stable for the duration of the command.
+		target, err := resolveDeleteStagedTargetWithSourceID(
+			cmd.Context(),
+			s, manifests, deleteAccount, deleteSourceID, cmd.Flags().Changed("source-id"),
+		)
 		if err != nil {
 			if isDeleteStagedUsageError(err) {
 				return usageErr(cmd, err)
@@ -860,21 +1083,21 @@ Examples:
 		// buildAPIClient uses standard scopes; deletion may need elevated ones.
 		// Service-account flows get scopes via the JWT assertion (no stored
 		// token), so the scope-escalation prompt only applies to browser OAuth.
-		var clientSecretsPath string
+		var clientSecretsPath config.OAuthApp
 		if src.SourceType == sourceTypeGmail {
 			if !cfg.OAuth.HasAnyConfig() {
-				return errOAuthNotConfigured()
+				return errOAuthNotConfigured(cfg)
 			}
 			appName := sourceOAuthApp(src)
 			isServiceAccount := cfg.OAuth.ServiceAccountKeyFor(appName) != ""
 
 			if !isServiceAccount {
-				clientSecretsPath, err = cfg.OAuth.ClientSecretsFor(appName)
+				clientSecretsPath, err = cfg.OAuth.CredentialsFor(appName)
 				if err != nil {
 					return err
 				}
 
-				escalation, err := deleteStagedScopeEscalationForSource(account, src, deletePermanent, clientSecretsPath)
+				escalation, err := deleteStagedScopeEscalationForSource(ctx, account, src, deletePermanent, clientSecretsPath, state)
 				if err != nil {
 					return err
 				}
@@ -895,12 +1118,31 @@ Examples:
 			}
 		}
 
+		if src.SourceType == sourceTypeMSMail {
+			escalation, err := msmailScopeEscalation(account, src, state)
+			if err != nil {
+				return err
+			}
+			if escalation.Needed {
+				if !scopeEscalationConfirmed {
+					ok, err := promptScopeEscalationConfirmation(os.Stdin, os.Stdout,
+						escalation.Headline, escalation.BodyLines, escalation.CancelHint)
+					if err != nil || !ok {
+						return err
+					}
+				}
+				if err := authorizeGraphMailWrite(ctx, account, sourceOAuthApp(src), state); err != nil {
+					return err
+				}
+			}
+		}
+
 		// Build API client — reuses the same factory as sync.
-		getOAuthMgr := func(appName string) (*oauth.Manager, error) {
+		getOAuthMgr := func(ctx context.Context, appName string) (*oauth.Manager, error) {
 			secretsPath := clientSecretsPath
-			if secretsPath == "" {
+			if secretsPath.ClientSecrets == "" && secretsPath.ClientSecretsCommand == nil {
 				var err error
-				secretsPath, err = cfg.OAuth.ClientSecretsFor(appName)
+				secretsPath, err = cfg.OAuth.CredentialsFor(appName)
 				if err != nil {
 					return nil, err
 				}
@@ -909,7 +1151,7 @@ Examples:
 			if deletePermanent {
 				scopes = oauth.ScopesDeletion
 			}
-			return oauth.NewManagerWithScopes(secretsPath, cfg.TokensDir(), logger, scopes)
+			return oauth.NewManagerWithCredentials(ctx, secretsPath, cfg.TokensDir(), cfg.OAuth.Tokens, logger, scopes)
 		}
 		// For permanent deletion (not trash), service-account flows need the
 		// elevated mail.google.com scope; trash-only uses the standard set.
@@ -917,87 +1159,135 @@ Examples:
 		if deletePermanent {
 			saScopes = oauth.ScopesDeletion
 		}
-		client, err := buildAPIClient(ctx, src, getOAuthMgr, saScopes)
-		if err != nil {
-			return err
+		var client gmail.MessageDeleter
+		if src.SourceType == sourceTypeMSMail {
+			mgr, err := newGraphMailWriteManager(state, src)
+			if err != nil {
+				return err
+			}
+			tokenFn, err := mgr.TokenSource(ctx, account)
+			if err != nil {
+				return err
+			}
+			client = msmail.NewClient(msmail.GraphBaseURL, tokenFn, msmailQPS)
+		} else {
+			apiClient, err := buildAPIClient(ctx, src, getOAuthMgr, saScopes)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = apiClient.Close() }()
+			client = apiClient
 		}
-		defer func() { _ = client.Close() }()
 
 		// Create executor
 		executor := deletion.NewExecutor(manager, s, client).
+			WithSourceID(src.ID).
 			WithLogger(logger).
 			WithProgress(&CLIDeletionProgress{})
-
-		// Execute each manifest
-		for i, m := range manifests {
-			if i > 0 {
-				fmt.Println()
-			}
-			fmt.Printf("  [%d/%d] %s (%d messages)\n", i+1, len(manifests), m.Description, len(m.GmailIDs))
-
-			var execErr error
-			// The confirmed method wins: the summary, the confirmation, and
-			// the OAuth scopes above all describe this flag. Planning already
-			// refused a batch whose stored method disagrees, and the executor
-			// refuses again before touching a message, so a batch resumed
-			// through the wrong path fails loudly instead of silently
-			// switching between trash and permanent deletion.
-			useTrash := !deletePermanent
-
-			if useTrash {
-				// Use individual trash calls (slower but recoverable)
-				opts := deletion.DefaultExecuteOptions()
-				opts.Method = deletion.MethodTrash
-				execErr = executor.Execute(ctx, m.ID, opts)
-			} else {
-				// Use batch delete for permanent deletion (fast - 1 API call per 1000 messages)
-				execErr = executor.ExecuteBatch(ctx, m.ID)
-			}
-
-			if execErr != nil {
-				if ctx.Err() != nil {
-					fmt.Println("\nInterrupted. Run again to resume.")
-					return nil
-				}
-
-				// A concurrent cancel (e.g. from the web UI/daemon) moved this
-				// batch out of in_progress. Report it plainly and move on to the
-				// next batch rather than surfacing it as a failure.
-				if errors.Is(execErr, deletion.ErrManifestCancelled) {
-					fmt.Printf("  Cancelled: %s\n", m.ID)
-					continue
-				}
-
-				// Check if this is a scope error - offer to re-authorize (Gmail only)
-				if src.SourceType == sourceTypeGmail && isInsufficientScopeError(execErr) {
-					if cfg.OAuth.ServiceAccountKeyFor(sourceOAuthApp(src)) != "" {
-						return fmt.Errorf(
-							"service account lacks required Gmail deletion scope for %s: "+
-								"authorize https://mail.google.com/ for the service account client "+
-								"in Google Admin Console, then run delete-staged again",
-							account,
-						)
-					}
-					if err := promptDeletionScopeEscalation(ctx, account, !useTrash, clientSecretsPath); err != nil {
-						if errors.Is(err, errUserCanceled) {
-							return nil
-						}
-						return err
-					}
-					fmt.Println("Run delete-staged again to continue.")
-					return nil
-				}
-
-				logger.Warn("deletion failed", "batch", m.ID, "error", execErr)
-				continue
-			}
+		method := deletion.MethodTrash
+		if deletePermanent {
+			method = deletion.MethodDelete
 		}
 
-		fmt.Println("\nDeletion complete!")
+		return runDeleteStagedExecution(func(markCacheDirty func()) error {
+			// Claim each manifest immediately before its executor call. All
+			// credential, scope, and client setup has completed by this point,
+			// and a later batch is never left claimed if an earlier/later claim
+			// fails.
+			for i, plannedManifest := range manifests {
+				m, claimErr := manager.ClaimManifestWithDigest(
+					plannedManifest.ID, method, plan.ManifestDigests[plannedManifest.ID],
+				)
+				if claimErr != nil {
+					return fmt.Errorf("claim batch %s: %w", plannedManifest.ID, claimErr)
+				}
+				if i > 0 {
+					fmt.Println()
+				}
+				fmt.Printf("  [%d/%d] %s (%d messages)\n", i+1, len(manifests), m.Description, len(m.GmailIDs))
 
-		// Refresh analytics cache to reflect deleted messages.
-		return rebuildCacheAfterWrite(dbPath)
+				var execErr error
+				// The confirmed method wins: the summary, the confirmation, and
+				// the OAuth scopes above all describe this flag. Planning already
+				// refused a batch whose stored method disagrees, and the executor
+				// refuses again before touching a message, so a batch resumed
+				// through the wrong path fails loudly instead of silently
+				// switching between trash and permanent deletion.
+				useTrash := !deletePermanent
+				markCacheDirty()
+
+				if useTrash {
+					// Use individual trash calls (slower but recoverable)
+					opts := deletion.DefaultExecuteOptions()
+					opts.Method = deletion.MethodTrash
+					execErr = executor.Execute(ctx, m.ID, opts)
+				} else {
+					// Use batch delete for permanent deletion (fast - 1 API call per 1000 messages)
+					execErr = executor.ExecuteBatch(ctx, m.ID)
+				}
+
+				if execErr != nil {
+					if ctx.Err() != nil {
+						fmt.Println("\nInterrupted. Run again to resume.")
+						return nil
+					}
+
+					// A concurrent cancel (e.g. from the web UI/daemon) moved this
+					// batch out of in_progress. Report it plainly and move on to the
+					// next batch rather than surfacing it as a failure.
+					if errors.Is(execErr, deletion.ErrManifestCancelled) {
+						fmt.Printf("  Cancelled: %s\n", m.ID)
+						continue
+					}
+
+					if src.SourceType == sourceTypeMSMail && isInsufficientScopeError(execErr) {
+						return fmt.Errorf(
+							"graph mail delete for %s was denied: add the delegated Mail.ReadWrite "+
+								"permission to the app registration, grant consent, then run delete-staged again: %w",
+							account, execErr,
+						)
+					}
+
+					// Check if this is a scope error - offer to re-authorize (Gmail only)
+					if src.SourceType == sourceTypeGmail && isInsufficientScopeError(execErr) {
+						if cfg.OAuth.ServiceAccountKeyFor(sourceOAuthApp(src)) != "" {
+							return fmt.Errorf(
+								"service account lacks required Gmail deletion scope for %s: "+
+									"authorize https://mail.google.com/ for the service account client "+
+									"in Google Admin Console, then run delete-staged again",
+								account,
+							)
+						}
+						if err := promptDeletionScopeEscalation(ctx, account, !useTrash, clientSecretsPath); err != nil {
+							if errors.Is(err, errUserCanceled) {
+								return nil
+							}
+							return err
+						}
+						fmt.Println("Run delete-staged again to continue.")
+						return nil
+					}
+
+					logger.Warn("deletion failed", "batch", m.ID, "error", execErr)
+					return fmt.Errorf("delete batch %s: %w", m.ID, execErr)
+				}
+			}
+
+			fmt.Println("\nDeletion complete!")
+			return nil
+		}, func() error {
+			return rebuildCacheAfterWrite(ctx, dbPath, state)
+		})
 	},
+}
+
+func runDeleteStagedExecution(work func(markCacheDirty func()) error, refreshCache func() error) error {
+	cacheDirty := false
+	workErr := work(func() { cacheDirty = true })
+	if !cacheDirty {
+		return workErr
+	}
+	return errors.Join(workErr, refreshCache())
 }
 
 func runDeleteStagedHTTP(cmd *cobra.Command, args []string) error {
@@ -1005,7 +1295,7 @@ func runDeleteStagedHTTP(cmd *cobra.Command, args []string) error {
 	if len(args) > 0 {
 		batchID = args[0]
 	}
-	remoteDeleteAllowed := remoteDeleteEnabled()
+	remoteDeleteAllowed := remoteDeleteEnabled(false, invocationFromCommand(cmd))
 	st, _, err := OpenHTTPStore(cmd.Context())
 	if err != nil {
 		return err
@@ -1019,6 +1309,7 @@ func runDeleteStagedHTTP(cmd *cobra.Command, args []string) error {
 		DryRun:              deleteDryRun,
 		List:                deleteList,
 		Account:             deleteAccount,
+		SourceID:            deleteStagedSourceIDPtr(cmd),
 		RemoteDeleteEnabled: remoteDeleteAllowed,
 	})
 	if err != nil {
@@ -1072,6 +1363,15 @@ func runDeleteStagedHTTP(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("set --%s after planning: %w", deleteStagedPlanFingerprintFlag, err)
 		}
 	}
+	if plan.ResolvedSourceID != nil {
+		deleteAccount = ""
+		if accountFlag := cmd.Flags().Lookup("account"); accountFlag != nil {
+			accountFlag.Changed = false
+		}
+		if err := cmd.Flags().Set("source-id", strconv.FormatInt(*plan.ResolvedSourceID, 10)); err != nil {
+			return fmt.Errorf("set resolved deletion source ID: %w", err)
+		}
+	}
 	for _, batchID := range plan.PlannedBatchIDs {
 		if err := cmd.Flags().Set(deleteStagedPlannedBatchFlag, batchID); err != nil {
 			return fmt.Errorf("set --%s after planning: %w", deleteStagedPlannedBatchFlag, err)
@@ -1084,7 +1384,15 @@ func runDeleteStagedHTTP(cmd *cobra.Command, args []string) error {
 	return runDaemonCLICommandHTTPFromCobraWithEnv(cmd, nil, env)
 }
 
-// preflightDeleteStagedScopeEscalation performs the confirmed Gmail scope
+func deleteStagedSourceIDPtr(cmd *cobra.Command) *int64 {
+	if !cmd.Flags().Changed("source-id") {
+		return nil
+	}
+	value := deleteSourceID
+	return &value
+}
+
+// preflightDeleteStagedScopeEscalation performs the confirmed Gmail or Graph scope
 // upgrade in this process for local daemons, so the browser consent never
 // runs in the daemon subprocess while it holds the operation gate. After a
 // successful preflight the subprocess re-checks the token, finds the scopes
@@ -1092,14 +1400,36 @@ func runDeleteStagedHTTP(cmd *cobra.Command, args []string) error {
 // subprocess-side flow because tokens live on that host, as do older daemons
 // whose plan response does not name the escalation account.
 func preflightDeleteStagedScopeEscalation(ctx context.Context, plan *daemonclient.CLIDeleteStagedPlan) error {
-	if IsRemoteMode() || plan.ScopeEscalationAccount == "" {
+	state := invocationFromContext(ctx)
+	if IsRemoteMode(state) || plan.ScopeEscalationAccount == "" {
 		return nil
 	}
-	clientSecretsPath, err := cfg.OAuth.ClientSecretsFor(plan.ScopeEscalationOAuthApp)
+	if state == nil || state.cfg == nil {
+		return errors.New("configuration is unavailable")
+	}
+	if plan.ScopeEscalationSourceType == sourceTypeMSMail {
+		return authorizeGraphMailWrite(ctx, plan.ScopeEscalationAccount, plan.ScopeEscalationOAuthApp, state)
+	}
+	clientSecretsPath, err := state.cfg.OAuth.CredentialsFor(plan.ScopeEscalationOAuthApp)
 	if err != nil {
 		return err
 	}
 	return authorizeDeletionScopeEscalation(ctx, plan.ScopeEscalationAccount, deletePermanent, clientSecretsPath)
+}
+
+func authorizeGraphMailWrite(ctx context.Context, account, appName string, state *invocation) error {
+	src := &store.Source{OAuthApp: sql.NullString{String: appName, Valid: appName != ""}}
+	mgr, err := newGraphMailWriteManager(state, src)
+	if err != nil {
+		return err
+	}
+	if deleteHeadless {
+		mgr.UseDeviceCode()
+	}
+	if err := mgr.Authorize(ctx, account); err != nil {
+		return fmt.Errorf("authorize Microsoft Graph mail: %w", err)
+	}
+	return nil
 }
 
 func confirmDeleteStaged(in io.Reader, out io.Writer, mode string) (bool, error) {
@@ -1117,7 +1447,7 @@ func confirmDeleteStaged(in io.Reader, out io.Writer, mode string) (bool, error)
 		}
 		return true, nil
 	case deleteStagedConfirmModeTrash:
-		_, _ = fmt.Fprint(out, "Proceed with deletion? Messages move to Gmail/Trash (recoverable ~30 days). [y/N]: ")
+		_, _ = fmt.Fprint(out, "Proceed with deletion? Messages move to the trash, where you can restore them. [y/N]: ")
 		answer, ok, err := readStagedDeletePromptLine(reader)
 		if err != nil {
 			return false, fmt.Errorf("read confirmation: %w", err)
@@ -1157,38 +1487,89 @@ func readStagedDeletePromptLine(reader *bufio.Reader) (string, bool, error) {
 }
 
 func planCLIDeleteStaged(
-	_ context.Context,
+	ctx context.Context,
 	st *store.Store,
 	req api.CLIDeleteStagedPlanRequest,
 ) (api.CLIDeleteStagedPlanResponse, error) {
+	state := invocationFromContext(ctx)
+	if state == nil || state.cfg == nil || state.logger == nil {
+		return api.CLIDeleteStagedPlanResponse{}, errors.New("configuration is unavailable")
+	}
+	cfg := state.cfg
+	var resolvedSource *store.Source
+	if req.SourceID != nil {
+		resolved, err := sourceops.ResolveExactOneContext(ctx, st, sourceops.Selector{
+			Account: req.Account, SourceID: *req.SourceID, SourceIDSet: true,
+		})
+		if err != nil {
+			return api.CLIDeleteStagedPlanResponse{}, err
+		}
+		resolvedSource = resolved
+	} else if strings.TrimSpace(req.Account) != "" {
+		resolved, err := sourceops.ResolveExactOneContext(ctx, st, sourceops.Selector{Account: req.Account})
+		if err != nil {
+			return api.CLIDeleteStagedPlanResponse{}, err
+		}
+		resolvedSource = resolved
+	}
+	resolvedSourceID := int64(0)
+	resolvedSourceType := ""
+	resolvedSourceIdentifier := ""
+	if resolvedSource != nil {
+		resolvedSourceID = resolvedSource.ID
+		resolvedSourceType = resolvedSource.SourceType
+		resolvedSourceIdentifier = resolvedSource.Identifier
+	}
 	plan, err := buildDeleteStagedPlan(deleteStagedPlanOptions{
-		BatchID:             req.BatchID,
-		Permanent:           req.Permanent,
-		Yes:                 req.Yes,
-		DryRun:              req.DryRun,
-		List:                req.List,
-		Account:             req.Account,
-		RemoteDeleteEnabled: req.RemoteDeleteEnabled,
+		Invocation:               state,
+		BatchID:                  req.BatchID,
+		Permanent:                req.Permanent,
+		Yes:                      req.Yes,
+		DryRun:                   req.DryRun,
+		List:                     req.List,
+		SourceID:                 resolvedSourceID,
+		SourceIDSet:              resolvedSource != nil,
+		ResolvedSourceType:       resolvedSourceType,
+		ResolvedSourceIdentifier: resolvedSourceIdentifier,
+		RemoteDeleteEnabled:      req.RemoteDeleteEnabled,
 	})
 	if err != nil {
 		return api.CLIDeleteStagedPlanResponse{}, err
 	}
 	if plan.NeedsExecution && req.RemoteDeleteEnabled {
-		target, err := resolveDeleteStagedTarget(st, plan.Manifests, req.Account)
+		target, err := resolveDeleteStagedTargetWithSourceID(
+			ctx,
+			st, plan.Manifests, "", resolvedSourceID, resolvedSource != nil,
+		)
 		if err != nil {
 			return api.CLIDeleteStagedPlanResponse{}, err
 		}
+		if target.Source.SourceType == sourceTypeMSMail {
+			escalation, err := msmailScopeEscalation(target.Account, target.Source, state)
+			if err != nil {
+				return api.CLIDeleteStagedPlanResponse{}, err
+			}
+			if escalation.Needed {
+				plan.NeedsScopeEscalation = true
+				plan.ScopeEscalationHeadline = escalation.Headline
+				plan.ScopeEscalationBodyLines = escalation.BodyLines
+				plan.ScopeEscalationCancelHint = escalation.CancelHint
+				plan.ScopeEscalationAccount = escalation.Account
+				plan.ScopeEscalationSourceType = target.Source.SourceType
+				plan.ScopeEscalationOAuthApp = sourceOAuthApp(target.Source)
+			}
+		}
 		if target.Source.SourceType == sourceTypeGmail {
 			if !cfg.OAuth.HasAnyConfig() {
-				return api.CLIDeleteStagedPlanResponse{}, errOAuthNotConfigured()
+				return api.CLIDeleteStagedPlanResponse{}, errOAuthNotConfigured(cfg)
 			}
 			appName := sourceOAuthApp(target.Source)
 			if cfg.OAuth.ServiceAccountKeyFor(appName) == "" {
-				clientSecretsPath, err := cfg.OAuth.ClientSecretsFor(appName)
+				clientSecretsPath, err := cfg.OAuth.CredentialsFor(appName)
 				if err != nil {
 					return api.CLIDeleteStagedPlanResponse{}, err
 				}
-				escalation, err := deleteStagedScopeEscalationForSource(target.Account, target.Source, req.Permanent, clientSecretsPath)
+				escalation, err := deleteStagedScopeEscalationForSource(ctx, target.Account, target.Source, req.Permanent, clientSecretsPath, state)
 				if err != nil {
 					return api.CLIDeleteStagedPlanResponse{}, err
 				}
@@ -1198,10 +1579,15 @@ func planCLIDeleteStaged(
 					plan.ScopeEscalationBodyLines = escalation.BodyLines
 					plan.ScopeEscalationCancelHint = escalation.CancelHint
 					plan.ScopeEscalationAccount = escalation.Account
+					plan.ScopeEscalationSourceType = target.Source.SourceType
 					plan.ScopeEscalationOAuthApp = appName
 				}
 			}
 		}
+	}
+	var resolvedSourceIDPtr *int64
+	if resolvedSource != nil {
+		resolvedSourceIDPtr = &resolvedSourceID
 	}
 	return api.CLIDeleteStagedPlanResponse{
 		Stdout:                    plan.Stdout,
@@ -1210,11 +1596,13 @@ func planCLIDeleteStaged(
 		ConfirmationMode:          plan.ConfirmationMode,
 		PlannedBatchIDs:           plan.PlannedBatchIDs,
 		PlanFingerprint:           plan.PlanFingerprint,
+		ResolvedSourceID:          resolvedSourceIDPtr,
 		NeedsScopeEscalation:      plan.NeedsScopeEscalation,
 		ScopeEscalationHeadline:   plan.ScopeEscalationHeadline,
 		ScopeEscalationBodyLines:  plan.ScopeEscalationBodyLines,
 		ScopeEscalationCancelHint: plan.ScopeEscalationCancelHint,
 		ScopeEscalationAccount:    plan.ScopeEscalationAccount,
+		ScopeEscalationSourceType: plan.ScopeEscalationSourceType,
 		ScopeEscalationOAuthApp:   plan.ScopeEscalationOAuthApp,
 		BlockedError:              plan.BlockedError,
 		RemoteDeleteEnvVar:        plan.RemoteDeleteEnvVar,
@@ -1312,7 +1700,7 @@ func truncate(s string, maxLen int) string {
 	if len(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen-3] + "..."
+	return textutil.PrefixBytes(s, maxLen-3) + "..."
 }
 
 func limitManifests(manifests []*deletion.Manifest, maxN int) []*deletion.Manifest {
@@ -1401,7 +1789,7 @@ func promptScopeEscalation(
 	headline string,
 	bodyLines []string,
 	cancelHint string,
-	clientSecretsPath string,
+	mgr *oauth.Manager,
 ) error {
 	ok, err := promptScopeEscalationConfirmation(os.Stdin, os.Stdout, headline, bodyLines, cancelHint)
 	if err != nil {
@@ -1411,14 +1799,14 @@ func promptScopeEscalation(
 		return errUserCanceled
 	}
 
-	return authorizeScopeEscalation(ctx, account, requiredScopes, clientSecretsPath)
+	return authorizeScopeEscalation(ctx, account, requiredScopes, mgr)
 }
 
 func authorizeScopeEscalation(
 	ctx context.Context,
 	account string,
 	requiredScopes []string,
-	clientSecretsPath string,
+	mgr *oauth.Manager,
 ) error {
 	// Re-authorize with the upgraded scope set. We deliberately do NOT delete
 	// the existing token first: Authorize overwrites it atomically only after a
@@ -1427,12 +1815,7 @@ func authorizeScopeEscalation(
 	fmt.Println("\nStarting OAuth flow...")
 	fmt.Println()
 
-	newMgr, err := oauth.NewManagerWithScopes(clientSecretsPath, cfg.TokensDir(), logger, requiredScopes)
-	if err != nil {
-		return fmt.Errorf("create oauth manager: %w", err)
-	}
-
-	if err := newMgr.Authorize(ctx, account); err != nil {
+	if err := mgr.WithScopes(requiredScopes).Authorize(ctx, account); err != nil {
 		return fmt.Errorf("authorize: %w", err)
 	}
 
@@ -1442,22 +1825,22 @@ func authorizeScopeEscalation(
 
 // promptDeletionScopeEscalation is the deletion-specific wrapper that maps the
 // batchDelete bool to the right scopes/copy and delegates to the generic helper.
-func promptDeletionScopeEscalation(ctx context.Context, account string, batchDelete bool, clientSecretsPath string) error {
-	requiredScopes, err := deletionEscalationScopesForAccount(account, batchDelete, clientSecretsPath)
+func promptDeletionScopeEscalation(ctx context.Context, account string, batchDelete bool, clientSecretsPath config.OAuthApp) error {
+	requiredScopes, mgr, err := deletionEscalationSelection(ctx, account, batchDelete, clientSecretsPath)
 	if err != nil {
 		return err
 	}
 	bodyLines, cancelHint := deletionScopeEscalationPrompt(batchDelete)
 	return promptScopeEscalation(ctx, account, requiredScopes,
-		deleteStagedScopeEscalationHeadline, bodyLines, cancelHint, clientSecretsPath)
+		deleteStagedScopeEscalationHeadline, bodyLines, cancelHint, mgr)
 }
 
-func authorizeDeletionScopeEscalation(ctx context.Context, account string, batchDelete bool, clientSecretsPath string) error {
-	requiredScopes, err := deletionEscalationScopesForAccount(account, batchDelete, clientSecretsPath)
+func authorizeDeletionScopeEscalation(ctx context.Context, account string, batchDelete bool, clientSecretsPath config.OAuthApp) error {
+	requiredScopes, mgr, err := deletionEscalationSelection(ctx, account, batchDelete, clientSecretsPath)
 	if err != nil {
 		return err
 	}
-	return authorizeScopeEscalation(ctx, account, requiredScopes, clientSecretsPath)
+	return authorizeScopeEscalation(ctx, account, requiredScopes, mgr)
 }
 
 func deletionScopeEscalationPrompt(batchDelete bool) ([]string, string) {
@@ -1483,12 +1866,25 @@ func deletionScopeEscalationPrompt(batchDelete bool) ([]string, string) {
 	}, "Cancelled. Drop --permanent to use trash deletion without elevated permissions."
 }
 
-func deletionEscalationScopesForAccount(account string, batchDelete bool, clientSecretsPath string) ([]string, error) {
-	mgr, err := oauth.NewManagerWithScopes(clientSecretsPath, cfg.TokensDir(), logger, oauth.ScopesGmailCalendar)
-	if err != nil {
-		return nil, fmt.Errorf("create oauth manager: %w", err)
+func deletionEscalationScopesForAccountWithState(ctx context.Context, account string, batchDelete bool, credentials config.OAuthApp) ([]string, error) {
+	scopes, _, err := deletionEscalationSelection(ctx, account, batchDelete, credentials)
+	return scopes, err
+}
+
+func deletionEscalationSelection(ctx context.Context, account string, batchDelete bool, credentials config.OAuthApp) ([]string, *oauth.Manager, error) {
+	state := invocationFromContext(ctx)
+	if state == nil || state.cfg == nil || state.logger == nil {
+		return nil, nil, errors.New("configuration is unavailable")
 	}
-	return deletionEscalationScopes(batchDelete, mgr.GrantedScopes(account)), nil
+	mgr, err := oauth.NewManagerWithCredentials(ctx, credentials, state.cfg.TokensDir(), state.cfg.OAuth.Tokens, state.logger, oauth.ScopesGmailCalendar)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create oauth manager: %w", err)
+	}
+	info, err := mgr.InspectToken(ctx, account)
+	if err != nil && mgr.CommandTokens() {
+		return nil, nil, err
+	}
+	return deletionEscalationScopes(batchDelete, info.Scopes), mgr.WithTokenInfo(account, info), nil
 }
 
 func deletionEscalationScopes(batchDelete bool, existingScopes []string) []string {
@@ -1518,15 +1914,18 @@ func isInsufficientScopeError(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, "ACCESS_TOKEN_SCOPE_INSUFFICIENT") ||
 		strings.Contains(msg, "insufficient authentication scopes") ||
-		strings.Contains(msg, "Insufficient Permission")
+		strings.Contains(msg, "Insufficient Permission") ||
+		errors.Is(err, msgraph.ErrForbidden) // Graph mail without Mail.ReadWrite
 }
 
 func init() {
+	deleteStagedCmd.Flags().BoolVar(&deleteHeadless, "headless", false, "Use device-code sign-in for Microsoft Graph permission upgrades")
 	deleteStagedCmd.Flags().BoolVar(&deletePermanent, "permanent", false, "DESTRUCTIVE: permanently delete via batch API instead of moving to trash (fast, no recovery)")
 	deleteStagedCmd.Flags().BoolVarP(&deleteYes, "yes", "y", false, "Skip confirmation")
 	deleteStagedCmd.Flags().BoolVar(&deleteDryRun, "dry-run", false, "Show what would be deleted")
 	deleteStagedCmd.Flags().BoolVarP(&deleteList, "list", "l", false, "List staged batches without executing")
-	deleteStagedCmd.Flags().StringVar(&deleteAccount, "account", "", "Account to use (Gmail or IMAP)")
+	deleteStagedCmd.Flags().StringVar(&deleteAccount, "account", "", "Account to use (Gmail, IMAP or Microsoft Graph mail)")
+	deleteStagedCmd.Flags().Int64Var(&deleteSourceID, "source-id", 0, "Exact source ID to use")
 	deleteStagedCmd.Flags().Bool(deleteStagedConfirmedFlag, false, "Internal confirmation marker")
 	deleteStagedCmd.Flags().Bool(deleteStagedSkipPreludeFlag, false, "Internal planning marker")
 	deleteStagedCmd.Flags().StringArrayVar(&deletePlannedBatchIDs, deleteStagedPlannedBatchFlag, nil, "Internal planned batch marker")
@@ -1539,6 +1938,7 @@ func init() {
 	_ = deleteStagedCmd.Flags().MarkHidden(deleteStagedScopeEscalationConfirmedFlag)
 
 	deleteStagedCmd.MarkFlagsMutuallyExclusive("permanent", "yes")
+	deleteStagedCmd.MarkFlagsMutuallyExclusive("account", "source-id")
 	listDeletionsCmd.Flags().BoolVar(&listDeletionsJSON, flagJSON, false, "Output as JSON with full batch IDs")
 	rootCmd.AddCommand(listDeletionsCmd)
 	rootCmd.AddCommand(showDeletionCmd)

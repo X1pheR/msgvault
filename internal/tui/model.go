@@ -3,16 +3,20 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 	"time"
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"go.kenn.io/msgvault/internal/deletion"
+	"go.kenn.io/msgvault/internal/peoplebrowser"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/search"
+	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/update"
 )
 
@@ -41,8 +45,16 @@ const defaultThreadMessageLimit = 1000
 
 // Options configuration for TUI.
 type Options struct {
-	DataDir string
-	Version string
+	// ReportScreen posts a fixed screen name through the selected daemon.
+	ReportScreen func(context.Context, string) error
+	// ReportAction posts fixed action properties through the selected daemon.
+	ReportAction func(context.Context, string, string, string) error
+	DataDir      string
+	ExportDir    string
+	Version      string
+	// Distribution names who distributes the binary. When a package manager
+	// owns it, the update notice points at that package manager.
+	Distribution string
 
 	// AggregateLimit overrides the maximum number of aggregate rows to load.
 	// Zero uses the default (50,000).
@@ -53,8 +65,16 @@ type Options struct {
 	ThreadMessageLimit int
 
 	// TextEngine provides text message query operations.
-	// When non-nil, the 'm' key toggles between Email and Texts mode.
+	// When non-nil, Texts participates in the top-level mode cycle.
 	TextEngine query.TextEngine
+
+	// PeopleBackend provides the People directory and contact workspace.
+	// When nil, embedders retain the three existing modes.
+	PeopleBackend peoplebrowser.Backend
+
+	// LocalTimezone is the IANA name of the system zone that Go reports as
+	// "Local"; empty when unknown.
+	LocalTimezone string
 
 	// ManifestSaver saves staged deletion manifests. When nil, manifests are
 	// saved under DataDir for tests or direct embedding.
@@ -64,11 +84,237 @@ type Options struct {
 	// from DataDir/attachments for tests or direct embedding.
 	AttachmentReader AttachmentReader
 
+	// SemanticSearch enables the third TUI search mode. Callers should only set
+	// it after the daemon reports that vector search is configured.
+	SemanticSearch query.SemanticMessageSearcher
+
 	// AnalyticsNotice, when non-empty, is shown on the info line while
 	// aggregate views load. It explains slow first queries (for example,
 	// the daemon falling back to live SQL because no analytics cache is
 	// built for the archive).
 	AnalyticsNotice string
+
+	// SettingsBackend reads and writes the same daemon-owned settings catalog
+	// used by the Web UI. When nil, the Settings surface reports unavailable.
+	SettingsBackend SettingsBackend
+
+	// CollectionScopeLister optionally supplies named Email source scopes. The
+	// command root gates this capability on the daemon API schema version.
+	CollectionScopeLister query.CollectionScopeLister
+}
+
+type sourceScopeKind uint8
+
+const (
+	sourceScopeAll sourceScopeKind = iota
+	sourceScopeAccount
+	sourceScopeCollection
+	sourceScopeVirtual
+)
+
+type sourceScope struct {
+	virtualAccount *store.VirtualAccount
+
+	kind           sourceScopeKind
+	accountID      *int64
+	collectionName string
+	sourceIDs      []int64
+}
+
+type scopeOptionKind uint8
+
+const (
+	scopeOptionAll scopeOptionKind = iota
+	scopeOptionAccount
+	scopeOptionCollection
+	scopeOptionVirtual
+)
+
+type scopeOption struct {
+	virtualAccount *store.VirtualAccount
+
+	kind       scopeOptionKind
+	label      string
+	accountID  *int64
+	collection query.CollectionScope
+}
+
+func allSourceScope() sourceScope { return sourceScope{} }
+
+func accountSourceScope(id *int64) sourceScope {
+	if id == nil {
+		return allSourceScope()
+	}
+	idCopy := *id
+	return sourceScope{kind: sourceScopeAccount, accountID: &idCopy}
+}
+
+func virtualSourceScope(v store.VirtualAccount) sourceScope {
+	id := v.SourceID
+	return sourceScope{kind: sourceScopeVirtual, accountID: &id, virtualAccount: &v}
+}
+
+func virtualAccountLabel(v store.VirtualAccount) string {
+	if !v.Unattributed {
+		return v.AccountAddress
+	}
+	if v.PendingCount > 0 {
+		return fmt.Sprintf("Unattributed (%d awaiting repair)", v.PendingCount)
+	}
+	return "Unattributed"
+}
+
+// showVirtualChildren reports whether a source's picker entry should list
+// its identities and unattributed rows: when they divide its mail, or when
+// some of it has no confirmed account or is still waiting for repair.
+func showVirtualChildren(account query.AccountInfo) bool {
+	named := 0
+	for _, v := range account.VirtualAccounts {
+		switch {
+		case v.Unattributed:
+			if v.MessageCount+v.SourceDeletedCount > 0 || v.PendingCount > 0 {
+				return true
+			}
+		case !strings.EqualFold(v.AccountAddress, sourceMailbox(account.Identifier)):
+			return true
+		default:
+			named++
+		}
+	}
+	return named > 1
+}
+
+// sourceMailbox returns the mailbox of a source identifier, reading the
+// username of an "imaps://user@host" identifier.
+func sourceMailbox(identifier string) string {
+	_, rest, ok := strings.Cut(identifier, "://")
+	if !ok {
+		return identifier
+	}
+	at := strings.LastIndex(rest, "@")
+	if at <= 0 {
+		return identifier
+	}
+	if user, err := url.PathUnescape(rest[:at]); err == nil {
+		return user
+	}
+	return rest[:at]
+}
+
+func collectionSourceScope(collection query.CollectionScope) sourceScope {
+	return sourceScope{
+		kind:           sourceScopeCollection,
+		collectionName: collection.Name,
+		sourceIDs:      copySourceIDs(collection.SourceIDs),
+	}
+}
+
+func (s sourceScope) title(accounts []query.AccountInfo) string {
+	if s.virtualAccount != nil {
+		return virtualAccountLabel(*s.virtualAccount)
+	}
+	if s.kind == sourceScopeCollection {
+		return "Collection: " + s.collectionName
+	}
+	if s.accountID == nil {
+		return "All Accounts"
+	}
+	for _, account := range accounts {
+		if account.ID == *s.accountID {
+			return account.Identifier
+		}
+	}
+	return "All Accounts"
+}
+
+func (s sourceScope) apply(filter *query.MessageFilter) {
+	filter.SourceID = nil
+	filter.SourceIDs = nil
+	filter.AccountScopes = nil
+	switch s.kind {
+	case sourceScopeAll:
+		return
+	case sourceScopeVirtual:
+		if s.virtualAccount != nil {
+			id := s.virtualAccount.SourceID
+			filter.SourceID = &id
+			scope := search.AccountScope{SourceID: &id, Unattributed: s.virtualAccount.Unattributed}
+			if !s.virtualAccount.Unattributed {
+				scope.Addresses = []string{s.virtualAccount.AccountAddress}
+			}
+			filter.AccountScopes = []search.AccountScope{scope}
+		}
+	case sourceScopeAccount:
+		if s.accountID != nil {
+			id := *s.accountID
+			filter.SourceID = &id
+		}
+	case sourceScopeCollection:
+		filter.SourceIDs = copySourceIDs(s.sourceIDs)
+	}
+}
+
+func copySourceIDs(ids []int64) []int64 {
+	if ids == nil {
+		return nil
+	}
+	return append(make([]int64, 0, len(ids)), ids...)
+}
+
+func (m Model) scopeTitle() string {
+	if m.mode != modeEmail {
+		return accountSourceScope(m.textState.sourceID).title(m.accounts)
+	}
+	return m.sourceScope.title(m.accounts)
+}
+
+func (m Model) scopeOptions() []scopeOption {
+	options := []scopeOption{{kind: scopeOptionAll, label: "All Accounts"}}
+	for _, account := range m.accounts {
+		id := account.ID
+		options = append(options, scopeOption{kind: scopeOptionAccount, label: account.Identifier, accountID: &id})
+		if showVirtualChildren(account) {
+			for _, v := range account.VirtualAccounts {
+				child := v
+				options = append(options, scopeOption{
+					kind: scopeOptionVirtual, label: "  " + virtualAccountLabel(v), virtualAccount: &child, accountID: &id,
+				})
+			}
+		}
+	}
+	for _, collection := range m.collectionScopes {
+		options = append(options, scopeOption{kind: scopeOptionCollection, label: collection.Name,
+			collection: query.CollectionScope{Name: collection.Name, SourceIDs: copySourceIDs(collection.SourceIDs)}})
+	}
+	return options
+}
+
+func (m Model) selectorOptions() []scopeOption {
+	if m.mode == modeEmail {
+		return m.scopeOptions()
+	}
+	options := []scopeOption{{kind: scopeOptionAll}}
+	for _, account := range m.selectableAccounts() {
+		id := account.ID
+		options = append(options, scopeOption{kind: scopeOptionAccount, label: account.Identifier, accountID: &id})
+	}
+	return options
+}
+
+func (s sourceScope) matches(option scopeOption) bool {
+	switch option.kind {
+	case scopeOptionAll:
+		return s.kind == sourceScopeAll
+	case scopeOptionVirtual:
+		return s.kind == sourceScopeVirtual && s.virtualAccount != nil && option.virtualAccount != nil &&
+			s.virtualAccount.Key == option.virtualAccount.Key
+	case scopeOptionAccount:
+		return s.kind == sourceScopeAccount && s.accountID != nil && option.accountID != nil && *s.accountID == *option.accountID
+	case scopeOptionCollection:
+		return s.kind == sourceScopeCollection && s.collectionName == option.collection.Name
+	default:
+		return false
+	}
 }
 
 // modalType represents the type of modal dialog.
@@ -87,13 +333,18 @@ const (
 	modalError
 )
 
-// searchModeKind represents the search mode (fast metadata vs deep body search).
+// searchModeKind represents the active message search strategy.
 type searchModeKind int
 
 const (
-	searchModeFast searchModeKind = iota // Parquet metadata only (subject, sender, recipient)
-	searchModeDeep                       // SQLite FTS5 (includes body text)
+	searchModeFast     searchModeKind = iota // Parquet metadata only (subject, sender, recipient)
+	searchModeDeep                           // SQLite FTS5 (includes body text)
+	searchModeSemantic                       // Hybrid lexical/vector ranking through the daemon
 )
+
+func (m Model) hasActiveSemanticSearch() bool {
+	return m.searchMode == searchModeSemantic && m.searchQuery != ""
+}
 
 // selectionState tracks selected items for batch operations.
 type selectionState struct {
@@ -119,6 +370,15 @@ type selectionState struct {
 type Model struct {
 	viewState // Embedded state
 
+	reportScreen   func(context.Context, string) error
+	reportedScreen string
+	reportedDay    string
+	contentScreen  string
+
+	reportAction       func(context.Context, string, string, string) error
+	visibleDetailID    int64
+	messageReportedDay string
+
 	// Top-level mode: Email or Texts
 	mode tuiMode
 
@@ -131,11 +391,27 @@ type Model struct {
 	// Texts mode state (separate from email viewState)
 	textState textState
 
+	// Shared message-detail rendering has independent state per top-level mode.
+	// messageReaderState in viewState is the active mode's instance.
+	parkedMessageReaders [modeCount]messageReaderState
+
 	// Meetings mode state (separate from email and text navigation state)
 	meetingState meetingState
 
+	// People mode dependencies and state remain separate from every other mode.
+	peopleBackend peoplebrowser.Backend
+	peopleState   peopleState
+	localTimezone string
+
+	// Settings is a global shell surface, deliberately separate from the
+	// content-mode cycle so opening it cannot disturb content navigation.
+	settingsBackend   SettingsBackend
+	settings          settingsState
+	settingsRequestID uint64
+
 	// Version info for title bar
-	version string
+	version      string
+	distribution string
 
 	// Notice shown on the info line while aggregate data loads (e.g. the
 	// daemon is running live SQL because no analytics cache is built).
@@ -157,11 +433,16 @@ type Model struct {
 	breadcrumbs []navigationSnapshot
 
 	// Global Stats (not view specific)
-	stats    *query.TotalStats // Global stats
-	accounts []query.AccountInfo
+	stats                 *query.TotalStats // Global stats
+	accounts              []query.AccountInfo
+	accountsLoaded        bool
+	collectionScopeLister query.CollectionScopeLister
+	collectionScopes      []query.CollectionScope
+	sourceScope           sourceScope
 
-	// Account filter (nil = all accounts)
-	accountFilter *int64
+	// accountCatalogRetries counts catalog rereads after the daemon reported
+	// the virtual account catalog unavailable.
+	accountCatalogRetries int
 
 	// Content filters
 	filters struct {
@@ -176,11 +457,12 @@ type Model struct {
 	selection selectionState
 
 	// Modal state
-	modal           modalType
-	modalCursor     int                // Cursor position within modal (for selector modals)
-	modalResult     string             // Result message to display
-	helpScroll      int                // Scroll offset for help modal
-	pendingManifest *deletion.Manifest // Manifest being confirmed
+	modal            modalType
+	modalCursor      int                // Cursor position within modal (for selector modals)
+	modalResultTitle string             // Optional title for action-result modals
+	modalResult      string             // Result message to display
+	helpScroll       int                // Scroll offset for help modal
+	pendingManifest  *deletion.Manifest // Manifest being confirmed
 
 	// Action controller (deletion, export)
 	actions *ActionController
@@ -190,21 +472,27 @@ type Model struct {
 	height int
 
 	// Loading state
-	loading       bool
-	err           error
-	spinnerFrame  int  // Current frame index into spinnerFrames
-	spinnerActive bool // True when spinner tick is running
+	loading         bool
+	savingMessage   bool
+	deletionLoading bool // True while resolving every message matching the current filter
+	deletionCancel  context.CancelFunc
+	err             error
+	spinnerFrame    int  // Current frame index into spinnerFrames
+	spinnerActive   bool // True when spinner tick is running
 
 	// Request tracking to ignore stale async results
 	aggregateRequestID     uint64 // Current request ID for aggregate data
+	statsRequestID         uint64 // Current request ID for total statistics
 	loadRequestID          uint64 // Current request ID for message list
 	detailRequestID        uint64 // Current request ID for message detail
 	searchRequestID        uint64 // Current request ID for search results
+	deletionRequestID      uint64 // Current request ID for bulk deletion target resolution
 	presentationGeneration uint64 // Mode activation owning shared presentation
 	textRequestID          uint64 // Latest Text navigation/data request
 
 	// Search state
-	searchMode        searchModeKind  // Fast (Parquet) or Deep (FTS5)
+	searchMode        searchModeKind // Fast metadata, deep FTS, or semantic hybrid
+	semanticSearch    query.SemanticMessageSearcher
 	searchInput       textinput.Model // Text input for search query
 	searchTotalCount  int64           // Total matching messages (for pagination display)
 	searchOffset      int             // Current offset for pagination
@@ -214,9 +502,15 @@ type Model struct {
 	restorePosition bool // When true, don't reset cursor/scroll on data load (used by goBack)
 
 	// Inline search state (vim-like search bar on info line)
+	submittedQuery       string
+	aggregateLoadFailed  bool
 	inlineSearchActive   bool   // True when inline search bar is active
 	inlineSearchDebounce uint64 // Increment to cancel pending debounce timers
 	inlineSearchLoading  bool   // True when a debounced search query is in-flight
+	inlineSearchError    string // Non-modal validation feedback for incomplete/invalid input
+	searchHistory        []string
+	searchHistoryIndex   int
+	searchHistoryDraft   string
 
 	// Pre-search snapshot: cached message list state before search began,
 	// so Esc can restore instantly without re-querying.
@@ -224,6 +518,9 @@ type Model struct {
 	preSearchCursor       int
 	preSearchScrollOffset int
 	preSearchContextStats *query.TotalStats
+	// preSearchSnapshotInvalid marks that the saved list belongs to a
+	// previous filter scope. Clearing search must reload the current scope.
+	preSearchSnapshotInvalid bool
 
 	// transitionBuffer holds the last rendered view during level transitions.
 	// When non-empty, View() returns this string instead of rendering fresh content.
@@ -256,6 +553,14 @@ func New(engine query.Engine, opts Options) Model {
 	meetingDetailInput.Placeholder = "find in transcript"
 	meetingDetailInput.CharLimit = 200
 	meetingDetailInput.SetWidth(40)
+	peopleMeetingDetailInput := textinput.New()
+	peopleMeetingDetailInput.Placeholder = "find in transcript"
+	peopleMeetingDetailInput.CharLimit = 200
+	peopleMeetingDetailInput.SetWidth(40)
+	peopleInput := textinput.New()
+	peopleInput.Placeholder = "search names and identifiers"
+	peopleInput.CharLimit = 200
+	peopleInput.SetWidth(50)
 
 	aggLimit := opts.AggregateLimit
 	if aggLimit == 0 {
@@ -275,29 +580,43 @@ func New(engine query.Engine, opts Options) Model {
 	}
 
 	return Model{
-		engine:     engine,
-		textEngine: textEngine,
+		reportScreen:          opts.ReportScreen,
+		reportAction:          opts.ReportAction,
+		contentScreen:         "email",
+		engine:                engine,
+		textEngine:            textEngine,
+		collectionScopeLister: opts.CollectionScopeLister,
+		sourceScope:           allSourceScope(),
+		peopleBackend:         opts.PeopleBackend,
+		localTimezone:         opts.LocalTimezone,
+		settingsBackend:       opts.SettingsBackend,
+		settings:              newSettingsState(),
 		actions: NewActionControllerWithOptions(engine, ActionControllerOptions{
-			DataDir:          opts.DataDir,
-			ManifestSaver:    opts.ManifestSaver,
-			AttachmentReader: opts.AttachmentReader,
+			DataDir:             opts.DataDir,
+			AttachmentOutputDir: opts.ExportDir,
+			ManifestSaver:       opts.ManifestSaver,
+			AttachmentReader:    opts.AttachmentReader,
 		}),
+		semanticSearch:     opts.SemanticSearch,
 		version:            opts.Version,
+		distribution:       opts.Distribution,
 		analyticsNotice:    opts.AnalyticsNotice,
 		aggregateLimit:     aggLimit,
 		threadMessageLimit: threadLimit,
-		viewState: viewState{
-			level:            levelAggregates,
-			viewType:         query.ViewSenders,
-			timeGranularity:  query.TimeMonth,
-			sortField:        query.SortByCount,
-			sortDirection:    query.SortDesc,
-			msgSortField:     query.MessageSortByDate,
-			msgSortDirection: query.SortDesc,
-		},
+		level:              levelAggregates,
+		viewType:           query.ViewSenders,
+		timeGranularity:    query.TimeMonth,
+		sortField:          query.SortByCount,
+		sortDirection:      query.SortDesc,
+		msgSortField:       query.MessageSortByDate,
+		msgSortDirection:   query.SortDesc,
 		meetingState: meetingState{
 			searchInput:       meetingInput,
 			detailSearchInput: meetingDetailInput,
+		},
+		peopleState: peopleState{
+			searchInput: peopleInput, location: time.Local,
+			parkedMeetingState: meetingState{detailSearchInput: peopleMeetingDetailInput},
 		},
 		pageSize:      20,
 		loading:       true,
@@ -321,6 +640,7 @@ func (m Model) Init() tea.Cmd {
 		m.loadData(),
 		m.loadStats(),
 		m.loadAccounts(),
+		m.loadCollectionScopes(),
 		m.checkForUpdate(),
 		spinnerTick(), // Start spinner for initial load
 	)
@@ -342,6 +662,7 @@ func (m Model) checkForUpdate() tea.Cmd {
 type dataLoadedMsg struct {
 	rows                   []query.AggregateRow
 	filteredStats          *query.TotalStats // distinct message stats when search is active
+	searchQuery            string
 	err                    error
 	requestID              uint64 // To detect stale responses
 	presentationGeneration uint64
@@ -349,14 +670,33 @@ type dataLoadedMsg struct {
 
 // statsLoadedMsg is sent when stats are loaded.
 type statsLoadedMsg struct {
-	stats *query.TotalStats
-	err   error
+	stats                  *query.TotalStats
+	err                    error
+	requestID              uint64
+	presentationGeneration uint64
 }
 
-// accountsLoadedMsg is sent when accounts are loaded.
+// accountsLoadedMsg is sent when accounts are loaded. catalogUnavailable
+// reports that the virtual account catalog could not be read, so accounts
+// carry no receiving-address children.
 type accountsLoadedMsg struct {
-	accounts []query.AccountInfo
-	err      error
+	accounts           []query.AccountInfo
+	catalogUnavailable bool
+	err                error
+}
+
+// accountCatalogRetryMsg rereads accounts after an unavailable catalog.
+type accountCatalogRetryMsg struct{}
+
+// accountCatalogRetryDelays spaces catalog rereads, so receiving addresses
+// appear once a slow first catalog read finishes.
+var accountCatalogRetryDelays = []time.Duration{
+	2 * time.Second, 5 * time.Second, 10 * time.Second, 20 * time.Second, 30 * time.Second,
+}
+
+type collectionScopesLoadedMsg struct {
+	scopes []query.CollectionScope
+	err    error
 }
 
 // scopeLabelForLog returns a short, stable string describing the
@@ -364,7 +704,7 @@ type accountsLoadedMsg struct {
 // Uses "filtered" rather than the account identifier to avoid
 // persisting email addresses in the log file.
 func (m Model) scopeLabelForLog() string {
-	if m.accountFilter != nil {
+	if m.sourceScope.kind != sourceScopeAll {
 		return "filtered"
 	}
 	return "all"
@@ -393,7 +733,6 @@ func (m Model) loadData() tea.Cmd {
 	return safeCmdWithPanic(
 		func() tea.Msg {
 			opts := query.AggregateOptions{
-				SourceID:              m.accountFilter,
 				SortField:             m.sortField,
 				SortDirection:         m.sortDirection,
 				Limit:                 m.aggregateLimit,
@@ -402,6 +741,9 @@ func (m Model) loadData() tea.Cmd {
 				HideDeletedFromSource: m.filters.hideDeletedFromSource,
 				SearchQuery:           m.searchQuery,
 			}
+			scope := m.sourceScope
+			opts.SourceID = scope.accountID
+			opts.SourceIDs = copySourceIDs(scope.sourceIDs)
 
 			start := time.Now()
 			ctx := context.Background()
@@ -413,7 +755,7 @@ func (m Model) loadData() tea.Cmd {
 			// generic Aggregate call, lets the TUI's mode constraint intersect
 			// an explicit message_type search instead of being overridden by it.
 			aggregateFilter := emailScopedMessageFilter(m.drillFilter)
-			aggregateFilter.SourceID = m.accountFilter
+			m.sourceScope.apply(&aggregateFilter)
 			aggregateFilter.WithAttachmentsOnly = m.filters.attachmentsOnly
 			aggregateFilter.HideDeletedFromSource = m.filters.hideDeletedFromSource
 			rows, err = m.engine.SubAggregate(ctx, aggregateFilter, m.viewType, opts)
@@ -445,18 +787,21 @@ func (m Model) loadData() tea.Cmd {
 					filteredStats = &query.TotalStats{}
 				} else {
 					statsOpts := query.StatsOptions{
-						SourceID:              m.accountFilter,
+						Filter:                &aggregateFilter,
 						WithAttachmentsOnly:   m.filters.attachmentsOnly,
 						HideDeletedFromSource: m.filters.hideDeletedFromSource,
 						SearchQuery:           scopedQuery,
+						SearchScope:           true,
 						GroupBy:               m.viewType,
 					}
+					statsOpts.SourceID = m.sourceScope.accountID
+					statsOpts.SourceIDs = copySourceIDs(m.sourceScope.sourceIDs)
 					filteredStats, _ = m.engine.GetTotalStats(ctx, statsOpts)
 				}
 			}
 
 			return dataLoadedMsg{
-				rows: rows, filteredStats: filteredStats, err: err, requestID: requestID,
+				rows: rows, filteredStats: filteredStats, searchQuery: searchTerm, err: err, requestID: requestID,
 				presentationGeneration: presentationGeneration,
 			}
 		},
@@ -469,20 +814,34 @@ func (m Model) loadData() tea.Cmd {
 	)
 }
 
+// refreshStats supersedes previous totals whenever a new statistics read is scheduled.
+func (m *Model) refreshStats() tea.Cmd {
+	m.statsRequestID++
+	return m.loadStats()
+}
+
 // loadStats fetches total statistics.
 func (m Model) loadStats() tea.Cmd {
+	requestID := m.statsRequestID
+	presentationGeneration := m.presentationGeneration
 	return safeCmdWithPanic(
 		func() tea.Msg {
 			opts := query.StatsOptions{
-				SourceID:              m.accountFilter,
 				WithAttachmentsOnly:   m.filters.attachmentsOnly,
 				HideDeletedFromSource: m.filters.hideDeletedFromSource,
 			}
+			opts.SourceID = m.sourceScope.accountID
+			opts.SourceIDs = copySourceIDs(m.sourceScope.sourceIDs)
+			if m.sourceScope.virtualAccount != nil {
+				filter := emailScopedMessageFilter(query.MessageFilter{})
+				m.sourceScope.apply(&filter)
+				opts.Filter = &filter
+			}
 			stats, err := m.engine.GetTotalStats(context.Background(), opts)
-			return statsLoadedMsg{stats: stats, err: err}
+			return statsLoadedMsg{stats: stats, err: err, requestID: requestID, presentationGeneration: presentationGeneration}
 		},
 		func(r any) tea.Msg {
-			return statsLoadedMsg{err: fmt.Errorf("stats panic: %v", r)}
+			return statsLoadedMsg{err: fmt.Errorf("stats panic: %v", r), requestID: requestID, presentationGeneration: presentationGeneration}
 		},
 	)
 }
@@ -498,12 +857,48 @@ func (m Model) loadAccounts() tea.Cmd {
 					"error", err)
 				return accountsLoadedMsg{err: err}
 			}
+			catalogUnavailable := false
+			if lister, ok := m.engine.(query.VirtualAccountLister); ok {
+				// The picker still works without children when the catalog fails.
+				if virtual, err := lister.ListVirtualAccounts(ctx); err != nil {
+					slog.Warn("tui loadAccounts: ListVirtualAccounts failed", "error", err)
+					catalogUnavailable = true
+				} else {
+					for i := range accounts {
+						accounts[i].VirtualAccounts = virtual[accounts[i].ID]
+					}
+				}
+			}
 			slog.Info("tui loadAccounts ok",
 				"accounts", len(accounts))
-			return accountsLoadedMsg{accounts: accounts}
+			return accountsLoadedMsg{accounts: accounts, catalogUnavailable: catalogUnavailable}
 		},
 		func(r any) tea.Msg {
 			return accountsLoadedMsg{err: fmt.Errorf("accounts panic: %v", r)}
+		},
+	)
+}
+
+func (m Model) loadCollectionScopes() tea.Cmd {
+	lister := m.collectionScopeLister
+	return safeCmdWithPanic(
+		func() tea.Msg {
+			if lister == nil {
+				return collectionScopesLoadedMsg{}
+			}
+			scopes, err := lister.ListCollectionScopes(context.Background())
+			if err != nil {
+				slog.Warn("tui loadCollectionScopes failed", "error", err)
+				return collectionScopesLoadedMsg{err: err}
+			}
+			out := make([]query.CollectionScope, len(scopes))
+			for i, scope := range scopes {
+				out[i] = query.CollectionScope{Name: scope.Name, SourceIDs: copySourceIDs(scope.SourceIDs)}
+			}
+			return collectionScopesLoadedMsg{scopes: out}
+		},
+		func(r any) tea.Msg {
+			return collectionScopesLoadedMsg{err: fmt.Errorf("collections panic: %v", r)}
 		},
 	)
 }
@@ -530,10 +925,20 @@ type searchResultsMsg struct {
 	messages               []query.MessageSummary
 	totalCount             int64             // Total matching messages (for "N of M" display)
 	stats                  *query.TotalStats // Aggregate stats for the search results (size, attachments, etc.)
+	query                  string
+	searchMode             searchModeKind
 	err                    error
 	requestID              uint64 // To detect stale responses
 	append                 bool   // True if these results should be appended (pagination)
 	presentationGeneration uint64
+}
+
+// deletionPreparedMsg is sent when asynchronous bulk deletion target
+// resolution has built a manifest or failed.
+type deletionPreparedMsg struct {
+	manifest  *deletion.Manifest
+	err       error
+	requestID uint64
 }
 
 // threadMessagesLoadedMsg is sent when thread messages are loaded.
@@ -558,14 +963,15 @@ type searchDebounceMsg struct {
 	debounceID uint64
 }
 
-// exportResultMsg is returned when attachment export completes.
-type exportResultMsg struct {
-	result string
-	err    error
-}
+// exportResultMsg keeps the model's internal message name while sharing the
+// action controller's public result type.
+type exportResultMsg = ExportResultMsg
 
 // inlineSearchDebounceDelay is the delay before executing inline search (fast mode).
 const inlineSearchDebounceDelay = 100 * time.Millisecond
+
+// inlineSearchHistoryLimit bounds session-only search history.
+const inlineSearchHistoryLimit = 100
 
 // deepSearchDebounceDelay is the delay before executing inline search (deep FTS mode).
 const deepSearchDebounceDelay = 500 * time.Millisecond
@@ -605,15 +1011,20 @@ func (m Model) loadSearchWithOffset(queryStr string, offset int, appendResults b
 	requestID := m.searchRequestID
 	presentationGeneration := m.presentationGeneration
 	modeLabel := "fast"
-	if m.searchMode != searchModeFast {
+	switch m.searchMode {
+	case searchModeFast:
+	case searchModeDeep:
 		modeLabel = "deep"
+	case searchModeSemantic:
+		modeLabel = "semantic"
 	}
 	scopeLabel := m.scopeLabelForLog()
 	return safeCmdWithPanic(
 		func() tea.Msg {
 			ctx := context.Background()
-			q := search.Parse(queryStr)
+			q := search.ParseOR(queryStr)
 			searchFilter := emailScopedMessageFilter(m.searchFilter)
+			m.sourceScope.apply(&searchFilter)
 
 			start := time.Now()
 			var results []query.MessageSummary
@@ -643,8 +1054,8 @@ func (m Model) loadSearchWithOffset(queryStr string, offset int, appendResults b
 					"duration_ms", time.Since(start).Milliseconds(),
 				)
 			}()
-
-			if m.searchMode == searchModeFast {
+			switch m.searchMode {
+			case searchModeFast:
 				// Fast search: single-scan with temp table materialization
 				result, fastErr := m.engine.SearchFastWithStats(ctx, q, queryStr, searchFilter, m.viewType, searchPageSize, offset)
 				if fastErr == nil {
@@ -655,33 +1066,16 @@ func (m Model) loadSearchWithOffset(queryStr string, offset int, appendResults b
 					}
 				}
 				err = fastErr
-			} else {
-				// Deep search: FTS5 body search
-				// Merge context filter into query to honor drill-down context
-				mergedQuery := query.MergeFilterIntoQuery(q, searchFilter)
-				results, err = m.engine.Search(ctx, mergedQuery, searchPageSize, offset)
-				// For deep search, estimate total from result count (no separate count query)
-				if err == nil && offset == 0 {
-					totalCount = int64(len(results))
-					if len(results) == searchPageSize {
-						totalCount = -1 // Indicate more results available
-					}
-				}
-
-				// Fetch aggregate stats (size, attachments) for the search results
-				// on the initial page load so the header metrics are accurate.
-				if err == nil && !appendResults {
-					statsOpts, noMatches := deepSearchStatsOptions(mergedQuery, m.viewType)
-					if noMatches {
-						stats = &query.TotalStats{}
-					} else {
-						var statsErr error
-						stats, statsErr = m.engine.GetTotalStats(ctx, statsOpts)
-						if statsErr != nil {
-							slog.Warn("tui deep search stats failed",
-								"query_len", len(queryStr),
-								"error", statsErr.Error(),
-							)
+			case searchModeDeep:
+				// Deep search returns results and header metrics from one complete
+				// view filter so names, conversations, and empty buckets stay scoped.
+				result, deepErr := m.engine.SearchDeepWithStats(ctx, q, searchFilter, searchPageSize, offset)
+				if deepErr == nil {
+					results = result.Messages
+					totalCount = result.TotalCount
+					if !appendResults {
+						stats = result.Stats
+						if stats == nil {
 							fallbackCount := totalCount
 							if fallbackCount < 0 {
 								fallbackCount = int64(len(results))
@@ -690,12 +1084,41 @@ func (m Model) loadSearchWithOffset(queryStr string, offset int, appendResults b
 						}
 					}
 				}
+				err = deepErr
+			case searchModeSemantic:
+				if m.semanticSearch == nil {
+					err = errors.New("semantic search is not enabled")
+					break
+				}
+				result, semanticErr := m.semanticSearch.SearchSemanticMessages(ctx, query.SemanticMessageSearchRequest{
+					Query:  queryStr,
+					Filter: searchFilter,
+					Limit:  searchPageSize,
+					Offset: offset,
+				})
+				err = semanticErr
+				if semanticErr == nil {
+					results = result.Messages
+					totalCount = int64(offset + len(results))
+					if result.HasMore {
+						totalCount = -1
+					}
+					if !appendResults {
+						messageCount := totalCount
+						if messageCount < 0 {
+							messageCount = int64(len(results))
+						}
+						stats = &query.TotalStats{MessageCount: messageCount}
+					}
+				}
 			}
 
 			return searchResultsMsg{
 				messages:               results,
 				totalCount:             totalCount,
 				stats:                  stats,
+				query:                  queryStr,
+				searchMode:             m.searchMode,
 				err:                    err,
 				requestID:              requestID,
 				append:                 appendResults,
@@ -712,35 +1135,6 @@ func (m Model) loadSearchWithOffset(queryStr string, offset int, appendResults b
 	)
 }
 
-// deepSearchStatsOptions derives stats from the already-merged query used for
-// deep results. Search.Query cannot represent SenderName, RecipientName,
-// ConversationID, or empty aggregate buckets; MergeFilterIntoQuery deliberately
-// leaves those unsupported contexts out of both paths. A non-nil empty account
-// scope is the shared match-nothing signal for conflicting message types or an
-// explicitly empty collection.
-func deepSearchStatsOptions(merged *search.Query, groupBy query.ViewType) (query.StatsOptions, bool) {
-	opts := query.StatsOptions{
-		SearchQuery: search.Format(merged),
-		SearchScope: true,
-		GroupBy:     groupBy,
-	}
-	if merged == nil {
-		return opts, false
-	}
-	if merged.AccountIDs != nil && len(merged.AccountIDs) == 0 {
-		return opts, true
-	}
-	if len(merged.AccountIDs) == 1 {
-		sourceID := merged.AccountIDs[0]
-		opts.SourceID = &sourceID
-	} else if len(merged.AccountIDs) > 1 {
-		opts.SourceIDs = append([]int64(nil), merged.AccountIDs...)
-	}
-	opts.WithAttachmentsOnly = merged.HasAttachment != nil && *merged.HasAttachment
-	opts.HideDeletedFromSource = merged.HideDeleted
-	return opts, false
-}
-
 // buildMessageFilter constructs a MessageFilter from the current model state.
 func (m Model) buildMessageFilter() query.MessageFilter {
 	// Start with drillFilter if set, otherwise build fresh filter
@@ -750,7 +1144,7 @@ func (m Model) buildMessageFilter() query.MessageFilter {
 	}
 
 	// Override sorting and pagination
-	filter.SourceID = m.accountFilter
+	m.sourceScope.apply(&filter)
 	filter.Sorting.Field = m.msgSortField
 	filter.Sorting.Direction = m.msgSortDirection
 	filter.WithAttachmentsOnly = m.filters.attachmentsOnly
@@ -780,6 +1174,8 @@ func (m Model) buildMessageFilter() query.MessageFilter {
 			if m.filterKey == "" {
 				filter.SetEmptyTarget(query.ViewLabels)
 			}
+		case query.ViewLists:
+			filter.ListID = m.filterKey
 		case query.ViewTime:
 			filter.TimeRange.Period = m.filterKey
 			filter.TimeRange.Granularity = m.timeGranularity
@@ -852,6 +1248,8 @@ func (m Model) hasDrillFilter() bool {
 		m.drillFilter.RecipientName != "" ||
 		m.drillFilter.Domain != "" ||
 		m.drillFilter.Label != "" ||
+		m.drillFilter.ConversationID != nil ||
+		m.drillFilter.ListID != "" ||
 		m.drillFilter.TimeRange.Period != "" ||
 		m.drillFilter.HasEmptyTargets()
 }
@@ -874,6 +1272,8 @@ func (m Model) drillFilterKey() string {
 		return m.drillFilter.Domain
 	case query.ViewLabels:
 		return m.drillFilter.Label
+	case query.ViewLists:
+		return m.drillFilter.ListID
 	case query.ViewTime:
 		return m.drillFilter.TimeRange.Period
 	default:
@@ -894,6 +1294,7 @@ func (m Model) loadThreadMessages(conversationID int64) tea.Cmd {
 				Sorting:        query.MessageSorting{Field: query.MessageSortByDate, Direction: query.SortAsc},
 				Pagination:     query.Pagination{Limit: threadLimit + 1}, // Request one extra to detect truncation
 			}
+			m.sourceScope.apply(&filter)
 			messages, err := m.engine.ListMessages(context.Background(), filter)
 
 			// Check if truncated (more messages than limit)
@@ -935,7 +1336,7 @@ func emailScopedMessageFilter(filter query.MessageFilter) query.MessageFilter {
 // for conflicting message types.
 func emailScopedSearchQuery(raw string) (string, bool) {
 	merged := query.MergeFilterIntoQuery(
-		search.Parse(raw),
+		search.ParseOR(raw),
 		query.MessageFilter{MessageType: emailMessageType},
 	)
 	noMatches := merged.AccountIDs != nil && len(merged.AccountIDs) == 0
@@ -982,7 +1383,52 @@ func (m *Model) startSpinner() tea.Cmd {
 }
 
 // Update implements tea.Model.
-func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+func (m Model) Update(msg tea.Msg) (result tea.Model, command tea.Cmd) {
+	defer func() {
+		updated, ok := result.(Model)
+		if !ok || updated.reportScreen == nil && updated.reportAction == nil || updated.width == 0 || updated.quitting {
+			return
+		}
+		if updated.transitionBuffer == "" {
+			updated.contentScreen = map[tuiMode]string{modeEmail: "email", modeTexts: "texts", modeMeetings: "meetings", modePeople: "directory"}[updated.mode]
+		}
+		screen := updated.contentScreen
+		if updated.settings.active {
+			screen = "settings"
+		}
+		day := time.Now().UTC().Format(time.DateOnly)
+		_, interaction := msg.(tea.KeyPressMsg)
+		if updated.reportScreen != nil && (screen != updated.reportedScreen || interaction && day != updated.reportedDay) {
+			updated.reportedScreen, updated.reportedDay = screen, day
+			report := updated.reportScreen
+			command = tea.Batch(command, reportTelemetryCmd(func(ctx context.Context) error { return report(ctx, screen) }))
+		}
+		var detailID int64
+		if detail := updated.displayedDetail(); detail != nil && updated.transitionBuffer == "" && !updated.settings.active {
+			detailID = detail.ID
+		}
+		if detailID != 0 && (detailID != updated.visibleDetailID || updated.mode != m.mode || interaction && day != updated.messageReportedDay) {
+			updated.messageReportedDay = day
+			command = tea.Batch(command, updated.reportActionCmd("message_opened", "", ""))
+		}
+		if updated.modal == modalError && m.modal != modalError {
+			updated.submittedQuery = ""
+			kind := "other"
+			switch msg.(type) {
+			case searchResultsMsg, textSearchResultMsg, meetingSearchLoadedMsg:
+				kind = "search"
+			case dataLoadedMsg, messagesLoadedMsg, textMessagesLoadedMsg:
+				if m.mode == modeEmail && m.searchQuery != "" || m.mode == modeTexts && m.textState.filter.SearchQuery != "" || m.mode == modeMeetings && m.meetingState.searchQuery != "" {
+					kind = "search"
+				}
+			case messageDetailLoadedMsg, threadMessagesLoadedMsg, textMessageLoadedMsg, meetingDetailLoadedMsg:
+				kind = "message"
+			}
+			command = tea.Batch(command, updated.reportActionCmd("error_shown", "kind", kind))
+		}
+		updated.visibleDetailID = detailID
+		result = updated
+	}()
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
 		return m.handleKeyPress(msg)
@@ -998,11 +1444,75 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleStatsLoaded(msg)
 	case accountsLoadedMsg:
 		return m.handleAccountsLoaded(msg)
+	case accountCatalogRetryMsg:
+		return m, m.loadAccounts()
+	case collectionScopesLoadedMsg:
+		return m.handleCollectionScopesLoaded(msg)
 	case updateCheckMsg:
 		return m.handleUpdateCheck(msg)
 	case AnalyticsNoticeMsg:
 		m.analyticsNotice = msg.Notice
 		return m, nil
+	case settingsLoadedMsg:
+		return m.handleSettingsLoaded(msg)
+	case settingsSavedMsg:
+		return m.handleSettingsSaved(msg)
+	case peopleControlsLoadedMsg, peopleControlsActionMsg:
+		return m.handlePeopleInferenceControlMsg(msg)
+	case codexLoginStartedMsg, codexLoginPolledMsg, codexModelsLoadedMsg,
+		codexProfileSavedMsg, codexCheckedMsg, codexConsentedMsg,
+		codexSelectedMsg, codexStatusLoadedMsg, codexPollTickMsg:
+		return m.handleCodexSettingsMsg(msg)
+	// People messages are delegated before the shared Email handlers.
+	case peopleSearchDebounceMsg:
+		return m.handlePeopleSearchDebounce(msg)
+	case peopleCompletionLoadedMsg:
+		return m.handlePeopleCompletionLoaded(msg)
+	case peopleDirectoryLoadedMsg:
+		return m.handlePeopleDirectoryLoaded(msg)
+	case peopleContactLoadedMsg:
+		return m.handlePeopleContactLoaded(msg)
+	case peopleRelationshipLoadedMsg:
+		return m.handlePeopleRelationshipLoaded(msg)
+	case peoplePromotedMsg:
+		return m.handlePeoplePromoted(msg)
+	case peopleAttributesLoadedMsg:
+		return m.handlePeopleAttributesLoaded(msg)
+	case peopleBriefLoadedMsg:
+		return m.handlePeopleBriefLoaded(msg)
+	case peopleBriefCommandMsg:
+		return m.handlePeopleBriefCommand(msg)
+	case peopleFieldCreatedMsg:
+		return m.handlePeopleFieldCreated(msg)
+	case peopleAttributeSetMsg:
+		return m.handlePeopleAttributeSet(msg)
+	case peopleInboxesLoadedMsg:
+		return m.handlePeopleInboxesLoaded(msg)
+	case peopleConversationsLoadedMsg:
+		return m.handlePeopleConversationsLoaded(msg)
+	case peopleConversationMessagesLoadedMsg:
+		return m.handlePeopleConversationMessagesLoaded(msg)
+	case peopleMessageLoadedMsg:
+		return m.handlePeopleMessageLoaded(msg)
+	case peopleMeetingsLoadedMsg:
+		return m.handlePeopleMeetingsLoaded(msg)
+	case peopleMeetingLoadedMsg:
+		return m.handlePeopleMeetingLoaded(msg)
+	case peopleFilesLoadedMsg:
+		return m.handlePeopleFilesLoaded(msg)
+	case peopleFileMessageLoadedMsg:
+		return m.handlePeopleFileMessageLoaded(msg)
+	case peopleFileExportedMsg:
+		return m.handlePeopleFileExported(msg)
+	case peopleActivityLoadedMsg:
+		return m.handlePeopleActivityLoaded(msg)
+	case peopleActivityMessageLoadedMsg:
+		return m.handlePeopleActivityMessageLoaded(msg)
+	case ExportResultMsg:
+		return m.handleExportResult(msg)
+	case saveMessageResultMsg:
+		m.savingMessage = false
+		return m.showExportResult(ExportResultMsg(msg))
 	case messagesLoadedMsg:
 		return m.handleMessagesLoaded(msg)
 	case messageDetailLoadedMsg:
@@ -1011,10 +1521,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleThreadMessagesLoaded(msg)
 	case searchResultsMsg:
 		return m.handleSearchResults(msg)
+	case deletionPreparedMsg:
+		return m.handleDeletionPrepared(msg)
 	case flashClearMsg:
 		return m.handleFlashClear()
-	case exportResultMsg:
-		return m.handleExportResult(msg)
 	case searchDebounceMsg:
 		return m.handleSearchDebounce(msg)
 	case spinnerTickMsg:
@@ -1026,6 +1536,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleTextAggregateLoaded(msg)
 	case textMessagesLoadedMsg:
 		return m.handleTextMessagesLoaded(msg)
+	case textMessageLoadedMsg:
+		return m.handleTextMessageLoaded(msg)
 	case textSearchResultMsg:
 		return m.handleTextSearchResult(msg)
 	case textStatsLoadedMsg:
@@ -1041,8 +1553,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 // finishModePresentation settles shared loading state only when the response
-// belongs to the mode currently on screen. The response handler may still
-// cache mode-owned data while another mode is active.
+// belongs to the mode activation currently on screen.
 func (m *Model) finishModePresentation(mode tuiMode, generation uint64) bool {
 	if m.mode != mode || m.presentationGeneration != generation {
 		return false
@@ -1058,12 +1569,13 @@ func (m Model) handleTextConversationsLoaded(msg textConversationsLoadedMsg) (te
 		return m, nil
 	}
 	active := m.finishModePresentation(modeTexts, msg.presentationGeneration)
+	if !active {
+		return m, nil
+	}
 	if msg.err != nil {
-		if active {
-			m.err = msg.err
-			m.modal = modalError
-			m.modalResult = msg.err.Error()
-		}
+		m.err = msg.err
+		m.modal = modalError
+		m.modalResult = msg.err.Error()
 		return m, nil
 	}
 	m.textState.conversations = msg.conversations
@@ -1080,12 +1592,13 @@ func (m Model) handleTextAggregateLoaded(msg textAggregateLoadedMsg) (tea.Model,
 		return m, nil
 	}
 	active := m.finishModePresentation(modeTexts, msg.presentationGeneration)
+	if !active {
+		return m, nil
+	}
 	if msg.err != nil {
-		if active {
-			m.err = msg.err
-			m.modal = modalError
-			m.modalResult = msg.err.Error()
-		}
+		m.err = msg.err
+		m.modal = modalError
+		m.modalResult = msg.err.Error()
 		return m, nil
 	}
 	m.textState.aggregateRows = msg.rows
@@ -1102,19 +1615,24 @@ func (m Model) handleTextMessagesLoaded(msg textMessagesLoadedMsg) (tea.Model, t
 		return m, nil
 	}
 	active := m.finishModePresentation(modeTexts, msg.presentationGeneration)
+	if !active {
+		return m, nil
+	}
 	if msg.err != nil {
-		if active {
-			m.err = msg.err
-			m.modal = modalError
-			m.modalResult = msg.err.Error()
-		}
+		m.err = msg.err
+		m.modal = modalError
+		m.modalResult = msg.err.Error()
 		return m, nil
 	}
 	m.textState.messages = msg.messages
-	m.textState.unfilteredMessages = nil // clear stale search snapshot
+	m.textState.globalSearchTimeline = false
+	if m.textState.filter.SearchQuery == "" {
+		m.textState.unfilteredMessages = nil
+	}
 	m.textState.cursor = 0
 	m.textState.scrollOffset = 0
-	return m, nil
+	cmd := m.acceptedSearchAction(msg.query, searchModeFast, len(msg.messages))
+	return m, cmd
 }
 
 // handleTextSearchResult processes text search results.
@@ -1123,22 +1641,24 @@ func (m Model) handleTextSearchResult(msg textSearchResultMsg) (tea.Model, tea.C
 		return m, nil
 	}
 	active := m.finishModePresentation(modeTexts, msg.presentationGeneration)
+	if !active {
+		return m, nil
+	}
 	if msg.err != nil {
-		if active {
-			m.err = msg.err
-			m.modal = modalError
-			m.modalResult = msg.err.Error()
-		}
+		m.err = msg.err
+		m.modal = modalError
+		m.modalResult = msg.err.Error()
 		return m, nil
 	}
 	// Show search results as a timeline
 	m.textState.messages = msg.messages
-	if active {
-		m.textState.level = textLevelTimeline
-		m.textState.cursor = 0
-		m.textState.scrollOffset = 0
-	}
-	return m, nil
+	m.textState.level = textLevelTimeline
+	m.textState.globalSearchTimeline = true
+	m.textState.unfilteredMessages = nil
+	m.textState.cursor = 0
+	m.textState.scrollOffset = 0
+	cmd := m.acceptedSearchAction(msg.query, searchModeFast, len(msg.messages))
+	return m, cmd
 }
 
 // handleTextStatsLoaded processes text stats load completion.
@@ -1151,6 +1671,7 @@ func (m Model) handleTextStatsLoaded(msg textStatsLoadedMsg) (tea.Model, tea.Cmd
 
 // handleWindowSize processes window resize events.
 func (m Model) handleWindowSize(msg tea.WindowSizeMsg) (tea.Model, tea.Cmd) {
+	settingsFocusVisible := m.settingsFocusVisible()
 	m.transitionBuffer = "" // Clear frozen view on resize to re-render with new dimensions
 	m.width = msg.Width
 	m.height = msg.Height
@@ -1161,33 +1682,27 @@ func (m Model) handleWindowSize(msg tea.WindowSizeMsg) (tea.Model, tea.Cmd) {
 	if m.height < 0 {
 		m.height = 0
 	}
-	m.pageSize = max(m.height-headerFooterLines, 1)
-	// Recalculate detail line count if in detail view (width affects wrapping)
-	if m.level == levelMessageDetail && m.messageDetail != nil {
-		m.updateDetailLineCount()
-		// Recompute detail search matches since line indices depend on text wrapping
-		if m.detailSearchQuery != "" {
-			m.findDetailMatches()
-			// Clamp match index to new match count
-			if m.detailSearchMatchIndex >= len(m.detailSearchMatches) {
-				if len(m.detailSearchMatches) > 0 {
-					m.detailSearchMatchIndex = len(m.detailSearchMatches) - 1
-				} else {
-					m.detailSearchMatchIndex = 0
-				}
-			}
-		}
-		m.clampDetailScroll()
+	if settingsFocusVisible && !m.settingsFocusVisible() {
+		m.revealSettingsFocus()
 	}
-	if m.mode == modeMeetings && m.meetingState.level == meetingLevelDetail && m.meetingState.detail != nil {
-		if m.meetingState.detailSearchQuery != "" {
-			matchIndex := m.meetingState.detailSearchMatchIndex
-			m.findMeetingDetailMatches()
-			if len(m.meetingState.detailSearchMatches) > 0 {
-				m.meetingState.detailSearchMatchIndex = min(matchIndex, len(m.meetingState.detailSearchMatches)-1)
-			}
+	m.pageSize = max(m.height-headerFooterLines, 1)
+	if m.messageDetail != nil {
+		m.reflowMessageDetail()
+	}
+	for mode := range modeCount {
+		if m.parkedMessageReaders[mode].messageDetail != nil {
+			m.parkedMessageReaders[mode] = m.reflowMessageReader(
+				m.parkedMessageReaders[mode],
+			)
 		}
-		m.clampMeetingDetailScroll()
+	}
+	if m.meetingState.detail != nil {
+		m.reflowMeetingDetail()
+	}
+	if m.peopleState.parkedMeetingState.detail != nil {
+		m.peopleState.parkedMeetingState = m.reflowMeetingReader(
+			m.peopleState.parkedMeetingState,
+		)
 	}
 	return m, nil
 }
@@ -1201,6 +1716,7 @@ func (m Model) handleDataLoaded(msg dataLoadedMsg) (tea.Model, tea.Cmd) {
 	active := m.finishModePresentation(modeEmail, msg.presentationGeneration)
 	if active {
 		m.inlineSearchLoading = false
+		m.aggregateLoadFailed = msg.err != nil
 	}
 	if msg.err != nil {
 		if active {
@@ -1238,6 +1754,10 @@ func (m Model) handleDataLoaded(msg dataLoadedMsg) (tea.Model, tea.Cmd) {
 		// Clear contextStats when no search filter at top level
 		m.contextStats = nil
 	}
+	if active {
+		cmd := m.acceptedSearchAction(msg.searchQuery, searchModeFast, len(msg.rows))
+		return m, cmd
+	}
 	return m, nil
 }
 
@@ -1258,6 +1778,9 @@ func (m Model) sumRowStats(rows []query.AggregateRow) *query.TotalStats {
 
 // handleStatsLoaded processes stats load completion.
 func (m Model) handleStatsLoaded(msg statsLoadedMsg) (tea.Model, tea.Cmd) {
+	if msg.requestID != m.statsRequestID || msg.presentationGeneration != m.presentationGeneration {
+		return m, nil
+	}
 	if msg.err == nil {
 		m.stats = msg.stats
 	}
@@ -1266,8 +1789,96 @@ func (m Model) handleStatsLoaded(msg statsLoadedMsg) (tea.Model, tea.Cmd) {
 
 // handleAccountsLoaded processes accounts load completion.
 func (m Model) handleAccountsLoaded(msg accountsLoadedMsg) (tea.Model, tea.Cmd) {
+	if msg.err != nil {
+		// A failed reread during catalog recovery keeps to the backoff.
+		if m.accountCatalogRetries > 0 {
+			return m.scheduleAccountCatalogRetry()
+		}
+		return m, nil
+	}
+	m.accountsLoaded = true
+	if msg.catalogUnavailable {
+		keepKnownVirtualAccounts(msg.accounts, m.accounts)
+	}
+	m.replaceAccounts(msg.accounts)
+	if !msg.catalogUnavailable {
+		m.accountCatalogRetries = 0
+		return m, nil
+	}
+	return m.scheduleAccountCatalogRetry()
+}
+
+// scheduleAccountCatalogRetry rereads accounts after the next backoff delay,
+// until the delays run out.
+func (m Model) scheduleAccountCatalogRetry() (tea.Model, tea.Cmd) {
+	if m.accountCatalogRetries >= len(accountCatalogRetryDelays) {
+		return m, nil
+	}
+	delay := accountCatalogRetryDelays[m.accountCatalogRetries]
+	m.accountCatalogRetries++
+	return m, tea.Tick(delay, func(time.Time) tea.Msg { return accountCatalogRetryMsg{} })
+}
+
+// keepKnownVirtualAccounts gives an account that arrived without receiving
+// addresses the ones previous held. The daemon already passes along its last
+// known children, so only accounts it has none for fall back.
+func keepKnownVirtualAccounts(accounts, previous []query.AccountInfo) {
+	known := make(map[int64][]store.VirtualAccount, len(previous))
+	for _, account := range previous {
+		known[account.ID] = account.VirtualAccounts
+	}
+	for i := range accounts {
+		if len(accounts[i].VirtualAccounts) == 0 {
+			accounts[i].VirtualAccounts = known[accounts[i].ID]
+		}
+	}
+}
+
+// replaceAccounts swaps in a new account list and keeps an open account
+// selector on the option it highlighted, whose position the new list can
+// shift.
+func (m *Model) replaceAccounts(accounts []query.AccountInfo) {
+	var highlighted *scopeOption
+	if m.modal == modalAccountSelector {
+		if options := m.selectorOptions(); m.modalCursor >= 0 && m.modalCursor < len(options) {
+			highlighted = &options[m.modalCursor]
+		}
+	}
+	m.accounts = accounts
+	if highlighted == nil {
+		return
+	}
+	for i, option := range m.selectorOptions() {
+		if sameScopeOption(*highlighted, option) {
+			m.modalCursor = i
+			return
+		}
+	}
+	m.modalCursor = 0
+}
+
+// sameScopeOption reports whether two selector options pick the same scope.
+func sameScopeOption(a, b scopeOption) bool {
+	if a.kind != b.kind {
+		return false
+	}
+	switch a.kind {
+	case scopeOptionAll:
+		return true
+	case scopeOptionVirtual:
+		return a.virtualAccount != nil && b.virtualAccount != nil && a.virtualAccount.Key == b.virtualAccount.Key
+	case scopeOptionAccount:
+		return a.accountID != nil && b.accountID != nil && *a.accountID == *b.accountID
+	case scopeOptionCollection:
+		return a.collection.Name == b.collection.Name
+	default:
+		return false
+	}
+}
+
+func (m Model) handleCollectionScopesLoaded(msg collectionScopesLoadedMsg) (tea.Model, tea.Cmd) {
 	if msg.err == nil {
-		m.accounts = msg.accounts
+		m.collectionScopes = msg.scopes
 	}
 	return m, nil
 }
@@ -1347,10 +1958,18 @@ func (m Model) handleMessageDetailLoaded(msg messageDetailLoadedMsg) (tea.Model,
 				m.modal = modalNone
 			}
 		}
-		m.messageDetail = msg.detail
-		m.detailScroll = 0
-		m.pendingDetailSubject = "" // Clear pending subject
-		m.updateDetailLineCount()   // Calculate line count for scroll bounds
+		if m.mode == modeEmail {
+			m.messageDetail = msg.detail
+			m.detailScroll = 0
+			m.pendingDetailSubject = ""
+			m.reflowMessageDetail()
+		} else {
+			reader := m.parkedMessageReaders[modeEmail]
+			reader.messageDetail = msg.detail
+			reader.detailScroll = 0
+			reader.pendingDetailSubject = ""
+			m.parkedMessageReaders[modeEmail] = m.reflowMessageReader(reader)
+		}
 	}
 	return m, nil
 }
@@ -1413,6 +2032,10 @@ func (m Model) handleSearchResults(msg searchResultsMsg) (tea.Model, tea.Cmd) {
 	} else {
 		m.replaceSearchResults(msg)
 	}
+	if active && !msg.append {
+		cmd := m.acceptedSearchAction(msg.query, msg.searchMode, len(msg.messages))
+		return m, cmd
+	}
 	return m, nil
 }
 
@@ -1420,6 +2043,9 @@ func (m Model) handleSearchResults(msg searchResultsMsg) (tea.Model, tea.Cmd) {
 func (m *Model) appendSearchResults(msg searchResultsMsg) {
 	m.messages = append(m.messages, msg.messages...)
 	m.searchOffset += len(msg.messages)
+	if msg.totalCount >= 0 {
+		m.searchTotalCount = msg.totalCount
+	}
 	// Update contextStats when total is unknown so header reflects loaded count
 	if m.searchTotalCount == -1 && m.contextStats != nil {
 		m.contextStats.MessageCount = int64(len(m.messages))
@@ -1477,14 +2103,19 @@ func (m Model) handleFlashClear() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// handleExportResult processes attachment export completion.
+// handleExportResult processes message and attachment action completion.
 func (m Model) handleExportResult(msg exportResultMsg) (tea.Model, tea.Cmd) {
 	m.loading = false
+	return m.showExportResult(msg)
+}
+
+func (m Model) showExportResult(msg ExportResultMsg) (tea.Model, tea.Cmd) {
 	m.modal = modalExportResult
-	if msg.err != nil {
-		m.modalResult = fmt.Sprintf("Export failed: %v", msg.err)
+	m.modalResultTitle = msg.Title
+	if msg.Err != nil && msg.Result == "" {
+		m.modalResult = msg.Err.Error()
 	} else {
-		m.modalResult = msg.result
+		m.modalResult = msg.Result
 	}
 	return m, nil
 }
@@ -1500,6 +2131,14 @@ func (m Model) handleSearchDebounce(msg searchDebounceMsg) (tea.Model, tea.Cmd) 
 		return m, nil
 	}
 
+	if err := m.searchInputValidationError(msg.query); err != nil {
+		m.invalidateInlineSearchRequests()
+		m.inlineSearchLoading = false
+		m.inlineSearchError = err.Error()
+		return m, nil
+	}
+
+	m.inlineSearchError = ""
 	m.searchQuery = msg.query
 	if m.searchQuery == "" {
 		m.contextStats = nil
@@ -1509,17 +2148,13 @@ func (m Model) handleSearchDebounce(msg searchDebounceMsg) (tea.Model, tea.Cmd) 
 
 	if m.level == levelMessageList {
 		// Message list: use search engine for live results
-		m.searchFilter = m.drillFilter
-		m.searchFilter.SourceID = m.accountFilter
-		m.searchFilter.WithAttachmentsOnly = m.filters.attachmentsOnly
-		m.searchFilter.HideDeletedFromSource = m.filters.hideDeletedFromSource
-		m.searchRequestID++
-		m.loadRequestID++ // Invalidate any in-flight loadMessages to prevent overwriting search results
+		m.syncSearchScope()
+		m.invalidateInlineSearchRequests()
 		if msg.query == "" {
 			// Empty query: reload unfiltered messages
 			return m, tea.Batch(spinCmd, m.loadMessages())
 		}
-		m.messages = nil // Clear stale messages immediately so they don't show during search
+		m.prepareSearchReplacement()
 		return m, tea.Batch(spinCmd, m.loadSearch(msg.query))
 	}
 	// Aggregate views: reload aggregates with search filter
@@ -1530,7 +2165,7 @@ func (m Model) handleSearchDebounce(msg searchDebounceMsg) (tea.Model, tea.Cmd) 
 // handleSpinnerTick processes spinner animation ticks.
 func (m Model) handleSpinnerTick() (tea.Model, tea.Cmd) {
 	// Only advance if still loading (any loading state)
-	if m.loading || m.inlineSearchLoading || m.searchLoadingMore {
+	if m.isLoading() {
 		m.spinnerFrame = (m.spinnerFrame + 1) % len(spinnerFrames)
 		return m, spinnerTick()
 	}
@@ -1540,6 +2175,31 @@ func (m Model) handleSpinnerTick() (tea.Model, tea.Cmd) {
 
 // handleKeyPress processes keyboard input.
 func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if m.settings.active {
+		return m.handleSettingsKeyPress(msg)
+	}
+
+	// Resolving every deletion match is view-independent. Keep the current
+	// scope stable until it finishes, while still allowing cancellation and
+	// the normal quit flow from every mode.
+	if m.deletionLoading {
+		switch msg.String() {
+		case keyNameEsc:
+			m.cancelDeletionResolution()
+			return m.showFlash("Deletion match resolution canceled")
+		case "q", keyNameCtrlC:
+			m.cancelDeletionResolution()
+		default:
+			return m, nil
+		}
+	}
+
+	if msg.String() == "," && m.settingsShortcutAvailable() {
+		return m.openSettings()
+	}
+	if m.mode == modePeople {
+		return m.handlePeopleKeyPress(msg)
+	}
 	// Route to Texts mode handler when active
 	if m.mode == modeTexts {
 		return m.handleTextKeyPress(msg)
@@ -1602,6 +2262,46 @@ func (m *Model) clampDetailScroll() {
 	}
 }
 
+func (m *Model) reflowMessageDetail() {
+	m.updateDetailLineCount()
+	if m.detailSearchQuery != "" {
+		m.findDetailMatches()
+		if m.detailSearchMatchIndex >= len(m.detailSearchMatches) {
+			if len(m.detailSearchMatches) > 0 {
+				m.detailSearchMatchIndex = len(m.detailSearchMatches) - 1
+			} else {
+				m.detailSearchMatchIndex = 0
+			}
+		}
+	}
+	m.clampDetailScroll()
+}
+
+func (m Model) reflowMessageReader(reader messageReaderState) messageReaderState {
+	m.messageReaderState = reader
+	m.reflowMessageDetail()
+	return m.messageReaderState
+}
+
+func (m *Model) reflowMeetingDetail() {
+	matchIndex := m.meetingState.detailSearchMatchIndex
+	if m.meetingState.detailSearchQuery != "" {
+		m.findMeetingDetailMatches()
+		if len(m.meetingState.detailSearchMatches) > 0 {
+			m.meetingState.detailSearchMatchIndex = min(
+				matchIndex, len(m.meetingState.detailSearchMatches)-1,
+			)
+		}
+	}
+	m.clampMeetingDetailScroll()
+}
+
+func (m Model) reflowMeetingReader(reader meetingState) meetingState {
+	m.meetingState = reader
+	m.reflowMeetingDetail()
+	return m.meetingState
+}
+
 // findDetailMatches finds all lines matching the detail search query.
 func (m *Model) findDetailMatches() {
 	m.detailSearchMatches = nil
@@ -1646,21 +2346,99 @@ func (m *Model) updateDetailLineCount() {
 
 // stageForDeletion prepares messages for deletion via the ActionController.
 func (m Model) stageForDeletion() (tea.Model, tea.Cmd) {
+	return m.stageForDeletionContext(false)
+}
+
+func (m Model) stageAllMatchesForDeletion() (tea.Model, tea.Cmd) {
+	return m.stageAllMatchesForDeletionContext(m.deletionContext(true))
+}
+
+func (m Model) stageAllMatchesForDeletionContext(ctx DeletionContext) (tea.Model, tea.Cmd) {
+	if m.deletionLoading {
+		return m, nil
+	}
+
+	m.deletionRequestID++
+	requestID := m.deletionRequestID
+	m.deletionLoading = true
+	resolveContext, cancel := context.WithCancel(context.Background())
+	m.deletionCancel = cancel
+	spinCmd := m.startSpinner()
+	resolveCmd := safeCmdWithPanic(
+		func() tea.Msg {
+			manifest, err := m.actions.StageForDeletionContext(resolveContext, ctx)
+			return deletionPreparedMsg{manifest: manifest, err: err, requestID: requestID}
+		},
+		func(r any) tea.Msg {
+			return deletionPreparedMsg{
+				err: fmt.Errorf("bulk deletion target resolution panic: %v", r), requestID: requestID,
+			}
+		},
+	)
+	return m, tea.Batch(spinCmd, resolveCmd)
+}
+
+func (m Model) stageForDeletionContext(allMatches bool) (tea.Model, tea.Cmd) {
+	manifest, err := m.actions.StageForDeletion(m.deletionContext(allMatches))
+	return m.applyPreparedDeletion(manifest, err)
+}
+
+func (m Model) deletionContext(allMatches bool) DeletionContext {
+	scope := m.sourceScope
 	var drillFilter *query.MessageFilter
 	if m.hasDrillFilter() {
 		f := m.drillFilter
 		drillFilter = &f
 	}
-	manifest, err := m.actions.StageForDeletion(DeletionContext{
+	dctx := DeletionContext{
 		AggregateSelection: m.selection.aggregateKeys,
 		MessageSelection:   m.selection.messageIDs,
 		AggregateViewType:  m.selection.aggregateViewType,
-		AccountFilter:      m.accountFilter,
+		AccountFilter:      scope.accountID,
+		SourceIDs:          copySourceIDs(scope.sourceIDs),
 		Accounts:           m.accounts,
 		TimeGranularity:    m.timeGranularity,
 		Messages:           m.messages,
 		DrillFilter:        drillFilter,
-	})
+		AllMatches:         allMatches,
+		SearchQuery:        m.searchQuery,
+		SearchMode:         m.searchMode,
+		MatchFilter:        m.currentSearchFilter(),
+	}
+	if allMatches {
+		// Space selections are a different command scope. Keep them out of both
+		// resolution and the manifest audit record for uppercase D.
+		dctx.AggregateSelection = nil
+		dctx.MessageSelection = nil
+	}
+	return dctx
+}
+
+func (m Model) handleDeletionPrepared(msg deletionPreparedMsg) (tea.Model, tea.Cmd) {
+	if msg.requestID != m.deletionRequestID {
+		return m, nil
+	}
+	m.finishDeletionResolution()
+	return m.applyPreparedDeletion(msg.manifest, msg.err)
+}
+
+func (m *Model) finishDeletionResolution() {
+	if m.deletionCancel != nil {
+		m.deletionCancel()
+		m.deletionCancel = nil
+	}
+	m.deletionLoading = false
+}
+
+func (m *Model) cancelDeletionResolution() {
+	if !m.deletionLoading {
+		return
+	}
+	m.deletionRequestID++
+	m.finishDeletionResolution()
+}
+
+func (m Model) applyPreparedDeletion(manifest *deletion.Manifest, err error) (tea.Model, tea.Cmd) {
 	if err != nil {
 		m.modal = modalDeleteResult
 		m.modalResult = err.Error()
@@ -1688,7 +2466,7 @@ func (m Model) confirmDeletion() (tea.Model, tea.Cmd) {
 
 	// Show success
 	m.modal = modalDeleteResult
-	m.modalResult = fmt.Sprintf("Staged %d messages for deletion.\nBatch ID: %s\nInspect: msgvault delete-staged --list\nExecute: MSGVAULT_ENABLE_REMOTE_DELETE=1 msgvault delete-staged",
+	m.modalResult = fmt.Sprintf("Staged %d messages for deletion.\nBatch ID: %s\nInspect: msgvault delete-staged --list\nDurable execution consent in invoking CLI config: [deletion] remote_enabled = true\nExecute: msgvault delete-staged\nOne-command alternative: MSGVAULT_ENABLE_REMOTE_DELETE=1 msgvault delete-staged",
 		len(m.pendingManifest.GmailIDs), m.pendingManifest.ID)
 
 	// Clear selection
@@ -1735,6 +2513,10 @@ func (m Model) View() tea.View {
 		content = ""
 	} else if m.width == 0 {
 		content = "Loading..."
+	} else if m.settings.active {
+		// Settings is a shell layer above content transitions. Keep the frozen
+		// content frame intact underneath so Esc restores it exactly.
+		content = m.renderSettingsView()
 	} else if m.transitionBuffer != "" {
 		// If view is frozen (during level transitions), return the cached view
 		// to prevent flashing while async data loads complete.
@@ -1752,6 +2534,12 @@ func (m Model) View() tea.View {
 // Separated from View() so transitions can capture the current output
 // before changing state (for the transitionBuffer pattern).
 func (m Model) renderView() string {
+	if m.settings.active {
+		return m.renderSettingsView()
+	}
+	if m.mode == modePeople {
+		return m.renderPeopleView()
+	}
 	if m.mode == modeTexts {
 		return m.renderTextView()
 	}
@@ -1805,4 +2593,53 @@ func (m Model) exportAttachments() (tea.Model, tea.Cmd) {
 	m.loading = true
 	m.exportSelection = nil
 	return m, cmd
+}
+
+// displayedDetail returns the message or meeting detail the current screen
+// renders, or nil when no reader is visible.
+func (m Model) displayedDetail() *query.MessageDetail {
+	switch {
+	case m.mode == modeEmail && m.level == levelMessageDetail,
+		m.mode == modeTexts && m.textState.level == textLevelDetail,
+		m.mode == modePeople && (m.peopleState.level == peopleLevelActivityMessage || m.peopleState.level == peopleLevelMessage):
+		return m.messageDetail
+	case m.mode == modeMeetings && m.meetingState.level == meetingLevelDetail,
+		m.mode == modePeople && m.peopleState.level == peopleLevelMeetingDetail:
+		return m.meetingState.detail
+	default:
+		return nil
+	}
+}
+
+func (m Model) reportActionCmd(event, property, value string) tea.Cmd {
+	if m.reportAction == nil {
+		return nil
+	}
+	return reportTelemetryCmd(func(ctx context.Context) error { return m.reportAction(ctx, event, property, value) })
+}
+
+func reportTelemetryCmd(report func(context.Context) error) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = report(ctx)
+		return nil
+	}
+}
+
+func (m *Model) acceptedSearchAction(query string, mode searchModeKind, count int) tea.Cmd {
+	submitted := m.submittedQuery == query
+	m.submittedQuery = ""
+	if strings.TrimSpace(query) == "" {
+		return nil
+	}
+	kind := "text"
+	if mode == searchModeSemantic {
+		kind = "hybrid"
+	}
+	var empty tea.Cmd
+	if submitted && count == 0 {
+		empty = m.reportActionCmd("search_empty", "search_type", kind)
+	}
+	return tea.Batch(m.reportActionCmd("search_run", "search_type", kind), empty)
 }

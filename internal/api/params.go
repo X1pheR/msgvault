@@ -26,8 +26,7 @@ func newParamError(param, message string) *paramError {
 // rejectBadParam writes a 400 for an invalid query parameter, using the
 // parameter-specific error code (invalid_<param>) when err is a paramError.
 func (s *Server) rejectBadParam(w http.ResponseWriter, err error) {
-	var pe *paramError
-	if errors.As(err, &pe) {
+	if pe, ok := errors.AsType[*paramError](err); ok {
 		writeError(w, http.StatusBadRequest, "invalid_"+pe.param, pe.message)
 		return
 	}
@@ -38,8 +37,7 @@ func (s *Server) rejectBadParam(w http.ResponseWriter, err error) {
 // that surface errors through writeAPIHTTPError. It preserves the
 // parameter-specific error code so the response envelope matches rejectBadParam.
 func apiHTTPErrorFromParam(err error) *apiHTTPError {
-	var pe *paramError
-	if errors.As(err, &pe) {
+	if pe, ok := errors.AsType[*paramError](err); ok {
 		return newAPIHTTPError(http.StatusBadRequest, "invalid_"+pe.param, pe.message)
 	}
 	return newAPIHTTPError(http.StatusBadRequest, "invalid_parameter", err.Error())
@@ -112,19 +110,19 @@ func queryBool(r *http.Request, name string) (value bool, ok bool, err error) {
 	return value, true, nil
 }
 
-// queryFloat parses a floating-point query parameter. ok is false when absent;
-// a present but non-numeric value returns a paramError.
-func queryFloat(r *http.Request, name string) (value float64, ok bool, err error) {
+// queryFloat parses a floating-point query parameter. An absent parameter
+// returns 0; a present but non-numeric value returns a paramError.
+func queryFloat(r *http.Request, name string) (float64, error) {
 	raw := r.URL.Query().Get(name)
 	if raw == "" {
-		return 0, false, nil
+		return 0, nil
 	}
 	value, convErr := strconv.ParseFloat(raw, 64)
 	if convErr != nil {
-		return 0, false, newParamError(name,
+		return 0, newParamError(name,
 			fmt.Sprintf("query parameter %q must be a number, got %q", name, raw))
 	}
-	return value, true, nil
+	return value, nil
 }
 
 // queryDate parses an RFC3339 or YYYY-MM-DD date parameter, normalized to UTC.

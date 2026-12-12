@@ -2,16 +2,26 @@ package dedup_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/dedup"
 	"go.kenn.io/msgvault/internal/deletion"
+	"go.kenn.io/msgvault/internal/importer"
+	msgmime "go.kenn.io/msgvault/internal/mime"
 	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/testutil"
+	"go.kenn.io/msgvault/internal/testutil/email"
 	"go.kenn.io/msgvault/internal/testutil/storetest"
 )
 
@@ -24,6 +34,7 @@ func addMessage(
 ) int64 {
 	t.Helper()
 	convID, err := st.EnsureConversation(
+		t.Context(),
 		source.ID, "thread-"+srcMsgID, "Subject",
 	)
 	require.NoError(t, err, "EnsureConversation")
@@ -47,7 +58,8 @@ func assertSoftDeleted(
 ) {
 	t.Helper()
 	var deletedAt sql.NullTime
-	err := st.DB().QueryRow(
+	err := st.DB().QueryRowContext(
+		t.Context(),
 		st.Rebind("SELECT deleted_at FROM messages WHERE id = ?"), msgID,
 	).Scan(&deletedAt)
 	require.NoError(t, err, "query deleted_at")
@@ -65,12 +77,162 @@ func linkLabel(
 	sourceLabelID, name, typ string,
 ) {
 	t.Helper()
-	lid, err := st.EnsureLabel(sourceID, sourceLabelID, name, typ)
+	lid, err := st.EnsureLabel(t.Context(), sourceID, sourceLabelID, name, typ)
 	require.NoError(t, err, "EnsureLabel "+sourceLabelID)
 	require.NoError(t,
-		st.LinkMessageLabel(msgID, lid),
+		st.LinkMessageLabel(t.Context(), msgID, lid),
 		"LinkMessageLabel "+sourceLabelID,
 	)
+}
+
+func ingestRawMessage(
+	t *testing.T,
+	st *store.Store,
+	source *store.Source,
+	sourceMessageID string,
+	raw []byte,
+	fallbackDate time.Time,
+) int64 {
+	t.Helper()
+	hash := sha256.Sum256(raw)
+	err := importer.IngestRawMessage(
+		t.Context(), st, source.ID, source.Identifier, "",
+		nil, sourceMessageID, hex.EncodeToString(hash[:]), raw, fallbackDate,
+		slog.New(slog.DiscardHandler),
+		nil)
+	require.NoError(t, err, "IngestRawMessage")
+
+	var messageID int64
+	err = st.DB().QueryRowContext(
+		t.Context(),
+		st.Rebind(`SELECT id FROM messages
+			WHERE source_id = ? AND source_message_id = ?`),
+		source.ID, sourceMessageID,
+	).Scan(&messageID)
+	require.NoError(t, err, "find ingested message")
+	return messageID
+}
+
+func setArchivedAt(
+	t *testing.T, st *store.Store, messageID int64, archivedAt time.Time,
+) {
+	t.Helper()
+	_, err := st.DB().ExecContext(
+		t.Context(),
+		st.Rebind("UPDATE messages SET archived_at = ? WHERE id = ?"),
+		archivedAt, messageID,
+	)
+	require.NoError(t, err, "set archived_at")
+}
+
+func setRFC822MessageID(
+	t *testing.T, st *store.Store, messageID int64, rfc822MessageID string,
+) {
+	t.Helper()
+	_, err := st.DB().ExecContext(
+		t.Context(),
+		st.Rebind("UPDATE messages SET rfc822_message_id = ? WHERE id = ?"),
+		rfc822MessageID, messageID,
+	)
+	require.NoError(t, err, "set rfc822_message_id")
+}
+
+func TestEngine_ScanRejectsMalformedRFC822DiscoveryGroupWithoutRawMIME(t *testing.T) {
+	for _, malformedID := range []string{
+		"<>",
+		"<<nested@example.test>>",
+		"< spaced@example.test>",
+	} {
+		t.Run(malformedID, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+			f := storetest.New(t)
+			firstID := addMessage(t, f.Store, f.Source, "first", malformedID, false)
+			secondID := addMessage(t, f.Store, f.Source, "second", malformedID, false)
+			engine := dedup.NewEngine(f.Store, dedup.Config{
+				AccountSourceIDs: []int64{f.Source.ID},
+				Account:          f.Source.Identifier,
+			}, nil)
+
+			report, err := engine.Scan(t.Context())
+			require.NoError(err)
+			assert.Empty(report.Groups)
+
+			summary, err := engine.Execute(t.Context(), report, "malformed-group")
+			require.NoError(err)
+			assert.Zero(summary.GroupsMerged)
+			assertSoftDeleted(t, f.Store, firstID, false)
+			assertSoftDeleted(t, f.Store, secondID, false)
+		})
+	}
+}
+
+func TestEngine_ScanRejectsRecoveredMalformedRFC822Group(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := storetest.New(t)
+	raw := []byte("Message-ID: <<recovered@example.test>>\r\n" +
+		"Content-Type: multipart mixed; boundary=outer\r\n\r\n--outer--\r\n")
+	parsed, parseErr := msgmime.ParseWithRecovery(raw, "fallback")
+	require.Error(parseErr)
+	require.Equal("<<recovered@example.test>>", parsed.MessageID)
+	firstID := addMessage(t, f.Store, f.Source, "first", parsed.MessageID, false)
+	secondID := addMessage(t, f.Store, f.Source, "second", parsed.MessageID, false)
+	require.NoError(f.Store.UpsertMessageRaw(firstID, raw))
+	require.NoError(f.Store.UpsertMessageRaw(secondID, raw))
+	engine := dedup.NewEngine(f.Store, dedup.Config{
+		AccountSourceIDs: []int64{f.Source.ID},
+		Account:          f.Source.Identifier,
+	}, nil)
+
+	report, err := engine.Scan(t.Context())
+	require.NoError(err)
+	assert.Empty(report.Groups)
+	assertSoftDeleted(t, f.Store, firstID, false)
+	assertSoftDeleted(t, f.Store, secondID, false)
+}
+
+func TestEngine_ScanMergesEmbeddedNULMessageIDForms(t *testing.T) {
+	testutil.SkipIfPostgres(t, "PostgreSQL TEXT rejects embedded NUL bytes")
+	require := require.New(t)
+	assert := assert.New(t)
+	f := storetest.New(t)
+	groupID := "engine\x00nul@example.test"
+	bareID := addMessage(t, f.Store, f.Source, "nul-bare", groupID, false)
+	bracketedID := addMessage(t, f.Store, f.Source, "nul-bracketed", "<"+groupID+">", false)
+
+	engine := dedup.NewEngine(f.Store, dedup.Config{
+		AccountSourceIDs: []int64{f.Source.ID},
+		Account:          f.Source.Identifier,
+	}, nil)
+	report, err := engine.Scan(t.Context())
+	require.NoError(err)
+	require.Len(report.Groups, 1)
+	group := report.Groups[0]
+	assert.Equal(groupID, group.Key)
+	require.Len(group.Messages, 2)
+	assert.ElementsMatch(
+		[]int64{bareID, bracketedID},
+		[]int64{group.Messages[0].ID, group.Messages[1].ID},
+	)
+
+	summary, err := engine.Execute(t.Context(), report, "embedded-nul-forms")
+	require.NoError(err)
+	assert.Equal(1, summary.GroupsMerged)
+
+	var hidden int
+	for _, messageID := range []int64{bareID, bracketedID} {
+		var deletedAt sql.NullTime
+		err := f.Store.DB().QueryRowContext(
+			t.Context(),
+			f.Store.Rebind("SELECT deleted_at FROM messages WHERE id = ?"), messageID,
+		).Scan(&deletedAt)
+		require.NoError(err)
+		if deletedAt.Valid {
+			hidden++
+		}
+	}
+	assert.Equal(1, hidden)
 }
 
 func TestEngine_Scan_UnionsLabelsOnSurvivor(t *testing.T) {
@@ -95,7 +257,7 @@ func TestEngine_Scan_UnionsLabelsOnSurvivor(t *testing.T) {
 		Account:          "test@example.com",
 	}, nil)
 
-	report, err := eng.Scan(context.Background())
+	report, err := eng.Scan(t.Context())
 	require.NoError(err, "Scan")
 	require.Equal(1, report.DuplicateGroups, "groups")
 	require.Equal(1, report.DuplicateMessages, "prune count")
@@ -105,7 +267,7 @@ func TestEngine_Scan_UnionsLabelsOnSurvivor(t *testing.T) {
 	assert.Equal(idGmail, survivor.ID, "survivor (gmail)")
 
 	summary, err := eng.Execute(
-		context.Background(), report, "batch-union",
+		t.Context(), report, "batch-union",
 	)
 	require.NoError(err, "Execute")
 	assert.Equal(1, summary.GroupsMerged, "groupsMerged")
@@ -130,7 +292,7 @@ func TestEngine_Scan_RejectsEmptyAccountSourceIDs(t *testing.T) {
 			eng := dedup.NewEngine(st, dedup.Config{
 				AccountSourceIDs: tc.ids,
 			}, nil)
-			_, err := eng.Scan(context.Background())
+			_, err := eng.Scan(t.Context())
 			require.Error(t, err, "expected error for empty AccountSourceIDs")
 			assert.ErrorContains(t, err, "AccountSourceIDs must be non-empty")
 		})
@@ -146,6 +308,20 @@ func TestEngine_SurvivorFavorsSentCopy(t *testing.T) {
 
 	idInbox := addMessage(t, st, gmail, "inbox-sent", "rfc-sent", false)
 	idSent := addMessage(t, st, gmail, "sent-sent", "rfc-sent", true)
+	_, err := st.DB().ExecContext(
+		t.Context(),
+		st.Rebind(`UPDATE messages
+			SET size_estimate = ?, attachment_count = ? WHERE id = ?`),
+		int64(10000), 3, idInbox,
+	)
+	require.NoError(err, "make received copy payload-richer")
+	_, err = st.DB().ExecContext(
+		t.Context(),
+		st.Rebind(`UPDATE messages
+			SET size_estimate = ?, attachment_count = ? WHERE id = ?`),
+		int64(100), 0, idSent,
+	)
+	require.NoError(err, "make sent copy payload-poorer")
 
 	linkLabel(t, st, gmail.ID, idInbox, "INBOX", "Inbox", "system")
 	linkLabel(t, st, gmail.ID, idSent, "SENT", "Sent", "system")
@@ -155,7 +331,7 @@ func TestEngine_SurvivorFavorsSentCopy(t *testing.T) {
 		Account:          "test@example.com",
 	}, nil)
 
-	report, err := eng.Scan(context.Background())
+	report, err := eng.Scan(t.Context())
 	require.NoError(err, "Scan")
 	require.Equal(1, report.DuplicateGroups, "groups")
 
@@ -182,10 +358,10 @@ func TestEngine_DefaultConfig_NeverStagesRemote(t *testing.T) {
 		DeletionsDir:     deletionsDir,
 	}, nil)
 
-	report, err := eng.Scan(context.Background())
+	report, err := eng.Scan(t.Context())
 	require.NoError(err, "Scan")
 	summary, err := eng.Execute(
-		context.Background(), report, "batch-default",
+		t.Context(), report, "batch-default",
 	)
 	require.NoError(err, "Execute")
 
@@ -215,6 +391,10 @@ func TestEngine_OptIn_StagesOnlyWithinSameSourceID(t *testing.T) {
 	idLoser := addMessage(t, st, gmail, "g-2", "rfc-opt", false)
 	idOther := addMessage(t, st, otherGmail, "g-3", "rfc-opt", false)
 	idMbox := addMessage(t, st, mbox, "m-1", "rfc-opt", false)
+	raw := []byte("Message-ID: <rfc-opt>\r\nSubject: Same message\r\n\r\nBody")
+	for _, id := range []int64{idWinner, idLoser, idOther, idMbox} {
+		require.NoError(st.UpsertMessageRaw(id, raw), "store equivalent raw MIME")
+	}
 
 	deletionsDir := filepath.Join(t.TempDir(), "deletions")
 	eng := dedup.NewEngine(st, dedup.Config{
@@ -224,10 +404,10 @@ func TestEngine_OptIn_StagesOnlyWithinSameSourceID(t *testing.T) {
 		DeletionsDir:               deletionsDir,
 	}, nil)
 
-	report, err := eng.Scan(context.Background())
+	report, err := eng.Scan(t.Context())
 	require.NoError(err, "Scan")
 	summary, err := eng.Execute(
-		context.Background(), report, "batch-opt",
+		t.Context(), report, "batch-opt",
 	)
 	require.NoError(err, "Execute")
 
@@ -248,14 +428,153 @@ func TestEngine_OptIn_StagesOnlyWithinSameSourceID(t *testing.T) {
 	require.NoError(err, "ListPending")
 	require.Len(pending, 1, "pending")
 	assert.Equal([]string{"g-2"}, pending[0].GmailIDs, "manifest GmailIDs")
+	assert.Equal(2, pending[0].Version)
+	require.NotNil(pending[0].Source)
+	assert.Equal(deletion.SourceReference{ID: gmail.ID, Type: "gmail", Identifier: "test@example.com"}, *pending[0].Source)
 
-	restored, stillExec, err := eng.Undo("batch-opt")
+	restored, stillExec, err := eng.Undo(t.Context(), "batch-opt")
 	require.NoError(err, "Undo")
 	assert.Equal(int64(3), restored, "restored")
 	assert.Empty(stillExec, "stillExec")
 	pending, err = mgr.ListPending()
 	require.NoError(err, "ListPending after undo")
 	assert.Empty(pending, "pending after undo")
+}
+
+func TestSourceMergeHistoryCannotStageLiveProviderCopyForRemoteDeletion(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := storetest.New(t)
+	st := f.Store
+
+	history, err := st.GetOrCreateSource("gmail", "history@example.test")
+	require.NoError(err, "GetOrCreateSource history")
+	live, err := st.GetOrCreateSource("gmail", "live@example.test")
+	require.NoError(err, "GetOrCreateSource live")
+
+	raw := []byte("From: Sender <sender@example.test>\r\n" +
+		"To: Recipient <recipient@example.test>\r\n" +
+		"Date: Tue, 14 Jan 2020 10:00:00 +0000\r\n" +
+		"Message-ID: <merge-history@example.test>\r\n" +
+		"Subject: Archived copy followed by live import\r\n\r\n" +
+		"Synthetic message body.\r\n")
+	archivedMessageID := ingestRawMessage(
+		t, st, history, "history-provider-id", raw, time.Date(2020, 1, 14, 10, 0, 0, 0, time.UTC),
+	)
+	mergeResult, err := st.MergeSourcesContext(t.Context(), store.MergeSourcesRequest{
+		FromSourceID: history.ID,
+		IntoSourceID: live.ID,
+	})
+	require.NoError(err, "MergeSourcesContext")
+	assert.Equal(int64(1), mergeResult.MessagesMoved, "messages moved")
+
+	var archiveOnly int
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
+		SELECT COUNT(*) FROM source_merge_archive_only_messages WHERE message_id = ?
+	`), archivedMessageID).Scan(&archiveOnly), "check archive-only marker")
+	require.Equal(1, archiveOnly, "merged history marker")
+
+	liveMessageID := ingestRawMessage(
+		t, st, live, "live-provider-id", raw, time.Date(2020, 1, 14, 10, 0, 0, 0, time.UTC),
+	)
+	rows, err := st.GetDuplicateGroupMessages("merge-history@example.test", live.ID)
+	require.NoError(err, "GetDuplicateGroupMessages")
+	require.Len(rows, 2, "single-group query rows")
+	archiveOnlyByID := make(map[int64]bool, len(rows))
+	for _, row := range rows {
+		archiveOnlyByID[row.ID] = row.ArchiveOnly
+	}
+	assert.True(archiveOnlyByID[archivedMessageID], "single-group query archive marker")
+	assert.False(archiveOnlyByID[liveMessageID], "single-group query live status")
+
+	candidates, err := st.GetAllRawMIMECandidates(t.Context(), live.ID)
+	require.NoError(err, "GetAllRawMIMECandidates")
+	candidateArchiveOnlyByID := make(map[int64]bool, len(candidates))
+	for _, candidate := range candidates {
+		candidateArchiveOnlyByID[candidate.ID] = candidate.ArchiveOnly
+	}
+	assert.True(candidateArchiveOnlyByID[archivedMessageID], "content-hash query archive marker")
+	assert.False(candidateArchiveOnlyByID[liveMessageID], "content-hash query live status")
+
+	setArchivedAt(t, st, archivedMessageID, time.Date(2020, 1, 15, 0, 0, 0, 0, time.UTC))
+	setArchivedAt(t, st, liveMessageID, time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC))
+
+	eng := dedup.NewEngine(st, dedup.Config{
+		AccountSourceIDs:           []int64{live.ID},
+		Account:                    live.Identifier,
+		DeleteDupsFromSourceServer: true,
+		DeletionsDir:               filepath.Join(t.TempDir(), "deletions"),
+	}, nil)
+	report, err := eng.Scan(t.Context())
+	require.NoError(err, "Scan")
+	require.Len(report.Groups, 1, "duplicate groups")
+	group := report.Groups[0]
+	assert.Equal(liveMessageID, group.Messages[group.Survivor].ID, "live provider copy survives")
+
+	targets, err := dedup.PlannedRemoteDeletionTargets(t.Context(), report)
+	require.NoError(err, "PlannedRemoteDeletionTargets")
+	assert.Empty(targets, "source merge history must never make the live provider copy deletable")
+
+	// Even if a stale or externally constructed report chooses the archive-only
+	// row as survivor, remote deletion planning must reject the live target.
+	archiveIndex := -1
+	for i, message := range group.Messages {
+		if message.ID == archivedMessageID {
+			archiveIndex = i
+		}
+	}
+	require.NotEqual(-1, archiveIndex, "merged history row in duplicate group")
+	assert.True(group.Messages[archiveIndex].ArchiveOnly, "merged history status reaches dedupe")
+	assert.False(group.Messages[group.Survivor].ArchiveOnly, "live status reaches dedupe")
+	archiveSurvivorGroup := group
+	archiveSurvivorGroup.Messages = append([]dedup.DuplicateMessage(nil), group.Messages...)
+	archiveSurvivorGroup.Survivor = archiveIndex
+	archiveSurvivorReport := *report
+	archiveSurvivorReport.Groups = []dedup.DuplicateGroup{archiveSurvivorGroup}
+	targets, err = dedup.PlannedRemoteDeletionTargets(t.Context(), &archiveSurvivorReport)
+	require.NoError(err, "PlannedRemoteDeletionTargets with archive-only survivor")
+	assert.Empty(targets, "archive-only survivors cannot authorize provider deletion")
+}
+
+func TestEngine_OptIn_RejectsMissingSourceIdentifierBeforeMerge(t *testing.T) {
+	require := require.New(t)
+	f := storetest.New(t)
+	st := f.Store
+	source := f.Source
+
+	winnerID := addMessage(t, st, source, "g-1", "rfc-missing-source", false)
+	loserID := addMessage(t, st, source, "g-2", "rfc-missing-source", false)
+	raw := []byte("Message-ID: <rfc-missing-source>\r\nSubject: Same message\r\n\r\nBody")
+	require.NoError(st.UpsertMessageRaw(winnerID, raw), "store winner raw MIME")
+	require.NoError(st.UpsertMessageRaw(loserID, raw), "store loser raw MIME")
+	deletionsDir := filepath.Join(t.TempDir(), "deletions")
+	eng := dedup.NewEngine(st, dedup.Config{
+		AccountSourceIDs:           []int64{source.ID},
+		Account:                    "Work",
+		DeleteDupsFromSourceServer: true,
+		DeletionsDir:               deletionsDir,
+	}, nil)
+
+	report, err := eng.Scan(t.Context())
+	require.NoError(err, "Scan")
+	require.Len(report.Groups, 1)
+	group := &report.Groups[0]
+	for i := range group.Messages {
+		if i != group.Survivor {
+			group.Messages[i].SourceIdentifier = ""
+		}
+	}
+
+	_, err = eng.Execute(t.Context(), report, "batch-missing-source")
+	require.ErrorContains(err, "has no source identifier")
+	assertSoftDeleted(t, st, winnerID, false)
+	assertSoftDeleted(t, st, loserID, false)
+
+	mgr, err := deletion.NewManager(deletionsDir)
+	require.NoError(err, "NewManager")
+	pending, err := mgr.ListPending()
+	require.NoError(err, "ListPending")
+	assert.Empty(t, pending)
 }
 
 func TestEngine_ScopedToSingleSource_IgnoresCrossAccount(t *testing.T) {
@@ -273,7 +592,7 @@ func TestEngine_ScopedToSingleSource_IgnoresCrossAccount(t *testing.T) {
 		AccountSourceIDs: []int64{alice.ID},
 		Account:          "test@example.com",
 	}, nil)
-	report, err := eng.Scan(context.Background())
+	report, err := eng.Scan(t.Context())
 	require.NoError(t, err, "Scan")
 	assert.Equal(t, 0, report.DuplicateGroups, "cross-account dedup happened")
 }
@@ -301,137 +620,57 @@ func TestEngine_ContentHashFallbackFindsNormalizedDuplicates(t *testing.T) {
 		ContentHashFallback: true,
 	}, nil)
 
-	report, err := eng.Scan(context.Background())
+	report, err := eng.Scan(t.Context())
 	require.NoError(err, "Scan")
 	require.Equal(1, report.DuplicateGroups, "groups")
 	require.Equal(1, report.ContentHashGroups, "contentHashGroups")
 	require.Equal("normalized-hash", report.Groups[0].KeyType, "keyType")
 }
 
-// TestEngine_ContentHash_TwoMessageIDSurvivors_BothPreserved verifies the
-// spec contract: "A content-hash group with two Message-ID survivors keeps
-// both as winners (one per Message-ID group)."
-//
-// Four messages, two distinct RFC822 Message-IDs (two messages each). All
-// four carry raw MIME that normalizes to the same content hash, so the
-// content-hash pass would ordinarily group the two survivors together.
-// The correct behaviour is to skip that content-hash group entirely —
-// total losers must equal 2 (one per MID group), never 3.
-func TestEngine_ContentHash_TwoMessageIDSurvivors_BothPreserved(t *testing.T) {
+func TestEngine_ContentHashPrefersAttachmentCompleteCopy(t *testing.T) {
 	require := require.New(t)
-	assert := assert.New(t)
 	f := storetest.New(t)
 	st := f.Store
-	gmail := f.Source
+	source := f.Source
 
-	// Two MID groups, two messages each.
-	idA1 := addMessage(t, st, gmail, "src-a1", "mid-A", false)
-	idA2 := addMessage(t, st, gmail, "src-a2", "mid-A", false)
-	idB1 := addMessage(t, st, gmail, "src-b1", "mid-B", false)
-	idB2 := addMessage(t, st, gmail, "src-b2", "mid-B", false)
+	partialID := addMessage(t, st, source, "hash-partial", "", false)
+	fullID := addMessage(t, st, source, "hash-full", "", false)
+	raw := []byte("From: sender@example.test\r\nSubject: Same content\r\n\r\nBody")
+	require.NoError(st.UpsertMessageRaw(partialID, raw), "UpsertMessageRaw partial")
+	require.NoError(st.UpsertMessageRaw(fullID, raw), "UpsertMessageRaw full")
 
-	// All four messages share the same normalized content (stripped headers
-	// differ, canonical From/Subject/Date/body are identical) so both
-	// Message-ID survivors land in the same content-hash group.
-	makeRaw := func(received, delivered, labels string) []byte {
-		return []byte(
-			"Received: " + received + "\r\n" +
-				"Delivered-To: " + delivered + "\r\n" +
-				"X-Gmail-Labels: " + labels + "\r\n" +
-				"From: sender@example.com\r\n" +
-				"Subject: Two MID survivors\r\n" +
-				"Date: Mon, 1 Jan 2024 12:00:00 +0000\r\n" +
-				"\r\n" +
-				"Body that is identical across all four copies.",
-		)
-	}
-	require.NoError(st.UpsertMessageRaw(idA1, makeRaw("mx1.google.com", "a1@example.com", "INBOX")), "raw A1")
-	require.NoError(st.UpsertMessageRaw(idA2, makeRaw("mx2.google.com", "a2@example.com", "SENT")), "raw A2")
-	require.NoError(st.UpsertMessageRaw(idB1, makeRaw("mx3.google.com", "b1@example.com", "INBOX")), "raw B1")
-	require.NoError(st.UpsertMessageRaw(idB2, makeRaw("mx4.google.com", "b2@example.com", "SENT")), "raw B2")
-
-	eng := dedup.NewEngine(st, dedup.Config{
-		AccountSourceIDs:    []int64{gmail.ID},
-		Account:             "test@example.com",
-		ContentHashFallback: true,
-	}, nil)
-
-	report, err := eng.Scan(context.Background())
-	require.NoError(err, "Scan")
-
-	// Two MID groups, no content-hash group (the group with two MID
-	// survivors must be skipped, not appended).
-	assert.Equal(2, report.DuplicateGroups, "DuplicateGroups")
-	assert.Equal(0, report.ContentHashGroups, "ContentHashGroups (MID-survivor group must be skipped)")
-	// One loser per MID group; the buggy code yields 3 by demoting one
-	// Message-ID survivor.
-	assert.Equal(2, report.DuplicateMessages, "DuplicateMessages (one loser per MID group)")
-}
-
-// TestEngine_ContentHash_MIDSurvivorAndSentOrphan_SkipsGroup verifies that the
-// content-hash pass does not demote a sent-copy orphan to a loser by forcing
-// a non-sent Message-ID survivor to win the content-hash group. Per spec
-// § Survivor selection: "When any message in a duplicate group looks like a
-// sent copy, only sent copies are eligible to survive."
-//
-// Three messages: two share rfc822_message_id "mid-A" (neither is_from_me),
-// one is a sent orphan (no Message-ID, is_from_me=true). All three carry raw
-// MIME that normalizes to the same content hash. The MID-pass survivor would
-// otherwise be forced in over the sent orphan; the new skip rule prevents
-// that.
-func TestEngine_ContentHash_MIDSurvivorAndSentOrphan_SkipsGroup(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
-	f := storetest.New(t)
-	st := f.Store
-	gmail := f.Source
-
-	// MID group: two messages sharing mid-A, neither is_from_me.
-	idA1 := addMessage(t, st, gmail, "src-a1", "mid-A", false)
-	idA2 := addMessage(t, st, gmail, "src-a2", "mid-A", false)
-
-	// Sent orphan: no MID, is_from_me=true. Content matches the MID group.
-	idOrphan := addMessage(t, st, gmail, "src-orphan", "", true)
-
-	makeRaw := func(received string) []byte {
-		return []byte(
-			"Received: " + received + "\r\n" +
-				"From: sender@example.com\r\n" +
-				"Subject: MID/sent-orphan collision\r\n" +
-				"Date: Mon, 1 Jan 2024 12:00:00 +0000\r\n" +
-				"\r\n" +
-				"Identical body across all three copies.",
-		)
-	}
-	require.NoError(st.UpsertMessageRaw(idA1, makeRaw("mx1.google.com")), "raw a1")
-	require.NoError(st.UpsertMessageRaw(idA2, makeRaw("mx2.google.com")), "raw a2")
-	require.NoError(st.UpsertMessageRaw(idOrphan, makeRaw("mx3.google.com")), "raw orphan")
+	_, err := st.DB().ExecContext(
+		t.Context(),
+		st.Rebind(`UPDATE messages
+			SET size_estimate = ?, attachment_count = ?, archived_at = ?
+			WHERE id = ?`),
+		int64(len(raw)), 0,
+		time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC), partialID,
+	)
+	require.NoError(err, "set partial completeness")
+	_, err = st.DB().ExecContext(
+		t.Context(),
+		st.Rebind(`UPDATE messages
+			SET size_estimate = ?, attachment_count = ?, archived_at = ?
+			WHERE id = ?`),
+		int64(len(raw)+100), 1,
+		time.Date(2026, 3, 2, 12, 0, 0, 0, time.UTC), fullID,
+	)
+	require.NoError(err, "set full completeness")
 
 	eng := dedup.NewEngine(st, dedup.Config{
-		AccountSourceIDs:    []int64{gmail.ID},
-		Account:             "test@example.com",
+		AccountSourceIDs:    []int64{source.ID},
+		Account:             source.Identifier,
 		ContentHashFallback: true,
 	}, nil)
-
-	report, err := eng.Scan(context.Background())
+	report, err := eng.Scan(t.Context())
 	require.NoError(err, "Scan")
+	require.Len(report.Groups, 1, "duplicate groups")
+	require.Equal("normalized-hash", report.Groups[0].KeyType, "key type")
 
-	// Expect exactly one duplicate group (the MID group). The content-hash
-	// group must be skipped to preserve the sent-copy eligibility filter.
-	require.Equal(1, report.DuplicateGroups, "DuplicateGroups (only the MID group)")
-	assert.Equal(0, report.ContentHashGroups, "ContentHashGroups (sent-orphan collision must be skipped)")
-	// One loser from the MID group; the sent orphan stays live.
-	assert.Equal(1, report.DuplicateMessages, "DuplicateMessages (one MID loser; orphan untouched)")
-
-	// Per the spec audit recommendation, pin that the orphan did not leak
-	// into the surviving MID group's Messages slice. The MID group must
-	// contain only the two MID-sharing rows.
-	mid := report.Groups[0]
-	require.Equal("message-id", mid.KeyType, "Groups[0].KeyType")
-	require.Len(mid.Messages, 2, "MID group Messages len")
-	for _, m := range mid.Messages {
-		assert.NotEqual(idOrphan, m.ID, "sent orphan id=%d leaked into MID group Messages — must stay out", idOrphan)
-	}
+	group := report.Groups[0]
+	survivor := group.Messages[group.Survivor]
+	require.Equal(fullID, survivor.ID, "attachment-complete content-hash survivor")
 }
 
 func TestEngine_ContentHashFallbackDisabledByDefault(t *testing.T) {
@@ -454,7 +693,7 @@ func TestEngine_ContentHashFallbackDisabledByDefault(t *testing.T) {
 		Account:          "test@example.com",
 	}, nil)
 
-	report, err := eng.Scan(context.Background())
+	report, err := eng.Scan(t.Context())
 	require.NoError(err, "Scan")
 	require.Equal(0, report.DuplicateGroups, "groups")
 }
@@ -496,73 +735,506 @@ func TestEngine_FormatMethodology_SingleMemberCollection(t *testing.T) {
 		"single-member collection should fall to the same-account guarantee; got:\n%s", out)
 }
 
-func TestEngine_SurvivorTiebreakers(t *testing.T) {
-	t.Run("raw MIME wins over no raw MIME", func(t *testing.T) {
-		require := require.New(t)
-		f := storetest.New(t)
-		st := f.Store
+func TestEngine_NonEquivalentPayloadCannotSteerSurvivorOrRemoteDeletion(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := storetest.New(t)
+	st := f.Store
 
-		idNoRaw := addMessage(t, st, f.Source, "no-raw", "rfc-raw-tie", false)
-		idHasRaw := addMessage(t, st, f.Source, "has-raw", "rfc-raw-tie", false)
-		require.NoError(st.UpsertMessageRaw(idHasRaw, []byte("Subject: test\r\n\r\nBody")),
-			"UpsertMessageRaw",
-		)
+	const messageID = "shared-message-id@example.test"
+	legitimateID := addMessage(
+		t, st, f.Source, "legitimate-source-id", messageID, false,
+	)
+	forgedID := addMessage(
+		t, st, f.Source, "forged-source-id", messageID, false,
+	)
+	require.NoError(st.UpsertMessageRaw(
+		legitimateID,
+		[]byte("Message-ID: <shared-message-id@example.test>\r\n"+
+			"From: sender@example.test\r\nSubject: Expected message\r\n\r\nExpected body"),
+	), "store legitimate raw MIME")
+	require.NoError(st.UpsertMessageRaw(
+		forgedID,
+		[]byte("Message-ID: <shared-message-id@example.test>\r\n"+
+			"From: attacker@example.test\r\nSubject: Different message\r\n\r\nDifferent body"),
+	), "store forged raw MIME")
 
-		eng := dedup.NewEngine(st, dedup.Config{
-			AccountSourceIDs: []int64{f.Source.ID},
-			Account:          "test",
-		}, nil)
-		report, err := eng.Scan(context.Background())
-		require.NoError(err, "Scan")
-		require.Equal(1, report.DuplicateGroups, "groups")
-		survivor := report.Groups[0].Messages[report.Groups[0].Survivor]
-		assert.Equal(t, idHasRaw, survivor.ID, "survivor (has raw)")
-		_ = idNoRaw
-	})
+	_, err := st.DB().ExecContext(
+		t.Context(),
+		st.Rebind(`UPDATE messages
+			SET size_estimate = ?, has_attachments = ?, attachment_count = ?
+			WHERE id = ?`),
+		int64(100), false, 0, legitimateID,
+	)
+	require.NoError(err, "set legitimate completeness")
+	_, err = st.DB().ExecContext(
+		t.Context(),
+		st.Rebind(`UPDATE messages
+			SET size_estimate = ?, has_attachments = ?, attachment_count = ?
+			WHERE id = ?`),
+		int64(10000), true, 3, forgedID,
+	)
+	require.NoError(err, "set forged completeness")
 
-	t.Run("more labels wins when raw MIME is equal", func(t *testing.T) {
-		f := storetest.New(t)
-		st := f.Store
+	deletionsDir := filepath.Join(t.TempDir(), "deletions")
+	eng := dedup.NewEngine(st, dedup.Config{
+		AccountSourceIDs:           []int64{f.Source.ID},
+		Account:                    f.Source.Identifier,
+		DeleteDupsFromSourceServer: true,
+		DeletionsDir:               deletionsDir,
+	}, nil)
+	report, err := eng.Scan(t.Context())
+	require.NoError(err, "Scan")
+	require.Len(report.Groups, 1, "duplicate groups")
 
-		idFew := addMessage(t, st, f.Source, "few", "rfc-label-tie", false)
-		idMany := addMessage(t, st, f.Source, "many", "rfc-label-tie", false)
+	group := report.Groups[0]
+	survivor := group.Messages[group.Survivor]
+	assert.Equal(legitimateID, survivor.ID,
+		"non-equivalent completeness metadata must not steer survivor selection")
 
-		lid1, _ := st.EnsureLabel(f.Source.ID, "L1", "Label1", "user")
-		lid2, _ := st.EnsureLabel(f.Source.ID, "L2", "Label2", "user")
-		lid3, _ := st.EnsureLabel(f.Source.ID, "L3", "Label3", "user")
-		_ = st.LinkMessageLabel(idFew, lid1)
-		_ = st.LinkMessageLabel(idMany, lid1)
-		_ = st.LinkMessageLabel(idMany, lid2)
-		_ = st.LinkMessageLabel(idMany, lid3)
+	summary, err := eng.Execute(t.Context(), report, "non-equivalent")
+	require.NoError(err, "Execute")
+	assert.Empty(summary.StagedManifests,
+		"non-equivalent Message-ID matches must not stage remote deletion")
+	assertSoftDeleted(t, st, legitimateID, false)
+	assertSoftDeleted(t, st, forgedID, true)
 
-		eng := dedup.NewEngine(st, dedup.Config{
-			AccountSourceIDs: []int64{f.Source.ID},
-			Account:          "test",
-		}, nil)
-		report, err := eng.Scan(context.Background())
-		require.NoError(t, err, "Scan")
-		require.Equal(t, 1, report.DuplicateGroups, "groups")
-		survivor := report.Groups[0].Messages[report.Groups[0].Survivor]
-		assert.Equal(t, idMany, survivor.ID, "survivor (more labels)")
-	})
+	mgr, err := deletion.NewManager(deletionsDir)
+	require.NoError(err, "NewManager")
+	pending, err := mgr.ListPending()
+	require.NoError(err, "ListPending")
+	assert.Empty(pending, "pending remote deletions")
+}
 
-	t.Run("lower ID wins as final tiebreaker", func(t *testing.T) {
-		f := storetest.New(t)
-		st := f.Store
+func TestEngine_MixedNormalizedHashesIgnorePayloadCompleteness(t *testing.T) {
+	type copySpec struct {
+		raw             []byte
+		payloadBytes    int64
+		attachmentCount int
+		hasAttachments  bool
+		labels          []string
+	}
 
-		idFirst := addMessage(t, st, f.Source, "first", "rfc-id-tie", false)
-		_ = addMessage(t, st, f.Source, "second", "rfc-id-tie", false)
+	const messageID = "mixed-normalized-hashes@example.test"
+	equivalentRaw := []byte("Message-ID: <mixed-normalized-hashes@example.test>\r\n" +
+		"Subject: Equivalent message\r\n\r\nEquivalent body")
+	specs := map[string]copySpec{
+		"payload-rich": {
+			raw:             equivalentRaw,
+			payloadBytes:    10000,
+			attachmentCount: 3,
+			hasAttachments:  true,
+		},
+		"label-rich": {
+			raw:          equivalentRaw,
+			payloadBytes: 100,
+			labels:       []string{"label-one", "label-two"},
+		},
+		"different-content": {
+			raw: []byte("Message-ID: <mixed-normalized-hashes@example.test>\r\n" +
+				"Subject: Different message\r\n\r\nDifferent body"),
+			payloadBytes: 100,
+			labels:       []string{"label-three"},
+		},
+	}
+	orders := [][]string{
+		{"payload-rich", "label-rich", "different-content"},
+		{"label-rich", "different-content", "payload-rich"},
+		{"different-content", "payload-rich", "label-rich"},
+	}
 
-		eng := dedup.NewEngine(st, dedup.Config{
-			AccountSourceIDs: []int64{f.Source.ID},
-			Account:          "test",
-		}, nil)
-		report, err := eng.Scan(context.Background())
-		require.NoError(t, err, "Scan")
-		require.Equal(t, 1, report.DuplicateGroups, "groups")
-		survivor := report.Groups[0].Messages[report.Groups[0].Survivor]
-		assert.Equal(t, idFirst, survivor.ID, "survivor (lower ID)")
-	})
+	for _, order := range orders {
+		t.Run(strings.Join(order, "_then_"), func(t *testing.T) {
+			require := require.New(t)
+			f := storetest.New(t)
+			ids := make(map[string]int64, len(order))
+			for _, name := range order {
+				spec := specs[name]
+				id := addMessage(t, f.Store, f.Source, name, messageID, false)
+				ids[name] = id
+				require.NoError(f.Store.UpsertMessageRaw(id, spec.raw), "store "+name+" raw MIME")
+				_, err := f.Store.DB().ExecContext(
+					t.Context(),
+					f.Store.Rebind(`UPDATE messages
+						SET size_estimate = ?, attachment_count = ?, has_attachments = ?
+						WHERE id = ?`),
+					spec.payloadBytes, spec.attachmentCount, spec.hasAttachments, id,
+				)
+				require.NoError(err, "set "+name+" metadata")
+				for _, label := range spec.labels {
+					linkLabel(t, f.Store, f.Source.ID, id, label, label, "user")
+				}
+			}
+
+			eng := dedup.NewEngine(f.Store, dedup.Config{
+				AccountSourceIDs: []int64{f.Source.ID},
+				Account:          f.Source.Identifier,
+			}, nil)
+			report, err := eng.Scan(t.Context())
+			require.NoError(err, "Scan")
+			require.Len(report.Groups, 1, "duplicate groups")
+
+			group := report.Groups[0]
+			survivor := group.Messages[group.Survivor]
+			require.Equal(ids["label-rich"], survivor.ID,
+				"mixed content hashes must fall back to the group-wide label ordering")
+		})
+	}
+}
+
+func TestEngine_PartialFirstFullLaterKeepsAttachmentCompleteCopy(t *testing.T) {
+	require := require.New(t)
+	f := storetest.New(t)
+	st := f.Store
+
+	source, err := st.GetOrCreateSource("apple-mail", "mailbox@example.test")
+	require.NoError(err, "GetOrCreateSource")
+
+	const messageID = "<partial-full@example.test>"
+	raw := email.NewMessage().
+		From("sender@example.test").
+		To("recipient@example.test").
+		Header("Message-ID", messageID).
+		Body("Complete body, attachment not cached.").
+		WithAttachment(
+			"report.txt", "text/plain", []byte("downloaded attachment"),
+		).
+		Bytes()
+
+	partialID := ingestRawMessage(
+		t, st, source, "partial-copy", raw,
+		time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC),
+	)
+	fullID := ingestRawMessage(
+		t, st, source, "full-copy", raw,
+		time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC),
+	)
+	setRFC822MessageID(t, st, partialID, strings.Trim(messageID, "<>"))
+	setRFC822MessageID(t, st, fullID, strings.Trim(messageID, "<>"))
+	_, err = st.DB().ExecContext(
+		t.Context(),
+		st.Rebind("DELETE FROM attachments WHERE message_id = ?"), partialID,
+	)
+	require.NoError(err, "remove partial extracted attachment")
+	_, err = st.DB().ExecContext(
+		t.Context(),
+		st.Rebind(`UPDATE messages
+			SET has_attachments = FALSE, attachment_count = 0 WHERE id = ?`),
+		partialID,
+	)
+	require.NoError(err, "mark attachment extraction incomplete")
+	setArchivedAt(t, st, partialID, time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
+	setArchivedAt(t, st, fullID, time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC))
+
+	eng := dedup.NewEngine(st, dedup.Config{
+		AccountSourceIDs: []int64{source.ID},
+		Account:          source.Identifier,
+	}, nil)
+	report, err := eng.Scan(t.Context())
+	require.NoError(err, "Scan")
+	require.Len(report.Groups, 1, "duplicate groups")
+
+	group := report.Groups[0]
+	survivor := group.Messages[group.Survivor]
+	require.Equal(fullID, survivor.ID, "attachment-complete survivor")
+
+	_, err = eng.Execute(t.Context(), report, "partial-full")
+	require.NoError(err, "Execute")
+	assertSoftDeleted(t, st, partialID, true)
+	assertSoftDeleted(t, st, fullID, false)
+}
+
+func TestEngine_CrossMailboxPartialFullKeepsAttachmentCompleteCopy(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := storetest.New(t)
+	st := f.Store
+
+	partialSource, err := st.GetOrCreateSource(
+		"apple-mail", "mailbox-a@example.test",
+	)
+	require.NoError(err, "GetOrCreateSource partial")
+	fullSource, err := st.GetOrCreateSource(
+		"apple-mail", "mailbox-b@example.test",
+	)
+	require.NoError(err, "GetOrCreateSource full")
+
+	const messageID = "<cross-mailbox-partial-full@example.test>"
+	raw := email.NewMessage().
+		Header("Message-ID", messageID).
+		Body("Message body").
+		WithAttachment(
+			"archive.bin", "application/octet-stream", []byte("complete payload"),
+		).
+		Bytes()
+
+	partialID := ingestRawMessage(
+		t, st, partialSource, "mailbox-a-partial", raw,
+		time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC),
+	)
+	fullID := ingestRawMessage(
+		t, st, fullSource, "mailbox-b-full", raw,
+		time.Date(2026, 2, 2, 12, 0, 0, 0, time.UTC),
+	)
+	setRFC822MessageID(t, st, partialID, strings.Trim(messageID, "<>"))
+	setRFC822MessageID(t, st, fullID, strings.Trim(messageID, "<>"))
+	_, err = st.DB().ExecContext(
+		t.Context(),
+		st.Rebind("DELETE FROM attachments WHERE message_id = ?"), partialID,
+	)
+	require.NoError(err, "remove partial extracted attachment")
+	_, err = st.DB().ExecContext(
+		t.Context(),
+		st.Rebind(`UPDATE messages
+			SET has_attachments = FALSE, attachment_count = 0 WHERE id = ?`),
+		partialID,
+	)
+	require.NoError(err, "mark attachment extraction incomplete")
+	setArchivedAt(t, st, partialID, time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC))
+	setArchivedAt(t, st, fullID, time.Date(2026, 2, 2, 12, 0, 0, 0, time.UTC))
+
+	eng := dedup.NewEngine(st, dedup.Config{
+		AccountSourceIDs:  []int64{partialSource.ID, fullSource.ID},
+		Account:           "Apple Mail",
+		ScopeIsCollection: true,
+	}, nil)
+	report, err := eng.Scan(t.Context())
+	require.NoError(err, "Scan")
+	require.Len(report.Groups, 1, "duplicate groups")
+
+	group := report.Groups[0]
+	survivor := group.Messages[group.Survivor]
+	require.Equal(fullID, survivor.ID, "attachment-complete cross-mailbox survivor")
+	assert.Equal(fullSource.ID, survivor.SourceID, "survivor source")
+}
+
+func TestEngine_SourcePriorityOutranksPayloadCompleteness(t *testing.T) {
+	require := require.New(t)
+	f := storetest.New(t)
+	st := f.Store
+	gmail := f.Source
+	appleMail, err := st.GetOrCreateSource(
+		"apple-mail", "archive@example.test",
+	)
+	require.NoError(err, "GetOrCreateSource apple-mail")
+
+	gmailID := addMessage(
+		t, st, gmail, "gmail-copy", "source-priority-completeness", false,
+	)
+	appleMailID := addMessage(
+		t, st, appleMail, "apple-mail-copy", "source-priority-completeness", false,
+	)
+	require.NoError(
+		st.UpsertMessageRaw(gmailID, []byte(
+			"Message-ID: <source-priority-completeness>\r\n"+
+				"From: sender@example.test\r\n\r\nBody")),
+		"UpsertMessageRaw gmail",
+	)
+	require.NoError(
+		st.UpsertMessageRaw(
+			appleMailID,
+			[]byte("Message-ID: <source-priority-completeness>\r\n"+
+				"From: sender@example.test\r\n\r\nBody with complete attachments"),
+		),
+		"UpsertMessageRaw apple-mail",
+	)
+	_, err = st.DB().ExecContext(
+		t.Context(),
+		st.Rebind(`UPDATE messages
+			SET size_estimate = ?, attachment_count = ? WHERE id = ?`),
+		int64(100), 0, gmailID,
+	)
+	require.NoError(err, "set gmail completeness")
+	_, err = st.DB().ExecContext(
+		t.Context(),
+		st.Rebind(`UPDATE messages
+			SET size_estimate = ?, attachment_count = ? WHERE id = ?`),
+		int64(10000), 3, appleMailID,
+	)
+	require.NoError(err, "set apple-mail completeness")
+
+	eng := dedup.NewEngine(st, dedup.Config{
+		AccountSourceIDs:  []int64{gmail.ID, appleMail.ID},
+		Account:           "collection",
+		ScopeIsCollection: true,
+	}, nil)
+	report, err := eng.Scan(t.Context())
+	require.NoError(err, "Scan")
+	require.Len(report.Groups, 1, "duplicate groups")
+
+	group := report.Groups[0]
+	survivor := group.Messages[group.Survivor]
+	require.Equal(gmailID, survivor.ID, "source-priority survivor")
+	require.Equal(0, survivor.AttachmentCount, "higher-priority source can be less complete")
+}
+
+func TestEngine_SurvivorTiebreakerHasAttachments(t *testing.T) {
+	require := require.New(t)
+	f := storetest.New(t)
+	st := f.Store
+
+	idWithoutFlag := addMessage(
+		t, st, f.Source, "without-attachment-flag", "rfc-attachment-flag", false,
+	)
+	idWithFlag := addMessage(
+		t, st, f.Source, "with-attachment-flag", "rfc-attachment-flag", false,
+	)
+	raw := []byte("Message-ID: <rfc-attachment-flag>\r\nSubject: Same\r\n\r\nBody")
+	require.NoError(st.UpsertMessageRaw(idWithoutFlag, raw), "store first raw MIME")
+	require.NoError(st.UpsertMessageRaw(idWithFlag, raw), "store second raw MIME")
+
+	_, err := st.DB().ExecContext(
+		t.Context(),
+		st.Rebind(`UPDATE messages
+				SET size_estimate = ?, has_attachments = ?, attachment_count = ?
+				WHERE id = ?`),
+		int64(len(raw)), false, 0, idWithoutFlag,
+	)
+	require.NoError(err, "clear attachment flag")
+	_, err = st.DB().ExecContext(
+		t.Context(),
+		st.Rebind(`UPDATE messages
+				SET size_estimate = ?, has_attachments = ?, attachment_count = ?
+				WHERE id = ?`),
+		int64(len(raw)), true, 0, idWithFlag,
+	)
+	require.NoError(err, "set attachment flag")
+
+	eng := dedup.NewEngine(st, dedup.Config{
+		AccountSourceIDs: []int64{f.Source.ID},
+		Account:          "test",
+	}, nil)
+	report, err := eng.Scan(t.Context())
+	require.NoError(err, "Scan")
+	require.Len(report.Groups, 1, "duplicate groups")
+	survivor := report.Groups[0].Messages[report.Groups[0].Survivor]
+	assert.Equal(t, idWithFlag, survivor.ID, "survivor (has attachments flag)")
+}
+
+func TestEngine_SurvivorTiebreakerLargerPayload(t *testing.T) {
+	require := require.New(t)
+	f := storetest.New(t)
+	st := f.Store
+
+	idSmaller := addMessage(t, st, f.Source, "smaller", "rfc-payload-tie", false)
+	idLarger := addMessage(t, st, f.Source, "larger", "rfc-payload-tie", false)
+	raw := []byte("Message-ID: <rfc-payload-tie>\r\nSubject: Same\r\n\r\nBody")
+	require.NoError(st.UpsertMessageRaw(idSmaller, raw), "store smaller raw MIME")
+	require.NoError(st.UpsertMessageRaw(idLarger, raw), "store larger raw MIME")
+	_, err := st.DB().ExecContext(
+		t.Context(),
+		st.Rebind(`UPDATE messages
+				SET size_estimate = ?, attachment_count = ? WHERE id = ?`),
+		int64(1000), 1, idSmaller,
+	)
+	require.NoError(err, "set smaller payload completeness")
+	_, err = st.DB().ExecContext(
+		t.Context(),
+		st.Rebind(`UPDATE messages
+				SET size_estimate = ?, attachment_count = ? WHERE id = ?`),
+		int64(2000), 1, idLarger,
+	)
+	require.NoError(err, "set larger payload completeness")
+
+	eng := dedup.NewEngine(st, dedup.Config{
+		AccountSourceIDs: []int64{f.Source.ID},
+		Account:          "test",
+	}, nil)
+	report, err := eng.Scan(t.Context())
+	require.NoError(err, "Scan")
+	require.Equal(1, report.DuplicateGroups, "groups")
+	survivor := report.Groups[0].Messages[report.Groups[0].Survivor]
+	assert.Equal(t, idLarger, survivor.ID, "survivor (larger payload)")
+}
+
+func TestEngine_SurvivorTiebreakerRawMIME(t *testing.T) {
+	require := require.New(t)
+	f := storetest.New(t)
+	st := f.Store
+
+	idNoRaw := addMessage(t, st, f.Source, "no-raw", "rfc-raw-tie", false)
+	idHasRaw := addMessage(t, st, f.Source, "has-raw", "rfc-raw-tie", false)
+	require.NoError(st.UpsertMessageRaw(idHasRaw,
+		[]byte("Message-ID: <rfc-raw-tie>\r\nSubject: test\r\n\r\nBody")),
+		"UpsertMessageRaw",
+	)
+
+	eng := dedup.NewEngine(st, dedup.Config{
+		AccountSourceIDs: []int64{f.Source.ID},
+		Account:          "test",
+	}, nil)
+	report, err := eng.Scan(t.Context())
+	require.NoError(err, "Scan")
+	require.Equal(1, report.DuplicateGroups, "groups")
+	survivor := report.Groups[0].Messages[report.Groups[0].Survivor]
+	assert.Equal(t, idHasRaw, survivor.ID, "survivor (has raw)")
+	_ = idNoRaw
+}
+
+func TestEngine_SurvivorTiebreakerMoreLabels(t *testing.T) {
+	f := storetest.New(t)
+	st := f.Store
+
+	idFew := addMessage(t, st, f.Source, "few", "rfc-label-tie", false)
+	idMany := addMessage(t, st, f.Source, "many", "rfc-label-tie", false)
+
+	lid1, _ := st.EnsureLabel(t.Context(), f.Source.ID, "L1", "Label1", "user")
+	lid2, _ := st.EnsureLabel(t.Context(), f.Source.ID, "L2", "Label2", "user")
+	lid3, _ := st.EnsureLabel(t.Context(), f.Source.ID, "L3", "Label3", "user")
+	_ = st.LinkMessageLabel(t.Context(), idFew, lid1)
+	_ = st.LinkMessageLabel(t.Context(), idMany, lid1)
+	_ = st.LinkMessageLabel(t.Context(), idMany, lid2)
+	_ = st.LinkMessageLabel(t.Context(), idMany, lid3)
+
+	eng := dedup.NewEngine(st, dedup.Config{
+		AccountSourceIDs: []int64{f.Source.ID},
+		Account:          "test",
+	}, nil)
+	report, err := eng.Scan(t.Context())
+	require.NoError(t, err, "Scan")
+	require.Equal(t, 1, report.DuplicateGroups, "groups")
+	survivor := report.Groups[0].Messages[report.Groups[0].Survivor]
+	assert.Equal(t, idMany, survivor.ID, "survivor (more labels)")
+}
+
+func TestEngine_HistoricalGmailThreadKeepsLabelTiebreaker(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	f := storetest.New(t)
+	older := addMessage(t, f.Store, f.Source, "older", "same@example.test", false)
+	newer := addMessage(t, f.Store, f.Source, "newer", "same@example.test", false)
+	// Both copies have provider conversation IDs. Only the newer sync wrote
+	// the redundant metadata marker introduced with metadata scoring.
+	require.NoError(f.Store.SetMessageMetadata(newer,
+		sql.NullString{String: `{"gmail_thread_id":"thread-newer"}`, Valid: true}))
+	linkLabel(t, f.Store, f.Source.ID, newer, "one", "One", "user")
+	for _, label := range []string{"one", "two", "three", "four", "five"} {
+		linkLabel(t, f.Store, f.Source.ID, older, label, label, "user")
+	}
+	engine := dedup.NewEngine(f.Store, dedup.Config{AccountSourceIDs: []int64{f.Source.ID}}, nil)
+	report, err := engine.Scan(t.Context())
+	require.NoError(err)
+	require.Len(report.Groups, 1)
+	group := report.Groups[0]
+	assert.Equal(t, older, group.Messages[group.Survivor].ID)
+}
+
+func TestEngine_SurvivorTiebreakerLowerID(t *testing.T) {
+	f := storetest.New(t)
+	st := f.Store
+
+	idFirst := addMessage(t, st, f.Source, "first", "rfc-id-tie", false)
+	_ = addMessage(t, st, f.Source, "second", "rfc-id-tie", false)
+
+	eng := dedup.NewEngine(st, dedup.Config{
+		AccountSourceIDs: []int64{f.Source.ID},
+		Account:          "test",
+	}, nil)
+	report, err := eng.Scan(t.Context())
+	require.NoError(t, err, "Scan")
+	require.Equal(t, 1, report.DuplicateGroups, "groups")
+	survivor := report.Groups[0].Messages[report.Groups[0].Survivor]
+	assert.Equal(t, idFirst, survivor.ID, "survivor (lower ID)")
 }
 
 // addMessageWithFrom is like addMessage but also sets FromEmail via the
@@ -574,10 +1246,12 @@ func addMessageWithFrom(
 	srcMsgID, rfc822ID, fromEmail string,
 ) int64 {
 	t.Helper()
+	require := require.New(t)
 	convID, err := st.EnsureConversation(
+		t.Context(),
 		source.ID, "thread-"+srcMsgID, "Subject",
 	)
-	require.NoError(t, err, "EnsureConversation")
+	require.NoError(err, "EnsureConversation")
 	id, err := st.UpsertMessage(&store.Message{
 		ConversationID:  convID,
 		SourceID:        source.ID,
@@ -589,12 +1263,11 @@ func addMessageWithFrom(
 		IsFromMe:     false, // no is_from_me so MatchedIdentity is the deciding signal
 		SizeEstimate: 1000,
 	})
-	require.NoError(t, err, "UpsertMessage")
+	require.NoError(err, "UpsertMessage")
 	if fromEmail != "" {
 		pid, pErr := st.EnsureParticipant(fromEmail, "", "")
-		require.NoError(t, pErr, "EnsureParticipant")
-		require.NoError(t,
-			st.ReplaceMessageRecipients(id, "from", []int64{pid}, []string{""}),
+		require.NoError(pErr, "EnsureParticipant")
+		require.NoError(st.ReplaceMessageRecipients(id, "from", []int64{pid}, []string{""}),
 			"ReplaceMessageRecipients",
 		)
 	}
@@ -637,7 +1310,7 @@ func TestEngine_PerSourceIdentity(t *testing.T) {
 		IdentityAddressesBySource: identities,
 	}, nil)
 
-	report, err := eng.Scan(context.Background())
+	report, err := eng.Scan(t.Context())
 	require.NoError(err, "Scan")
 	require.Equal(1, report.DuplicateGroups, "groups")
 
@@ -696,7 +1369,7 @@ func TestEngine_AliasOnlyAfterDiscoveryConfirmation(t *testing.T) {
 			Account:                   source.Identifier,
 			IdentityAddressesBySource: identityAddresses,
 		}, nil)
-		report, err := engine.Scan(context.Background())
+		report, err := engine.Scan(t.Context())
 		require.NoError(err, "Scan")
 		require.Len(report.Groups, 1, "duplicate groups")
 		for _, message := range report.Groups[0].Messages {
@@ -721,4 +1394,475 @@ func TestEngine_AliasOnlyAfterDiscoveryConfirmation(t *testing.T) {
 
 	after := plan(identityAddresses)
 	assert.True(after.MatchedIdentity, "confirmed alias counts as sender identity")
+}
+
+func TestEngine_ScanPlansRFC822BackfillWithoutWriting(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := storetest.New(t)
+	messageID := addMessage(t, f.Store, f.Source, "missing-rfc822", "", false)
+	require.NoError(f.Store.UpsertMessageRaw(messageID,
+		[]byte("Message-ID: <derived@example.test>\r\nSubject: Planned\r\n\r\nBody")))
+
+	engine := dedup.NewEngine(f.Store, dedup.Config{
+		AccountSourceIDs: []int64{f.Source.ID},
+		Account:          f.Source.Identifier,
+	}, nil)
+	report, err := engine.Scan(t.Context())
+	require.NoError(err)
+
+	assert.Equal(int64(1), report.BackfillCandidates)
+	assert.Equal(int64(0), report.BackfillFailed)
+	assert.Equal(int64(1), report.RFC822IDsReady)
+	assert.Equal(int64(1), report.PendingRFC822IDBackfill())
+	assert.NotEmpty(report.BackfillPlanDigest)
+	assert.Equal(0, report.DuplicateGroups)
+
+	var storedID sql.NullString
+	err = f.Store.DB().QueryRowContext(
+		t.Context(),
+		f.Store.Rebind("SELECT rfc822_message_id FROM messages WHERE id = ?"),
+		messageID,
+	).Scan(&storedID)
+	require.NoError(err)
+	assert.False(storedID.Valid, "Scan must not persist the planned derivation")
+}
+
+func TestEngine_ScanMalformedOnlyBackfillDoesNotExposePendingWork(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := storetest.New(t)
+	messageID := addMessage(t, f.Store, f.Source, "malformed-rfc822", "", false)
+	require.NoError(f.Store.UpsertMessageRaw(messageID,
+		[]byte("Subject: Missing Message-ID\r\n\r\nBody")))
+
+	engine := dedup.NewEngine(f.Store, dedup.Config{
+		AccountSourceIDs: []int64{f.Source.ID},
+		Account:          f.Source.Identifier,
+	}, nil)
+	report, err := engine.Scan(t.Context())
+	require.NoError(err)
+
+	assert.Equal(int64(1), report.BackfillCandidates)
+	assert.Equal(int64(1), report.BackfillFailed)
+	assert.Equal(int64(0), report.RFC822IDsReady)
+	assert.Equal(int64(0), report.PendingRFC822IDBackfill())
+	assert.Equal(0, report.DuplicateGroups)
+}
+
+func TestEngine_ScanRejectsLegacyNormalizedMalformedMessageID(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := storetest.New(t)
+	const storedID = "legacy-normalized@example.test"
+	validID := addMessage(t, f.Store, f.Source, "valid-header", storedID, false)
+	legacyID := addMessage(t, f.Store, f.Source, "legacy-header", storedID, false)
+	require.NoError(f.Store.UpsertMessageRaw(validID,
+		[]byte("Message-ID: <"+storedID+">\r\n\r\nValid")))
+	require.NoError(f.Store.UpsertMessageRaw(legacyID,
+		[]byte("Message-ID: <<"+storedID+">>\r\n\r\nMalformed")))
+
+	engine := dedup.NewEngine(f.Store, dedup.Config{
+		AccountSourceIDs: []int64{f.Source.ID},
+		Account:          f.Source.Identifier,
+	}, nil)
+	report, err := engine.Scan(t.Context())
+	require.NoError(err)
+
+	assert.Zero(report.DuplicateGroups)
+	assert.Zero(report.DuplicateMessages)
+}
+
+func TestEngine_ScanRequiresAvailableRawMIMEToConfirmStoredMessageID(t *testing.T) {
+	tests := []struct {
+		name       string
+		raw        []byte
+		parseFails bool
+		wantGroups int
+	}{
+		{
+			name: "missing Message-ID header",
+			raw:  []byte("Subject: no message ID\r\n\r\nBody"),
+		},
+		{
+			name: "recovered Message-ID differs",
+			raw: []byte("Message-ID: <different@example.test>\r\n" +
+				"Content-Type: multipart mixed; boundary=outer\r\n\r\n--outer--\r\n"),
+			parseFails: true,
+		},
+		{
+			name: "recovered Message-ID matches",
+			raw: []byte("Message-ID: <stored@example.test>\r\n" +
+				"Content-Type: multipart mixed; boundary=outer\r\n\r\n--outer--\r\n"),
+			parseFails: true,
+			wantGroups: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+			f := storetest.New(t)
+			const storedID = "stored@example.test"
+			firstID := addMessage(t, f.Store, f.Source, "first", storedID, false)
+			secondID := addMessage(t, f.Store, f.Source, "second", storedID, false)
+			require.NoError(f.Store.UpsertMessageRaw(firstID,
+				[]byte("Message-ID: <"+storedID+">\r\n\r\nValid")))
+			require.NoError(f.Store.UpsertMessageRaw(secondID, tt.raw))
+			_, parseErr := msgmime.Parse(tt.raw)
+			if tt.parseFails {
+				require.Error(parseErr)
+			} else {
+				require.NoError(parseErr)
+			}
+
+			engine := dedup.NewEngine(f.Store, dedup.Config{
+				AccountSourceIDs: []int64{f.Source.ID},
+				Account:          f.Source.Identifier,
+			}, nil)
+			report, err := engine.Scan(t.Context())
+			require.NoError(err)
+
+			assert.Len(report.Groups, tt.wantGroups)
+		})
+	}
+}
+
+func TestEngine_ExecuteBackfillsThenMergesWhenActionablePlanIsUnchanged(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := storetest.New(t)
+	winnerID := addMessage(t, f.Store, f.Source, "winner", "stable@example.test", false)
+	loserID := addMessage(t, f.Store, f.Source, "loser", "stable@example.test", false)
+	derivedID := addMessage(t, f.Store, f.Source, "derived", "", false)
+	require.NoError(f.Store.UpsertMessageRaw(derivedID,
+		[]byte("Message-ID: <unrelated@example.test>\r\nSubject: Unrelated\r\n\r\nBody")))
+
+	engine := dedup.NewEngine(f.Store, dedup.Config{
+		AccountSourceIDs: []int64{f.Source.ID},
+		Account:          f.Source.Identifier,
+	}, nil)
+	report, err := engine.Scan(t.Context())
+	require.NoError(err)
+	require.Equal(int64(1), report.PendingRFC822IDBackfill())
+	require.Len(report.Groups, 1)
+
+	summary, err := engine.Execute(t.Context(), report, "unchanged-plan")
+	require.NoError(err)
+	assert.Equal(int64(1), summary.RFC822IDsBackfilled)
+	assert.Equal(1, summary.GroupsMerged)
+	assertSoftDeleted(t, f.Store, winnerID, false)
+	assertSoftDeleted(t, f.Store, loserID, true)
+
+	var storedID sql.NullString
+	err = f.Store.DB().QueryRowContext(
+		t.Context(),
+		f.Store.Rebind("SELECT rfc822_message_id FROM messages WHERE id = ?"),
+		derivedID,
+	).Scan(&storedID)
+	require.NoError(err)
+	assert.Equal(sql.NullString{String: "unrelated@example.test", Valid: true}, storedID)
+}
+
+func TestEngine_ExecuteStopsWhenRFC822BackfillPlanChanged(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := storetest.New(t)
+	winnerID := addMessage(t, f.Store, f.Source, "winner-stale", "stable-stale@example.test", false)
+	loserID := addMessage(t, f.Store, f.Source, "loser-stale", "stable-stale@example.test", false)
+	derivedID := addMessage(t, f.Store, f.Source, "derived-stale", "", false)
+	require.NoError(f.Store.UpsertMessageRaw(derivedID,
+		[]byte("Message-ID: <derived-stale@example.test>\r\n\r\nBody")))
+
+	engine := dedup.NewEngine(f.Store, dedup.Config{
+		AccountSourceIDs: []int64{f.Source.ID},
+		Account:          f.Source.Identifier,
+	}, nil)
+	report, err := engine.Scan(t.Context())
+	require.NoError(err)
+	require.Equal(int64(1), report.PendingRFC822IDBackfill())
+	require.Len(report.Groups, 1)
+
+	_, err = f.Store.DB().ExecContext(t.Context(), f.Store.Rebind(
+		`UPDATE messages SET rfc822_message_id = ? WHERE id = ?`),
+		"claimed@example.test", derivedID)
+	require.NoError(err)
+
+	summary, err := engine.Execute(t.Context(), report, "stale-backfill-plan")
+	require.ErrorIs(err, store.ErrRFC822IDBackfillPlanChanged)
+	assert.Zero(summary.GroupsMerged)
+	assertSoftDeleted(t, f.Store, winnerID, false)
+	assertSoftDeleted(t, f.Store, loserID, false)
+}
+
+func TestEngine_ExecuteAllowsGroupProvenanceChangeWhenDestructivePlanIsUnchanged(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := storetest.New(t)
+	const stableRFC822ID = "z-stable@example.test"
+	stableWinnerID := addMessage(t, f.Store, f.Source, "stable-winner", stableRFC822ID, false)
+	stableLoserID := addMessage(t, f.Store, f.Source, "stable-loser", stableRFC822ID, false)
+	const rfc822ID = "reclassified@example.test"
+	raw := []byte("Message-ID: <" + rfc822ID + ">\r\nSubject: Same\r\n\r\nBody")
+	winnerID := addMessage(t, f.Store, f.Source, "stored-id", rfc822ID, false)
+	loserID := addMessage(t, f.Store, f.Source, "derivable-id", "", false)
+	require.NoError(f.Store.UpsertMessageRaw(winnerID, raw))
+	require.NoError(f.Store.UpsertMessageRaw(loserID, raw))
+
+	engine := dedup.NewEngine(f.Store, dedup.Config{
+		AccountSourceIDs:    []int64{f.Source.ID},
+		Account:             f.Source.Identifier,
+		ContentHashFallback: true,
+	}, nil)
+	report, err := engine.Scan(t.Context())
+	require.NoError(err)
+	require.Equal(int64(1), report.PendingRFC822IDBackfill())
+	require.Len(report.Groups, 2)
+	assert.Equal("message-id", report.Groups[0].KeyType)
+	assert.Equal(stableRFC822ID, report.Groups[0].Key)
+	initialGroup := report.Groups[1]
+	assert.Equal("normalized-hash", initialGroup.KeyType)
+	assert.Equal(winnerID, initialGroup.Messages[initialGroup.Survivor].ID)
+
+	summary, err := engine.Execute(t.Context(), report, "reclassified-plan")
+	require.NoError(err)
+	assert.Equal(int64(1), summary.RFC822IDsBackfilled)
+	assert.Equal(2, summary.GroupsMerged)
+	assertSoftDeleted(t, f.Store, stableWinnerID, false)
+	assertSoftDeleted(t, f.Store, stableLoserID, true)
+	assertSoftDeleted(t, f.Store, winnerID, false)
+	assertSoftDeleted(t, f.Store, loserID, true)
+}
+
+func TestEngine_ExecuteStopsBeforeMergeWhenBackfillRevealsDuplicate(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := storetest.New(t)
+	const rfc822ID = "revealed@example.test"
+	raw := []byte("Message-ID: <" + rfc822ID + ">\r\nSubject: Same\r\n\r\nBody")
+	winnerID := addMessage(t, f.Store, f.Source, "persisted", "<"+rfc822ID+">", false)
+	loserID := addMessage(t, f.Store, f.Source, "derivable", "", false)
+	require.NoError(f.Store.UpsertMessageRaw(winnerID, raw))
+	require.NoError(f.Store.UpsertMessageRaw(loserID, raw))
+
+	deletionsDir := filepath.Join(t.TempDir(), "deletions")
+	engine := dedup.NewEngine(f.Store, dedup.Config{
+		AccountSourceIDs:           []int64{f.Source.ID},
+		Account:                    f.Source.Identifier,
+		DeleteDupsFromSourceServer: true,
+		DeletionsDir:               deletionsDir,
+	}, nil)
+	report, err := engine.Scan(t.Context())
+	require.NoError(err)
+	require.Equal(int64(1), report.PendingRFC822IDBackfill())
+	require.Empty(report.Groups)
+
+	summary, err := engine.Execute(t.Context(), report, "changed-plan")
+	require.Error(err)
+	require.ErrorIs(err, dedup.ErrPlanChangedAfterRFC822Backfill)
+	assert.Equal(int64(1), summary.RFC822IDsBackfilled)
+	assert.Equal(0, summary.GroupsMerged)
+	assertSoftDeleted(t, f.Store, winnerID, false)
+	assertSoftDeleted(t, f.Store, loserID, false)
+
+	var batched int
+	err = f.Store.DB().QueryRowContext(
+		t.Context(),
+		"SELECT COUNT(*) FROM messages WHERE delete_batch_id IS NOT NULL",
+	).Scan(&batched)
+	require.NoError(err)
+	assert.Equal(0, batched)
+
+	mgr, err := deletion.NewManager(deletionsDir)
+	require.NoError(err)
+	pending, err := mgr.ListPending()
+	require.NoError(err)
+	assert.Empty(pending)
+
+	refreshed, err := engine.Scan(t.Context())
+	require.NoError(err)
+	require.Len(refreshed.Groups, 1)
+	group := refreshed.Groups[0]
+	assert.Equal("message-id", group.KeyType)
+	assert.Equal(rfc822ID, group.Key)
+	assert.Equal(winnerID, group.Messages[group.Survivor].ID)
+	var loserIDs []int64
+	for i, message := range group.Messages {
+		if i != group.Survivor {
+			loserIDs = append(loserIDs, message.ID)
+		}
+	}
+	assert.Equal([]int64{loserID}, loserIDs)
+}
+
+// scanStartCounter is a concurrency-safe slog.Handler that counts how many
+// times the engine logged a scan start. Scan logs exactly one "dedup scan
+// start" per invocation, so the count observes how many full scans ran
+// without the test having to wrap the store.
+type scanStartCounter struct {
+	mu    sync.Mutex
+	count int
+}
+
+func (h *scanStartCounter) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *scanStartCounter) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == "dedup scan start" {
+		h.mu.Lock()
+		h.count++
+		h.mu.Unlock()
+	}
+	return nil
+}
+
+func (h *scanStartCounter) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+func (h *scanStartCounter) WithGroup(string) slog.Handler { return h }
+
+func (h *scanStartCounter) scans() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.count
+}
+
+// TestEngine_ExecuteSkipsRescanWhenNoBackfillWasPlanned pins the fix for the
+// review finding that Execute always ran a second full Scan after
+// ApplyRFC822IDBackfill, even when the confirmed plan contained no RFC822
+// Message-ID derivation items. Even when failed candidates were inspected,
+// no items means the backfill commits nothing, so the confirmed report still
+// describes the database and the rescan is pure overhead. The stale-plan
+// safety check itself stays exercised, on the derivation path, by
+// TestEngine_ExecuteBackfillsThenMergesWhenActionablePlanIsUnchanged and
+// TestEngine_ExecuteStopsBeforeMergeWhenBackfillRevealsDuplicate.
+func TestEngine_ExecuteSkipsRescanWhenNoBackfillWasPlanned(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := storetest.New(t)
+	winnerID := addMessage(t, f.Store, f.Source, "winner", "skip-rescan@example.test", false)
+	loserID := addMessage(t, f.Store, f.Source, "loser", "skip-rescan@example.test", false)
+	malformedID := addMessage(t, f.Store, f.Source, "malformed-no-message-id", "", false)
+	require.NoError(f.Store.UpsertMessageRaw(malformedID,
+		[]byte("Subject: Missing Message-ID\r\n\r\nBody")))
+
+	scans := &scanStartCounter{}
+	engine := dedup.NewEngine(f.Store, dedup.Config{
+		AccountSourceIDs: []int64{f.Source.ID},
+		Account:          f.Source.Identifier,
+	}, slog.New(scans))
+
+	report, err := engine.Scan(t.Context())
+	require.NoError(err, "Scan")
+	require.Len(report.Groups, 1, "duplicate groups")
+	require.Equal(int64(1), report.BackfillCandidates,
+		"fixture must include a failed candidate but no applicable item")
+	require.Equal(int64(1), report.BackfillFailed,
+		"fixture must include a failed candidate but no applicable item")
+	require.Equal(int64(0), report.PendingRFC822IDBackfill(),
+		"fixture must plan no RFC822 derivation")
+
+	require.Equal(1, scans.scans(), "the explicit Scan must be the only initial scan")
+	summary, err := engine.Execute(t.Context(), report, "skip-rescan")
+	require.NoError(err, "Execute")
+
+	assert.Equal(1, scans.scans(),
+		"Execute must not run a second full scan when no derivation was planned")
+	assert.Equal(int64(0), summary.RFC822IDsBackfilled, "RFC822IDsBackfilled")
+	assert.Equal(1, summary.GroupsMerged, "GroupsMerged")
+	assertSoftDeleted(t, f.Store, winnerID, false)
+	assertSoftDeleted(t, f.Store, loserID, true)
+}
+
+func TestEngine_FormatReportShowsBackfillCandidatesReadyAndFailures(t *testing.T) {
+	assert := assert.New(t)
+	f := storetest.New(t)
+	engine := dedup.NewEngine(f.Store, dedup.Config{
+		AccountSourceIDs: []int64{f.Source.ID},
+	}, nil)
+
+	report := &dedup.Report{
+		RFC822IDsReady:     2,
+		BackfillCandidates: 3,
+		BackfillFailed:     1,
+	}
+	formatted := engine.FormatReport(report)
+	assert.Contains(formatted,
+		"3 messages with missing RFC822 Message-ID were inspected.")
+	assert.Contains(formatted,
+		"2 RFC822 Message-ID values are ready to be derived from stored MIME after confirmation.")
+	assert.Contains(formatted,
+		"1 message could not provide a usable Message-ID and will be skipped.")
+	assert.NotContains(formatted, "Backfilled")
+
+	malformedOnly := engine.FormatReport(&dedup.Report{
+		BackfillCandidates: 1,
+		BackfillFailed:     1,
+	})
+	assert.Contains(malformedOnly,
+		"1 message with missing RFC822 Message-ID was inspected.")
+	assert.Contains(malformedOnly,
+		"1 message could not provide a usable Message-ID and will be skipped.")
+	assert.NotContains(malformedOnly, "ready to be derived")
+}
+
+func TestEngine_PlanChangedErrorReportsCommittedDerivationAndNoBatch(t *testing.T) {
+	require := require.New(t)
+	f := storetest.New(t)
+	const rfc822ID = "error-detail@example.test"
+	raw := []byte("Message-ID: <" + rfc822ID + ">\r\nSubject: Same\r\n\r\nBody")
+	persistedID := addMessage(t, f.Store, f.Source, "persisted-error", rfc822ID, false)
+	derivedID := addMessage(t, f.Store, f.Source, "derived-error", "", false)
+	require.NoError(f.Store.UpsertMessageRaw(persistedID, raw))
+	require.NoError(f.Store.UpsertMessageRaw(derivedID, raw))
+
+	engine := dedup.NewEngine(f.Store, dedup.Config{
+		AccountSourceIDs:           []int64{f.Source.ID},
+		Account:                    f.Source.Identifier,
+		DeleteDupsFromSourceServer: true,
+		DeletionsDir:               filepath.Join(t.TempDir(), "deletions"),
+	}, nil)
+	report, err := engine.Scan(t.Context())
+	require.NoError(err)
+
+	_, err = engine.Execute(t.Context(), report, "error-detail")
+	require.Error(err)
+	require.ErrorIs(err, dedup.ErrPlanChangedAfterRFC822Backfill)
+	require.ErrorContains(err, "1 RFC822 Message-ID derivation was committed")
+	require.ErrorContains(err,
+		"no duplicate messages were hidden and no dedup batch was created; rerun deduplicate to review the updated plan")
+}
+
+// Metadata quality must choose the richer copy before labels in both passes.
+func TestEngine_MetadataQualityBeforeLabels(t *testing.T) {
+	t.Parallel()
+	for _, contentHash := range []bool{false, true} {
+		t.Run(fmt.Sprintf("content_hash_%t", contentHash), func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			f := storetest.New(t)
+			older := addMessage(t, f.Store, f.Source, "older", "quality@example.test", false)
+			richer := addMessage(t, f.Store, f.Source, "richer", "quality@example.test", false)
+			// The older copy has only a fallback conversation key; the richer
+			// copy preserves a provider thread and an archived reply header.
+			_, err := f.Store.DB().ExecContext(t.Context(), f.Store.Rebind(`UPDATE conversations
+				SET source_conversation_id = 'older'
+				WHERE id = (SELECT conversation_id FROM messages WHERE id = ?)`), older)
+			require.NoError(err)
+			linkLabel(t, f.Store, f.Source.ID, older, "extra", "Extra", "user")
+			require.NoError(f.Store.RecordEmailHeadersContext(t.Context(), f.Source.ID, richer, "", "parent@example.test"))
+			if contentHash {
+				setRFC822MessageID(t, f.Store, older, "")
+				setRFC822MessageID(t, f.Store, richer, "")
+				raw := []byte("Subject: Quality\r\n\r\nIdentical body")
+				require.NoError(f.Store.UpsertMessageRaw(older, raw))
+				require.NoError(f.Store.UpsertMessageRaw(richer, raw))
+			}
+			engine := dedup.NewEngine(f.Store, dedup.Config{AccountSourceIDs: []int64{f.Source.ID}, ContentHashFallback: contentHash}, nil)
+			report, err := engine.Scan(t.Context())
+			require.NoError(err)
+			require.Len(report.Groups, 1)
+			group := report.Groups[0]
+			assert.Equal(t, richer, group.Messages[group.Survivor].ID)
+		})
+	}
 }

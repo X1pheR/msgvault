@@ -6,8 +6,26 @@ import (
 	"context"
 	"errors"
 
+	"go.kenn.io/msgvault/internal/config"
+	"go.kenn.io/msgvault/internal/scheduler"
 	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/vector"
+	"go.kenn.io/msgvault/internal/vector/visual"
 )
+
+func newConvergenceChecker(
+	vector.Config, *store.Store, vector.Backend, vector.SemanticPersonEmbeddingGate,
+) (scheduler.ConvergenceChecker, error) {
+	return nil, errVectorBuildUnsupported("")
+}
+
+func convergenceError(vector.GenerationID, scheduler.ConvergenceResult) error {
+	return errVectorBuildUnsupported("")
+}
+
+func manualConvergenceError(vector.GenerationID, scheduler.ConvergenceResult) error {
+	return errVectorBuildUnsupported("")
+}
 
 // errVectorBuildUnsupported reports that vector search is enabled in
 // config but this binary was built without the vector backend needed for
@@ -30,8 +48,19 @@ func errVectorBuildUnsupported(mainPath string) error {
 // (nil, nil) when vector search is disabled, and a descriptive error
 // when the user enabled vector search in config but built the binary
 // without -tags sqlite_vec.
-func setupVectorFeatures(_ context.Context, _ *store.Store, mainPath string, _ bool) (*vectorFeatures, error) {
-	if !cfg.Vector.Enabled {
+func setupVectorFeatures(ctx context.Context, _ *store.Store, mainPath string, _ bool, _ ...visual.StreamOpener) (*vectorFeatures, error) {
+	state := invocationFromContext(ctx)
+	if state == nil {
+		return nil, errors.New("configuration is unavailable")
+	}
+	return setupVectorFeaturesWithConfig(mainPath, state.cfg)
+}
+
+func setupVectorFeaturesWithConfig(mainPath string, cfg *config.Config) (*vectorFeatures, error) {
+	if cfg == nil {
+		return nil, errors.New("configuration is unavailable")
+	}
+	if !cfg.Vector.AnyLaneEnabled() {
 		return nil, nil //nolint:nilnil // vector disabled: callers nil-check vf; (nil, nil) means "no features, no error"
 	}
 	return nil, errVectorBuildUnsupported(mainPath)
@@ -41,8 +70,11 @@ func setupVectorFeatures(_ context.Context, _ *store.Store, mainPath string, _ b
 // It mirrors setupVectorFeatures's enabled/disabled gate without the
 // backend construction, since the stub build never has a backend to
 // build.
-func precheckVectorFeatures(mainPath string) error {
-	if !cfg.Vector.Enabled {
+func precheckVectorFeatures(mainPath string, cfg *config.Config) error {
+	if cfg == nil {
+		return errors.New("configuration is unavailable")
+	}
+	if !cfg.Vector.AnyLaneEnabled() {
 		return nil
 	}
 	return errVectorBuildUnsupported(mainPath)

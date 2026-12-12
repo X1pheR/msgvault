@@ -1,3 +1,7 @@
+import './styles/layers.css';
+import '@kenn-io/kit-ui/theme.css';
+import '@kenn-io/kit-ui/themes.css';
+import '../palette.css';
 import './app.css';
 import { mount } from 'svelte';
 import App from './App.svelte';

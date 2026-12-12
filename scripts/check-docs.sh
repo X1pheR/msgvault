@@ -48,6 +48,7 @@ if [[ -z "$python_bin" ]]; then
   fi
 fi
 "$python_bin" docs/scripts/check_markdown_sources.py
+"$python_bin" -m unittest discover -s docs/scripts -p test_changelog.py
 
 if ! command -v rg >/dev/null 2>&1; then
   printf 'rg not found; cannot validate docs media references\n' >&2
@@ -63,6 +64,7 @@ public_doc_globs=(
   --glob '!docs/assets/**'
   --glob '!docs/site/**'
   --glob '!docs/zensical-public-docs.*/**'
+  --glob '!docs/vercel-build.sh'
 )
 
 root_media_refs="$(
@@ -94,7 +96,7 @@ fi
 
 (
   cd docs
-  uv run --frozen bash ./zensical-docs.sh build
+  uv run --frozen bash ./vercel-build.sh
   uv run --frozen python scripts/check_built_site.py
   uv run --frozen python scripts/selftest_check_built_site.py
   uv run --frozen python scripts/check_vercel_redirects.py

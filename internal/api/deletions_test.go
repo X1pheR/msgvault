@@ -102,7 +102,7 @@ func newDeletionTestServer(t *testing.T, st MessageStore, engine query.Engine) *
 
 func postDeletions(t *testing.T, srv *Server, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/deletions", bytes.NewBufferString(body))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/deletions", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
@@ -110,17 +110,20 @@ func postDeletions(t *testing.T, srv *Server, body string) *httptest.ResponseRec
 }
 
 func TestStageDeletionLegacyFilterIsDryRunOnly(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
 	st := &deletionMockStore{}
 	var gotFilter query.MessageFilter
 	engine := &querytest.MockEngine{
-		GetGmailIDsByFilterFunc: func(_ context.Context, f query.MessageFilter) ([]string, error) {
+		GetDeletionTargetsByFilterFunc: func(_ context.Context, f query.MessageFilter) ([]query.DeletionTarget, error) {
 			gotFilter = f
-			return []string{"gm-1", "gm-2"}, nil
+			return []query.DeletionTarget{
+				{MessageID: 1, SourceID: 7, SourceType: "gmail", SourceIdentifier: "user@example.com", SourceMessageID: "gm-1"},
+				{MessageID: 2, SourceID: 7, SourceType: "gmail", SourceIdentifier: "user@example.com", SourceMessageID: "gm-2"},
+			}, nil
 		},
-		GmailAccounts: []string{"user@example.com"},
 	}
 	srv := newDeletionTestServer(t, st, engine)
 
@@ -149,17 +152,48 @@ func TestStageDeletionLegacyFilterIsDryRunOnly(t *testing.T) {
 	assert.Contains(mutation.Body.String(), "preflight_required")
 }
 
+func TestStageDeletionListIDFilterIsForwardedAndRecorded(t *testing.T) {
+	t.Parallel()
+	requirements := require.New(t)
+	assertions := assert.New(t)
+
+	st := &deletionMockStore{}
+	var gotFilter query.MessageFilter
+	engine := &querytest.MockEngine{
+		GetDeletionTargetsByFilterFunc: func(_ context.Context, f query.MessageFilter) ([]query.DeletionTarget, error) {
+			gotFilter = f
+			return []query.DeletionTarget{{
+				MessageID: 1, SourceID: 7, SourceType: "gmail",
+				SourceIdentifier: "user@example.com", SourceMessageID: "gm-1",
+			}}, nil
+		},
+	}
+	srv := newDeletionTestServer(t, st, engine)
+
+	w := postDeletions(t, srv, `{"filter":{"list_id":"announce.example.test"},"dry_run":true}`)
+
+	requirements.Equal(http.StatusOK, w.Code, w.Body.String())
+	assertions.Equal("announce.example.test", gotFilter.ListID)
+	assertions.Equal(
+		[]string{"announce.example.test"},
+		manifestFiltersFromRequest(&StageDeletionFilter{ListID: "announce.example.test"}).ListIDs,
+	)
+}
+
 func TestStageDeletionLegacyExplicitMessageIDsRemainCompatible(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
 	st := &deletionMockStore{}
 	engine := &querytest.MockEngine{
-		GetGmailIDsByMessageIDsFunc: func(_ context.Context, ids []int64) ([]string, error) {
+		GetDeletionTargetsByMessageIDsFunc: func(_ context.Context, ids []int64) ([]query.DeletionTarget, error) {
 			assert.Equal([]int64{7, 8}, ids)
-			return []string{"gm-2", "gm-3"}, nil
+			return []query.DeletionTarget{
+				{MessageID: 7, SourceID: 9, SourceType: "gmail", SourceIdentifier: "user@example.com", SourceMessageID: "gm-2"},
+				{MessageID: 8, SourceID: 9, SourceType: "gmail", SourceIdentifier: "user@example.com", SourceMessageID: "gm-3"},
+			}, nil
 		},
-		GmailAccounts: []string{"user@example.com"},
 	}
 	srv := newDeletionTestServer(t, st, engine)
 
@@ -175,6 +209,7 @@ func TestStageDeletionLegacyExplicitMessageIDsRemainCompatible(t *testing.T) {
 }
 
 func TestStageDeletionLegacyFilterCannotPiggybackOnExplicitMessageIDs(t *testing.T) {
+	t.Parallel()
 	st := &deletionMockStore{}
 	srv := newDeletionTestServer(t, st, &querytest.MockEngine{})
 
@@ -186,15 +221,14 @@ func TestStageDeletionLegacyFilterCannotPiggybackOnExplicitMessageIDs(t *testing
 }
 
 func TestStageDeletionRejectsMultiAccountSelection(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 
 	st := &deletionMockStore{}
-	var gotGmailIDs []string
 	engine := &querytest.MockEngine{
-		GmailIDs: []string{"gm-1", "gm-2"},
-		GetAccountsByGmailIDsFunc: func(_ context.Context, gmailIDs []string) ([]string, error) {
-			gotGmailIDs = gmailIDs
-			return []string{"a@example.com", "b@example.com"}, nil
+		DeletionTargets: []query.DeletionTarget{
+			{MessageID: 1, SourceID: 10, SourceType: "gmail", SourceIdentifier: "a@example.invalid", SourceMessageID: "gm-1"},
+			{MessageID: 2, SourceID: 20, SourceType: "gmail", SourceIdentifier: "b@example.invalid", SourceMessageID: "gm-2"},
 		},
 	}
 	srv := newDeletionTestServer(t, st, engine)
@@ -205,13 +239,13 @@ func TestStageDeletionRejectsMultiAccountSelection(t *testing.T) {
 		w := postDeletions(t, srv, body)
 		assert.Equal(http.StatusBadRequest, w.Code, "body %s -> status", body)
 		assert.Contains(w.Body.String(), "multi_account_selection", "body %s -> error code", body)
-		assert.Contains(w.Body.String(), "a@example.com, b@example.com", "body %s -> accounts listed", body)
+		assert.Contains(w.Body.String(), "multiple sources", "body %s -> guidance", body)
 	}
-	assert.Equal([]string{"gm-1", "gm-2"}, gotGmailIDs, "resolution queried with staged IDs")
 	assert.Empty(st.saved, "nothing staged across accounts")
 }
 
 func TestStageDeletionDryRun(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -220,7 +254,10 @@ func TestStageDeletionDryRun(t *testing.T) {
 	for i := range ids {
 		ids[i] = "gm-" + string(rune('a'+i))
 	}
-	engine := &querytest.MockEngine{GmailIDs: ids, GmailAccounts: []string{"user@example.com"}}
+	engine := &querytest.MockEngine{
+		GmailIDs: ids,
+		Accounts: []query.AccountInfo{{ID: 1, SourceType: "gmail", Identifier: "user@example.com"}},
+	}
 	srv := newDeletionTestServer(t, st, engine)
 
 	w := postDeletions(t, srv, `{"filter": {"domain": "example.com"}, "dry_run": true}`)
@@ -231,12 +268,15 @@ func TestStageDeletionDryRun(t *testing.T) {
 	assert.True(resp.DryRun)
 	assert.Equal(25, resp.MessageCount)
 	assert.Equal("user@example.com", resp.Account, "dry run reports the account")
+	require.NotNil(resp.Source)
+	assert.Equal(deletion.SourceReference{ID: 1, Type: "gmail", Identifier: "user@example.com"}, *resp.Source)
 	assert.Len(resp.SampleGmailIDs, 10, "sample capped at 10")
 	assert.Empty(resp.ID, "dry run stages nothing")
 	assert.Empty(st.saved, "dry run writes nothing")
 }
 
 func TestStageDeletionSelectionRequiresAndConsumesExactPreflightAuthority(t *testing.T) {
+	t.Parallel()
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	engine := newExploreDuckDBFixture(t)
@@ -283,6 +323,7 @@ func TestStageDeletionSelectionRequiresAndConsumesExactPreflightAuthority(t *tes
 }
 
 func TestStageDeletionReplaysResolvedIdentityFilterOnceAfterPreflight(t *testing.T) {
+	t.Parallel()
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	fixture := newExploreIdentityAPIFixture(t)
@@ -347,6 +388,7 @@ func preflightDeletionSelection(t *testing.T, srv *Server) (selection, token str
 }
 
 func TestStageDeletionPersistFailureLeavesTokenRetryable(t *testing.T) {
+	t.Parallel()
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	engine := newExploreDuckDBFixture(t)
@@ -376,6 +418,7 @@ func TestStageDeletionPersistFailureLeavesTokenRetryable(t *testing.T) {
 }
 
 func TestStageDeletionConcurrentDoubleSubmitStagesExactlyOnce(t *testing.T) {
+	t.Parallel()
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	engine := newExploreDuckDBFixture(t)
@@ -402,7 +445,138 @@ func TestStageDeletionConcurrentDoubleSubmitStagesExactlyOnce(t *testing.T) {
 	assertions.Equal([]string{"m2"}, st.saved[0].GmailIDs)
 }
 
+// mixedDeletabilityFixtureMessages puts a live Gmail email, a calendar event,
+// and a legacy blank-typed Gmail email in one source, so a selection over the
+// source matches three items of which two can be deleted.
+const mixedDeletabilityFixtureMessages = `(1::BIGINT, 1::BIGINT, 'm1', 101::BIGINT, 'Receipt', 'alpha', TIMESTAMP '2026-07-18 10:00:00', 100::BIGINT, true, 1::INTEGER, NULL::TIMESTAMP, NULL::BIGINT, NULL::BIGINT, 'email', NULL::VARCHAR, false, 2026, 7),
+	(2::BIGINT, 1::BIGINT, 'm2', 102::BIGINT, 'Standup', 'beta', TIMESTAMP '2026-07-18 11:00:00', 200::BIGINT, true, 1::INTEGER, NULL::TIMESTAMP, NULL::BIGINT, NULL::BIGINT, 'calendar_event', NULL::VARCHAR, false, 2026, 7),
+	(3::BIGINT, 1::BIGINT, 'm3', 103::BIGINT, 'Old receipt', 'gamma', TIMESTAMP '2026-07-18 09:00:00', 300::BIGINT, false, 0::INTEGER, NULL::TIMESTAMP, NULL::BIGINT, NULL::BIGINT, '', NULL::VARCHAR, false, 2026, 7)`
+
+// TestStageDeletionStagesDeletableSubsetOfMixedSelection is the issue #768
+// reproduction: a search that also matches items no source can delete used to
+// reject the whole selection, dry run included. It must stage the deletable
+// subset instead and report what it left out, with the legacy blank-typed
+// Gmail row counted as email.
+func TestStageDeletionStagesDeletableSubsetOfMixedSelection(t *testing.T) {
+	t.Parallel()
+	requirements := require.New(t)
+	assertions := assert.New(t)
+	engine, _ := newExploreDuckDBFixtureWithMessages(t, mixedDeletabilityFixtureMessages, 3)
+	st := &deletionMockStore{}
+	srv := newDeletionTestServer(t, st, engine)
+
+	explore := postExploreJSON(t, srv, "/api/v1/explore", `{"filters":[{"dimension":"source","values":["1"]}]}`)
+	requirements.Equal(http.StatusOK, explore.Code, explore.Body.String())
+	var explored struct {
+		CacheRevision string `json:"cache_revision"`
+	}
+	requirements.NoError(json.Unmarshal(explore.Body.Bytes(), &explored))
+	selection := fmt.Sprintf(
+		`{"mode":"all_matching","predicate":{"filters":[{"dimension":"source","values":["1"]}]},"cache_revision":%q}`,
+		explored.CacheRevision)
+
+	preflight := postExploreJSON(t, srv, "/api/v1/explore/preflight", `{"selection":`+selection+`}`)
+	requirements.Equal(http.StatusOK, preflight.Code, preflight.Body.String())
+	var reviewed ExplorePreflightResponse
+	requirements.NoError(json.Unmarshal(preflight.Body.Bytes(), &reviewed))
+	assertions.Equal(int64(3), reviewed.Count, "all three items match")
+	assertions.Equal(int64(2), reviewed.DeletableCount, "preflight discloses the deletable subset")
+	assertions.NotContains(reviewed.UnavailableActions, ExploreUnavailableAction{
+		Action: "stage_deletion", Reason: "selection_contains_items_that_cannot_be_deleted_from_source",
+	}, "a partly deletable selection can still be staged")
+
+	dryRun := postDeletions(t, srv, fmt.Sprintf(
+		`{"selection":%s,"operation_token":%q,"dry_run":true}`, selection, reviewed.OperationToken))
+	requirements.Equal(http.StatusOK, dryRun.Code, dryRun.Body.String())
+	var preview StageDeletionResponse
+	requirements.NoError(json.Unmarshal(dryRun.Body.Bytes(), &preview))
+	assertions.True(preview.DryRun)
+	assertions.Equal(2, preview.MessageCount, "dry run previews the deletable subset")
+	assertions.Equal(3, preview.MatchedCount)
+	assertions.Equal(1, preview.SkippedCount)
+	assertions.ElementsMatch([]string{"m1", "m3"}, preview.SampleGmailIDs)
+	assertions.Empty(st.saved, "dry run persists nothing")
+
+	stage := postDeletions(t, srv, fmt.Sprintf(
+		`{"selection":%s,"operation_token":%q,"description":"mixed batch"}`, selection, reviewed.OperationToken))
+	requirements.Equal(http.StatusCreated, stage.Code, stage.Body.String())
+	var staged StageDeletionResponse
+	requirements.NoError(json.Unmarshal(stage.Body.Bytes(), &staged))
+	assertions.Equal(2, staged.MessageCount, "staging matches the dry run")
+	assertions.Equal(3, staged.MatchedCount)
+	assertions.Equal(1, staged.SkippedCount)
+	requirements.Len(st.saved, 1)
+	assertions.ElementsMatch([]string{"m1", "m3"}, st.saved[0].GmailIDs)
+}
+
+// TestStageDeletionRejectsSelectionWithNothingDeletable keeps the dead-end
+// case an error: partial staging only helps when something is stageable.
+func TestStageDeletionRejectsSelectionWithNothingDeletable(t *testing.T) {
+	t.Parallel()
+	requirements := require.New(t)
+	assertions := assert.New(t)
+	engine := newExploreDuckDBFixture(t)
+	st := &deletionMockStore{}
+	srv := newDeletionTestServer(t, st, engine)
+
+	explore := postExploreJSON(t, srv, "/api/v1/explore", `{"filters":[{"dimension":"source","values":["2"]}]}`)
+	requirements.Equal(http.StatusOK, explore.Code, explore.Body.String())
+	var explored struct {
+		CacheRevision string `json:"cache_revision"`
+	}
+	requirements.NoError(json.Unmarshal(explore.Body.Bytes(), &explored))
+	selection := fmt.Sprintf(
+		`{"mode":"all_matching","predicate":{"filters":[{"dimension":"source","values":["2"]}]},"cache_revision":%q}`,
+		explored.CacheRevision)
+
+	preflight := postExploreJSON(t, srv, "/api/v1/explore/preflight", `{"selection":`+selection+`}`)
+	requirements.Equal(http.StatusOK, preflight.Code, preflight.Body.String())
+	var reviewed ExplorePreflightResponse
+	requirements.NoError(json.Unmarshal(preflight.Body.Bytes(), &reviewed))
+	assertions.Contains(reviewed.UnavailableActions, ExploreUnavailableAction{
+		Action: "stage_deletion", Reason: "selection_contains_items_that_cannot_be_deleted_from_source",
+	})
+
+	stage := postDeletions(t, srv, fmt.Sprintf(
+		`{"selection":%s,"operation_token":%q}`, selection, reviewed.OperationToken))
+	assertions.Equal(http.StatusConflict, stage.Code, stage.Body.String())
+	assertions.Contains(stage.Body.String(), "selection_not_deletable")
+	assertions.Empty(st.saved)
+}
+
+// TestDeletionSelectionRejectsEmptyAddressFilter covers the widening form of
+// a narrowing typo: from: with no value renders as LIKE '%%' and would stage
+// the whole archive.
+func TestDeletionSelectionRejectsEmptyAddressFilter(t *testing.T) {
+	t.Parallel()
+	requirements := require.New(t)
+	assertions := assert.New(t)
+	engine := newExploreDuckDBFixture(t)
+	st := &deletionMockStore{}
+	srv := newDeletionTestServer(t, st, engine)
+
+	for _, queryText := range []string{"from:", `to:"   "`, `cc:""`, "bcc:"} {
+		selection := fmt.Sprintf(
+			`{"mode":"all_matching","predicate":{"query":%q,"search_mode":"full_text","filters":[{"dimension":"source","values":["1"]}]},"cache_revision":"cache-1"}`,
+			queryText)
+
+		explore := postExploreJSON(t, srv, "/api/v1/explore", fmt.Sprintf(`{"query":%q,"search_mode":"full_text"}`, queryText))
+		assertions.Equal(http.StatusBadRequest, explore.Code, explore.Body.String())
+		assertions.Contains(explore.Body.String(), "non-empty address filter")
+
+		preflight := postExploreJSON(t, srv, "/api/v1/explore/preflight", `{"selection":`+selection+`}`)
+		assertions.Equal(http.StatusBadRequest, preflight.Code, "query %q -> preflight status", queryText)
+		assertions.Contains(preflight.Body.String(), "invalid_query", "query %q -> preflight code", queryText)
+
+		stage := postDeletions(t, srv, `{"selection":`+selection+`,"operation_token":"token-1"}`)
+		assertions.Equal(http.StatusBadRequest, stage.Code, "query %q -> stage status", queryText)
+		assertions.Contains(stage.Body.String(), "invalid_query", "query %q -> stage code", queryText)
+	}
+	requirements.Empty(st.saved, "nothing staged from a wildcard address filter")
+}
+
 func TestStageDeletionRejectsEmptyFilter(t *testing.T) {
+	t.Parallel()
 	st := &deletionMockStore{}
 	srv := newDeletionTestServer(t, st, &querytest.MockEngine{})
 
@@ -415,9 +589,10 @@ func TestStageDeletionRejectsEmptyFilter(t *testing.T) {
 }
 
 func TestStageDeletionNoMatches(t *testing.T) {
+	t.Parallel()
 	st := &deletionMockStore{}
 	engine := &querytest.MockEngine{
-		GetGmailIDsByFilterFunc: func(_ context.Context, _ query.MessageFilter) ([]string, error) {
+		GetDeletionTargetsByFilterFunc: func(_ context.Context, _ query.MessageFilter) ([]query.DeletionTarget, error) {
 			return nil, nil
 		},
 	}
@@ -431,6 +606,7 @@ func TestStageDeletionNoMatches(t *testing.T) {
 }
 
 func TestStageDeletionInvalidDate(t *testing.T) {
+	t.Parallel()
 	srv := newDeletionTestServer(t, &deletionMockStore{}, &querytest.MockEngine{})
 	w := postDeletions(t, srv, `{"filter": {"after": "not-a-date"}, "dry_run": true}`)
 	assert.Equal(t, http.StatusBadRequest, w.Code)
@@ -438,6 +614,7 @@ func TestStageDeletionInvalidDate(t *testing.T) {
 }
 
 func TestStageDeletionRejectsUnknownFields(t *testing.T) {
+	t.Parallel()
 	st := &deletionMockStore{}
 	engine := &querytest.MockEngine{GmailIDs: []string{"gm-1"}}
 	srv := newDeletionTestServer(t, st, engine)
@@ -449,12 +626,13 @@ func TestStageDeletionRejectsUnknownFields(t *testing.T) {
 	} {
 		w := postDeletions(t, srv, body)
 		assert.Equal(t, http.StatusBadRequest, w.Code, "body %s -> status", body)
-		assert.Contains(t, w.Body.String(), "unknown field", "body %s -> error detail", body)
+		assert.Contains(t, w.Body.String(), "unknown object member name", "body %s -> error detail", body)
 	}
 	assert.Empty(t, st.saved, "nothing staged from rejected requests")
 }
 
 func TestStageDeletionEngineUnavailable(t *testing.T) {
+	t.Parallel()
 	srv := newDeletionTestServer(t, &deletionMockStore{}, nil)
 	w := postDeletions(t, srv, `{"filter": {"sender": "alice@example.com"}}`)
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
@@ -462,6 +640,7 @@ func TestStageDeletionEngineUnavailable(t *testing.T) {
 }
 
 func TestListDeletions(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -470,27 +649,31 @@ func TestListDeletions(t *testing.T) {
 		deletion.StatusPending: {{
 			ID: "batch-1", Status: deletion.StatusPending, CreatedAt: now,
 			CreatedBy: "api", Description: "old mail", GmailIDs: []string{"gm-1", "gm-2"},
+			Filters: deletion.Filters{Account: "work@example.com"},
 		}},
 		deletion.StatusCancelled: {{
 			ID: "batch-2", Status: deletion.StatusCancelled, CreatedAt: now.Add(time.Hour),
 			CreatedBy: "tui", Description: "cancelled batch", GmailIDs: []string{"gm-3"},
+			Filters: deletion.Filters{Account: "personal@example.com"},
 		}},
 	}}
 	srv := newDeletionTestServer(t, st, &querytest.MockEngine{})
 
 	// All statuses, newest first.
 	w := httptest.NewRecorder()
-	srv.Router().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/deletions", nil))
+	srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/deletions", nil))
 	require.Equal(http.StatusOK, w.Code, "status (body: %s)", w.Body.String())
 	var resp ListDeletionsResponse
 	require.NoError(json.NewDecoder(w.Body).Decode(&resp), "decode")
 	require.Len(resp.Manifests, 2)
 	assert.Equal("batch-2", resp.Manifests[0].ID, "newest first")
+	assert.Equal("personal@example.com", resp.Manifests[0].Account)
+	assert.Equal("work@example.com", resp.Manifests[1].Account)
 	assert.Equal(2, resp.Manifests[1].MessageCount)
 
 	// Filtered by status.
 	w = httptest.NewRecorder()
-	srv.Router().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/deletions?status=pending", nil))
+	srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/deletions?status=pending", nil))
 	require.Equal(http.StatusOK, w.Code)
 	resp = ListDeletionsResponse{}
 	require.NoError(json.NewDecoder(w.Body).Decode(&resp), "decode filtered")
@@ -499,19 +682,21 @@ func TestListDeletions(t *testing.T) {
 
 	// Invalid status.
 	w = httptest.NewRecorder()
-	srv.Router().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/deletions?status=bogus", nil))
+	srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/deletions?status=bogus", nil))
 	assert.Equal(http.StatusBadRequest, w.Code)
 	assert.Contains(w.Body.String(), "invalid_status")
 }
 
 func TestGetDeletionReturnsManifestLifecycleDetail(t *testing.T) {
+	t.Parallel()
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	completedAt := time.Date(2026, 7, 1, 13, 0, 0, 0, time.UTC)
 	manifest := &deletion.Manifest{
-		ID: "batch-1", Status: deletion.StatusFailed, CreatedAt: completedAt.Add(-time.Hour),
+		Version: 2, ID: "batch-1", Status: deletion.StatusFailed, CreatedAt: completedAt.Add(-time.Hour),
 		CreatedBy: "api", Description: "reviewed batch", GmailIDs: []string{"gm-1", "gm-2"},
 		Filters: deletion.Filters{Account: "user@example.com"},
+		Source:  &deletion.SourceReference{ID: 42, Type: "gmail", Identifier: "user@example.com"},
 		Execution: &deletion.Execution{StartedAt: completedAt.Add(-time.Minute), CompletedAt: &completedAt,
 			Method: deletion.MethodTrash, Succeeded: 1, Failed: 1, FailedIDs: []string{"gm-2"}},
 	}
@@ -520,7 +705,7 @@ func TestGetDeletionReturnsManifestLifecycleDetail(t *testing.T) {
 	srv := newDeletionTestServer(t, st, &querytest.MockEngine{})
 
 	w := httptest.NewRecorder()
-	srv.Router().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/deletions/batch-1", nil))
+	srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/deletions/batch-1", nil))
 
 	requirements.Equal(http.StatusOK, w.Code, w.Body.String())
 	var detail DeletionManifestDetail
@@ -529,25 +714,28 @@ func TestGetDeletionReturnsManifestLifecycleDetail(t *testing.T) {
 	assertions.Equal("failed", detail.Status)
 	assertions.Equal("user@example.com", detail.Account)
 	assertions.Equal(2, detail.MessageCount)
+	requirements.NotNil(detail.Source)
+	assertions.Equal(*manifest.Source, *detail.Source)
 	requirements.NotNil(detail.Execution)
 	assertions.Equal(1, detail.Execution.Failed)
 	assertions.Equal([]string{"gm-2"}, detail.Execution.FailedIDs)
 }
 
-func deleteDeletion(srv *Server, id string) *httptest.ResponseRecorder {
+func deleteDeletion(ctx context.Context, srv *Server, id string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
-	srv.Router().ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/v1/deletions/"+id, nil))
+	srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodDelete, "/api/v1/deletions/"+id, nil))
 	return w
 }
 
 func TestCancelDeletion(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
 	st := &deletionMockStore{getStatus: deletion.StatusPending}
 	srv := newDeletionTestServer(t, st, &querytest.MockEngine{})
 
-	w := deleteDeletion(srv, "batch-1")
+	w := deleteDeletion(t.Context(), srv, "batch-1")
 	require.Equal(http.StatusOK, w.Code, "status (body: %s)", w.Body.String())
 	var resp CancelDeletionResponse
 	require.NoError(json.NewDecoder(w.Body).Decode(&resp), "decode")
@@ -557,21 +745,23 @@ func TestCancelDeletion(t *testing.T) {
 }
 
 func TestCancelDeletionNotFound(t *testing.T) {
+	t.Parallel()
 	st := &deletionMockStore{getErr: fmt.Errorf("manifest batch-x: %w", deletion.ErrManifestNotFound)}
 	srv := newDeletionTestServer(t, st, &querytest.MockEngine{})
 
-	w := deleteDeletion(srv, "batch-x")
+	w := deleteDeletion(t.Context(), srv, "batch-x")
 	assert.Equal(t, http.StatusNotFound, w.Code)
 	assert.Contains(t, w.Body.String(), "not_found")
 	assert.Empty(t, st.cancelled)
 }
 
 func TestCancelDeletionNotCancellable(t *testing.T) {
+	t.Parallel()
 	for _, status := range []deletion.Status{deletion.StatusCompleted, deletion.StatusFailed, deletion.StatusCancelled} {
 		st := &deletionMockStore{getStatus: status}
 		srv := newDeletionTestServer(t, st, &querytest.MockEngine{})
 
-		w := deleteDeletion(srv, "batch-1")
+		w := deleteDeletion(t.Context(), srv, "batch-1")
 		assert.Equal(t, http.StatusConflict, w.Code, "status %s", status)
 		assert.Contains(t, w.Body.String(), "not_cancellable", "status %s", status)
 		assert.Empty(t, st.cancelled, "status %s", status)
@@ -579,6 +769,7 @@ func TestCancelDeletionNotCancellable(t *testing.T) {
 }
 
 func TestCancelDeletionRejectsTraversalID(t *testing.T) {
+	t.Parallel()
 	st := &deletionMockStore{getStatus: deletion.StatusPending}
 	srv := newDeletionTestServer(t, st, &querytest.MockEngine{})
 
@@ -587,7 +778,7 @@ func TestCancelDeletionRejectsTraversalID(t *testing.T) {
 	// by Go's ServeMux before routing, so this uses an ID that reaches the
 	// handler (dots aren't path separators) but still fails validation
 	// (dots aren't in the allowed alphabet either).
-	w := deleteDeletion(srv, "bad..id")
+	w := deleteDeletion(t.Context(), srv, "bad..id")
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	assert.Contains(t, w.Body.String(), "invalid_manifest_id")
 	assert.Empty(t, st.cancelled)

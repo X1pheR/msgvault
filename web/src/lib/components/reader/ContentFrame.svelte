@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '@kenn-io/kit-ui';
   import { onDestroy, onMount, untrack } from 'svelte';
 
   import type { APIClient } from '../../api/client';
@@ -35,6 +36,7 @@
   let documentState = $state<'building' | 'loading' | 'ready' | 'failed'>('building');
   let remoteImageCount = $state(0);
   let remoteImagesAllowed = $state(false);
+  let originalColors = $state(false);
   let frameHeight = $state(96);
   let nonce = $state(createFrameNonce());
   let colorScheme = $state<FrameColorScheme>(resolvedColorScheme());
@@ -45,7 +47,7 @@
 
   function resolvedColorScheme(): FrameColorScheme {
     if (typeof document === 'undefined') return 'light';
-    return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+    return document.documentElement.classList.contains('dark') ? 'dark' : 'light';
   }
 
   function invalidateDocument(): void {
@@ -64,6 +66,7 @@
     const identityChanged = nextIdentity !== messageIdentity;
     messageIdentity = nextIdentity;
     if (identityChanged && remoteImagesAllowed) remoteImagesAllowed = false;
+    if (identityChanged && originalColors) originalColors = false;
     // A new message starts from the compact default height; the bridge
     // reports the real content height as soon as the document loads. Reusing
     // the previous message's height would leave a tall empty frame.
@@ -74,7 +77,8 @@
     const buildNonce = createFrameNonce();
     const sanitized = sanitizeArchivedHTML(currentHTML, { messageId: currentMessageID });
     remoteImageCount = sanitized.remoteImages.length;
-    const mode = sanitized.designed ? 'canvas' as const : 'themed' as const;
+    const mode = (originalColors && currentScheme === 'dark') || (sanitized.designed && currentScheme === 'light')
+      ? 'canvas' as const : 'themed' as const;
     inlineController = new AbortController();
     const signal = inlineController.signal;
     void resolveArchivedInlineImages({
@@ -180,7 +184,7 @@
     themeObserver = new MutationObserver(() => { colorScheme = resolvedColorScheme(); });
     themeObserver.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ['data-theme']
+      attributeFilter: ['class']
     });
   });
   onDestroy(() => {
@@ -192,17 +196,30 @@
 </script>
 
 <section class="content-frame" aria-label={title} bind:this={host}>
+  {#if colorScheme === 'dark'}
+    <div class="color-control">
+      <Button
+        size="sm"
+        surface="soft"
+        label={originalColors ? 'Use app colors' : 'Use original colors'}
+        disabled={documentState !== 'ready'}
+        onclick={() => { originalColors = !originalColors; }}
+      />
+    </div>
+  {/if}
   {#if remoteImageCount > 0 && !remoteImagesAllowed}
     <p class="remote-notice" role="status">
       <span>{remoteImageCount === 1
         ? '1 remote image is not loaded.'
         : `${remoteImageCount} remote images are not loaded.`}</span>
-      <button
-        type="button"
-        aria-label={`Load ${remoteImageCount} remote ${remoteImageCount === 1 ? 'image' : 'images'}`}
+      <Button
+        size="sm"
+        surface="soft"
+        label="Load images"
+        ariaLabel={`Load ${remoteImageCount} remote ${remoteImageCount === 1 ? 'image' : 'images'}`}
         disabled={documentState !== 'ready'}
         onclick={loadRemoteImages}
-      >Load images</button>
+      />
     </p>
   {/if}
   {#if documentState === 'failed'}
@@ -238,6 +255,11 @@
     gap: var(--space-2);
   }
 
+  .color-control {
+    display: flex;
+    justify-content: flex-end;
+  }
+
   .remote-notice {
     display: flex;
     align-items: center;
@@ -245,24 +267,6 @@
     margin: 0;
     color: var(--text-muted);
     font-size: var(--font-size-xs);
-  }
-
-  .remote-notice button {
-    padding: 0;
-    border: 0;
-    background: none;
-    color: var(--accent-blue);
-    cursor: pointer;
-    font: inherit;
-  }
-
-  .remote-notice button:disabled {
-    color: var(--text-muted);
-    cursor: default;
-  }
-
-  .remote-notice button:hover:not(:disabled) {
-    text-decoration: underline;
   }
 
   .frame-state {
@@ -280,8 +284,7 @@
     background: transparent;
   }
 
-  /* Designed mail keeps the white canvas it was authored for — bounded by a
-   * hairline so it reads as an artifact rather than a hole in dark mode.
+  /* Original colors use the white canvas assumed by authored mail.
    * content-box keeps the styled height equal to the inner viewport, so the
    * hairline never steals bridge-reported content height. */
   iframe.canvas {

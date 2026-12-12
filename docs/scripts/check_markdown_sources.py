@@ -5,6 +5,8 @@ import pathlib
 import re
 import sys
 
+import changelog
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FRONTMATTER_LIMIT = 80
 EXCLUDED_DIRS = {
@@ -23,6 +25,7 @@ ADMONITION_DIRECTIVE_RE = re.compile(
 )
 PUBLIC_MARKDOWN = {
     "api-server.md",
+    "architecture/backup-format.md",
     "architecture/overview.md",
     "architecture/postgresql.md",
     "architecture/search-ranking.md",
@@ -32,14 +35,20 @@ PUBLIC_MARKDOWN = {
     "configuration.md",
     "development.md",
     "faq.md",
+    "guides/agent-quickstart.md",
+    "guides/agent-skills.md",
+    "guides/daemon-migration.md",
     "guides/oauth-setup.md",
     "guides/remote-deployment.md",
+    "guides/sources.md",
     "guides/verification.md",
     "index.md",
     "introduction.md",
     "setup.md",
     "troubleshooting.md",
     "usage/analytics.md",
+    "usage/backup.md",
+    "usage/beeper.md",
     "usage/calendar.md",
     "usage/chat.md",
     "usage/deduplication.md",
@@ -48,12 +57,25 @@ PUBLIC_MARKDOWN = {
     "usage/exporting.md",
     "usage/imap.md",
     "usage/importing.md",
+    "usage/inline.md",
+    "usage/linkedin.md",
+    "usage/meetings.md",
     "usage/multi-account.md",
+    "usage/people-automation.md",
+    "usage/people-briefs.md",
+    "usage/people-carddav.md",
+    "usage/people-enrichment.md",
+    "usage/people.md",
     "usage/querying.md",
+    "usage/recommended-configuration.md",
+    "usage/remote-images.md",
     "usage/searching.md",
+    "usage/slack.md",
+    "usage/teams.md",
     "usage/text-messages.md",
     "usage/tui.md",
     "usage/vector-search.md",
+    "web-ui.md",
 }
 FORBIDDEN_MARKERS = (
     "@astrojs/starlight",
@@ -163,6 +185,11 @@ def main() -> None:
         lines = text.splitlines()
         check_frontmatter(path, lines, errors)
         check_admonitions(path, lines, errors)
+        check_forbidden_markers(path, text, errors)
+
+    for path in changelog.fragment_paths():
+        text = path.read_text(encoding="utf-8")
+        check_admonitions(path, text.splitlines(), errors)
         check_forbidden_markers(path, text, errors)
 
     if errors:

@@ -28,22 +28,37 @@ type engineFixture struct {
 
 // fakeEmbedder returns a deterministic vector pointing along axis 0.
 type fakeEmbedder struct {
-	dim int
+	dim        int
+	queryCalls []string
 }
 
-func (f *fakeEmbedder) Embed(_ context.Context, inputs []string) ([][]float32, error) {
-	out := make([][]float32, len(inputs))
-	for i := range inputs {
-		v := make([]float32, f.dim)
-		v[0] = 1.0
-		out[i] = v
-	}
-	return out, nil
+type metadataSearchBackend struct {
+	vector.Backend
+
+	hits []vector.Hit
+	meta vector.SearchMetadata
+}
+
+func (b metadataSearchBackend) SearchWithMetadata(
+	_ context.Context,
+	_ vector.GenerationID,
+	_ []float32,
+	_ int,
+	_ vector.Filter,
+) ([]vector.Hit, vector.SearchMetadata, error) {
+	return b.hits, b.meta, nil
+}
+
+func (f *fakeEmbedder) EmbedQuery(_ context.Context, text string) ([]float32, error) {
+	f.queryCalls = append(f.queryCalls, text)
+	v := make([]float32, f.dim)
+	v[0] = 1.0
+	return v, nil
 }
 
 func newEngineFixture(t *testing.T) *engineFixture {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	dir := t.TempDir()
 	mainPath := filepath.Join(dir, "main.db")
@@ -81,7 +96,7 @@ CREATE TABLE message_recipients (
     recipient_type TEXT NOT NULL,
     participant_id INTEGER NOT NULL
 );`
-	_, err = mainDB.Exec(schema)
+	_, err = mainDB.ExecContext(t.Context(), schema)
 	require.NoError(t, err, "schema")
 	rows := []struct {
 		id      int64
@@ -93,13 +108,16 @@ CREATE TABLE message_recipients (
 		{3, "travel itinerary", "Flight confirmation attached."},
 	}
 	for _, r := range rows {
-		_, err := mainDB.Exec(
+		_, err := mainDB.ExecContext(
+			t.Context(),
 			`INSERT INTO messages (id, subject) VALUES (?, ?)`, r.id, r.subject)
 		require.NoError(t, err, "insert msg")
-		_, err = mainDB.Exec(
+		_, err = mainDB.ExecContext(
+			t.Context(),
 			`INSERT INTO message_bodies (message_id, body_text) VALUES (?, ?)`, r.id, r.body)
 		require.NoError(t, err, "insert body")
-		_, err = mainDB.Exec(
+		_, err = mainDB.ExecContext(
+			t.Context(),
 			`INSERT INTO messages_fts (rowid, subject, body) VALUES (?, ?, ?)`, r.id, r.subject, r.body)
 		require.NoError(t, err, "insert fts")
 	}
@@ -150,7 +168,7 @@ func unitVec(axis int) []float32 {
 func TestEngine_Hybrid_HappyPath(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	f := newEngineFixture(t)
 
 	results, meta, err := f.Engine.Search(ctx, SearchRequest{
@@ -163,12 +181,48 @@ func TestEngine_Hybrid_HappyPath(t *testing.T) {
 	assert.Equal(int64(1), results[0].MessageID, "top")
 	assert.Equal(f.GenID, meta.Generation.ID, "meta.Generation.ID")
 	assert.Equal(len(results), meta.ReturnedCount)
+	assert.Equal("exact", meta.Accelerator)
+}
+
+func TestEngine_SearchUsesEmbedQuery(t *testing.T) {
+	ctx := t.Context()
+	f := newEngineFixture(t)
+	client := &fakeEmbedder{dim: 4}
+	f.Engine.client = client
+
+	_, _, err := f.Engine.Search(ctx, SearchRequest{
+		Mode: ModeVector, FreeText: "find this", Limit: 5,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"find this"}, client.queryCalls)
+
+	_, err = f.Engine.EmbedQuery(ctx, "score this")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"find this", "score this"}, client.queryCalls)
+}
+
+func TestEngine_VectorPoolSaturationComesFromBackendMetadata(t *testing.T) {
+	f := newEngineFixture(t)
+	f.Engine.backend = metadataSearchBackend{
+		Backend: f.Backend,
+		hits:    []vector.Hit{{MessageID: 1, Score: 0.9, Rank: 1}},
+		meta:    vector.SearchMetadata{PoolSaturated: true, Accelerator: "vec1_ivf_opq"},
+	}
+
+	results, meta, err := f.Engine.Search(t.Context(), SearchRequest{
+		Mode: ModeVector, FreeText: "meeting", Limit: 10,
+	})
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.True(t, meta.PoolSaturated,
+		"an underfilled result can still be saturated when the backend hit its bounded work ceiling")
+	assert.Equal(t, "vec1_ivf_opq", meta.Accelerator)
 }
 
 func TestEngine_ScopedIndexRequiresMatchingMessageTypeFilter(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	f := newEngineFixture(t)
-	f.Engine.cfg.BuildScope = vector.NewBuildScope([]string{"sms", "mms"})
+	f.Engine.cfg.BuildScope = vector.NewBuildScope([]string{"sms", "mms"}, nil)
 
 	_, _, err := f.Engine.Search(ctx, SearchRequest{
 		Mode:     ModeVector,
@@ -231,7 +285,7 @@ func TestFTSTerms(t *testing.T) {
 func TestEngine_Hybrid_PunctuationQuery(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	f := newEngineFixture(t)
 
 	for _, q := range []string{
@@ -263,7 +317,7 @@ func TestEngine_Hybrid_PunctuationQuery(t *testing.T) {
 func TestEngine_Vector_HappyPath(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	f := newEngineFixture(t)
 
 	results, meta, err := f.Engine.Search(ctx, SearchRequest{
@@ -286,7 +340,7 @@ func TestEngine_Vector_HappyPath(t *testing.T) {
 }
 
 func TestEngine_StaleIndexRejected(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	f := newEngineFixture(t)
 
 	badEng := NewEngine(f.Backend, f.MainDB, &fakeEmbedder{dim: 4}, Config{
@@ -302,7 +356,7 @@ func TestEngine_StaleIndexRejected(t *testing.T) {
 }
 
 func TestEngine_FTSMode_Rejected(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	f := newEngineFixture(t)
 	_, _, err := f.Engine.Search(ctx, SearchRequest{
 		Mode: ModeFTS, FreeText: "meeting", Limit: 5,
@@ -311,7 +365,7 @@ func TestEngine_FTSMode_Rejected(t *testing.T) {
 }
 
 func TestEngine_EmptyFreeText_Rejected(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	f := newEngineFixture(t)
 	_, _, err := f.Engine.Search(ctx, SearchRequest{
 		Mode: ModeHybrid, FreeText: "", Limit: 5,
@@ -320,7 +374,7 @@ func TestEngine_EmptyFreeText_Rejected(t *testing.T) {
 }
 
 func TestEngine_UnknownMode_Rejected(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	f := newEngineFixture(t)
 	_, _, err := f.Engine.Search(ctx, SearchRequest{
 		Mode: "bogus", FreeText: "x", Limit: 5,
@@ -335,7 +389,7 @@ func TestEngine_UnknownMode_Rejected(t *testing.T) {
 // pool even when the BM25 branch had more than K candidates.
 func TestEngine_PoolSaturated_WhenLimitBelowK(t *testing.T) {
 	require := require.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	f := newEngineFixture(t)
 
 	// Seed a batch of FTS-matching messages well above KPerSignal=2.
@@ -374,7 +428,7 @@ func TestEngine_PoolSaturated_WhenLimitBelowK(t *testing.T) {
 // API layer can 503 with "vector_not_enabled" instead of a generic
 // ErrNoActiveGeneration.
 func TestEngine_NoGenerations_ReturnsNotEnabled(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	f := newEngineFixture(t)
 	require.NoError(t, f.Backend.RetireGeneration(ctx, f.GenID, true), "Retire")
 	_, _, err := f.Engine.Search(ctx, SearchRequest{
@@ -390,7 +444,7 @@ func TestEngine_NoGenerations_ReturnsNotEnabled(t *testing.T) {
 // vector.ErrEmbeddingTimeout so the API/MCP error mappers can
 // surface a 503 embedding_timeout instead of a generic 500.
 func TestEngine_EmbedTimeout_WrappedAsErrEmbeddingTimeout(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	f := newEngineFixture(t)
 	timingOutEng := NewEngine(f.Backend, f.MainDB, &timeoutEmbedder{}, Config{
 		ExpectedFingerprint: f.Fingerprint,
@@ -410,7 +464,7 @@ func TestEngine_EmbedTimeout_WrappedAsErrEmbeddingTimeout(t *testing.T) {
 // timeout fired.
 type timeoutEmbedder struct{}
 
-func (timeoutEmbedder) Embed(_ context.Context, _ []string) ([][]float32, error) {
+func (timeoutEmbedder) EmbedQuery(_ context.Context, _ string) ([]float32, error) {
 	return nil, context.DeadlineExceeded
 }
 
@@ -419,7 +473,7 @@ func (timeoutEmbedder) Embed(_ context.Context, _ []string) ([][]float32, error)
 // differentiate this from ErrNotEnabled so clients can distinguish
 // "configure vector search" from "wait for build".
 func TestEngine_BuildingOnly_ReturnsBuilding(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	f := newEngineFixture(t)
 	require.NoError(t, f.Backend.RetireGeneration(ctx, f.GenID, true), "Retire")
 	// A new building generation must be present; CreateGeneration

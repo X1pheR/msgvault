@@ -51,6 +51,47 @@ func TestSDDDLE020DeleteScrubsBodyAndTerminalReplay(t *testing.T) {
 	assert.Zero(resurrected, "stale replay must not resurrect")
 }
 
+func TestSDDDLE020DerivedSearchInvalidation(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	importer := NewImporter(st, nil)
+	channel := Channel{ID: "800", GuildID: "700", Type: channelTypeGuildText, Name: "synthetic"}
+	message := observedMessage("900", channel.ID, channel.GuildID, "terminalcanary")
+	input := observationJSONL(t, "700", Observation{Version: 1, Kind: ObservationKindMessage, Channel: &channel, Message: &message})
+	importObservationsForTest(t, importer, "700", input)
+	var id int64
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT id FROM messages WHERE source_message_id='900'").Scan(&id))
+	require.NoError(st.EnableEmbeddingChangeJournal(t.Context()))
+	before, err := st.LatestEmbeddingChangeSequence(t.Context())
+	require.NoError(err)
+	revision, err := st.DerivedDataRevisionContext(t.Context())
+	require.NoError(err)
+	importObservationsForTest(t, importer, "700", observationJSONL(t, "700", Observation{Version: 1, Kind: ObservationKindDelete, MessageID: "900"}))
+	after, err := st.DerivedDataRevisionContext(t.Context())
+	require.NoError(err)
+	assert.Greater(after, revision, "older analytics publications must become stale")
+	changes, err := st.ScanEmbeddingChanges(t.Context(), before, 100)
+	require.NoError(err)
+	found := false
+	for _, change := range changes {
+		if change.MessageID.Valid && change.MessageID.Int64 == id && change.OldMessageType.Valid && !change.NewMessageType.Valid {
+			found = true
+		}
+	}
+	assert.True(found, "terminal delete must invalidate vector input")
+	var count int
+	if st.IsPostgreSQL() {
+		require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind("SELECT count(*) FROM messages WHERE id=? AND (search_fts IS NOT NULL OR search_fts_fields IS NOT NULL)"), id).Scan(&count))
+	} else if st.FTS5Available() {
+		require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM messages_fts WHERE rowid=?", id).Scan(&count))
+	}
+	assert.Zero(count, "terminal delete must remove stale full-text rows")
+	importObservationsForTest(t, importer, "700", input)
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind("SELECT count(*) FROM message_bodies WHERE message_id=?"), id).Scan(&count))
+	assert.Zero(count, "stale replay cannot restore searchable body")
+}
+
 func TestSDDDLE020UnknownDeleteAndSourceIsolation(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)

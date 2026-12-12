@@ -1,19 +1,137 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
+	"log/slog"
 	"net"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	imapapi "github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/gmail"
 	imaplib "go.kenn.io/msgvault/internal/imap"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil"
+	testemail "go.kenn.io/msgvault/internal/testutil/email"
 )
+
+func TestIMAPSyncFolderFilter(t *testing.T) {
+	addr, _ := testutil.StartIMAPMemServer(t, map[string]int{"INBOX": 1, "Trash": 1, "Archive": 1, "Junk": 1})
+	const identifier = "imap://user@example.com"
+	st := testutil.NewTestStore(t)
+	_, err := st.GetOrCreateSource(sourceTypeIMAP, identifier)
+	require.NoError(t, err)
+	cfg := &config.Config{Sync: config.SyncConfig{IMAPSkipFolders: map[string][]string{identifier: {" trash "}}}}
+	for _, tc := range []struct {
+		name, account  string
+		folders, skip  []string
+		want           []string
+		wantReconciles bool
+	}{
+		{"saved", identifier, nil, nil, []string{"INBOX|1", "Archive|1", "Junk|1"}, true},
+		{"blank include keeps saved", identifier, []string{" \t "}, nil, []string{"INBOX|1", "Archive|1", "Junk|1"}, true},
+		{"blank exclude keeps saved", identifier, nil, []string{" \t "}, []string{"INBOX|1", "Archive|1", "Junk|1"}, true},
+		{"folder flag", identifier, []string{"Trash"}, nil, []string{"Trash|1"}, false},
+		{"skip-folder flag", identifier, nil, []string{"Junk"}, []string{"INBOX|1", "Trash|1", "Archive|1"}, false},
+		{"other account", "imap://other@example.com", nil, nil, []string{"INBOX|1", "Trash|1", "Archive|1", "Junk|1"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filter := imapSyncFolderFilter(t.Context(), st, tc.account, testInvocationWithConfig(cfg), tc.folders, tc.skip)
+			client := listedIMAPClient(t, addr, filter)
+			assert.Equal(t, tc.wantReconciles, client.ReconcilesFilteredDeletions())
+			resp, err := client.ListMessages(t.Context(), "", "")
+			require.NoError(t, err)
+			var ids []string
+			for _, msg := range resp.Messages {
+				ids = append(ids, msg.ID)
+			}
+			assert.ElementsMatch(t, tc.want, ids)
+		})
+	}
+}
+
+func TestRunScheduledIMAPSync_SavedFolderExclusions(t *testing.T) {
+	assert, require := assert.New(t), require.New(t)
+	addr, _ := testutil.StartIMAPMemServer(t, map[string]int{"INBOX": 1, "Trash": 1, "Junk": 1})
+	st, src, cfg, ctx := scheduledIMAPSyncFixture(t, addr)
+	cfg.Sync.IMAPSkipFolders = map[string][]string{src.Identifier: {"Trash", "Junk"}, "user@example.com": {"Trash"}}
+	var logs bytes.Buffer
+	invocationFromContext(ctx).logger = slog.New(slog.NewTextHandler(&logs, nil))
+	summary, err := runScheduledIMAPSync(ctx, src, st, invocationFromContext(ctx))
+	require.NoError(err)
+	assert.Zero(summary.Errors)
+	_, err = runScheduledIMAPSync(ctx, src, st, invocationFromContext(ctx))
+	require.NoError(err)
+	rows, err := st.DB().QueryContext(t.Context(), st.Rebind(`SELECT source_message_id FROM messages WHERE source_id = ?`), src.ID)
+	require.NoError(err)
+	defer func() { require.NoError(rows.Close()) }()
+	var ids []string
+	for rows.Next() {
+		var id string
+		require.NoError(rows.Scan(&id))
+		ids = append(ids, id)
+	}
+	require.NoError(rows.Err())
+	assert.Equal([]string{"INBOX|1"}, ids)
+	assert.Equal(1, strings.Count(logs.String(), "IMAP folder exclusions match no stored account"))
+	assert.Contains(logs.String(), "account=user@example.com")
+}
+
+func TestRunScheduledIMAPSync_KeepsMarkWhileInTrash(t *testing.T) {
+	addr, user := testutil.StartIMAPMemServer(t, map[string]int{"INBOX": 0, "Trash": 0})
+	raw := []byte("Message-ID: <overlap@example.test>\r\nFrom: sender@example.test\r\nTo: recipient@example.test\r\nSubject: overlap\r\n\r\nbody\r\n")
+	testutil.AppendIMAPRawMessage(t, user, "Trash", raw)
+	st, src, _, ctx := scheduledIMAPSyncFixture(t, addr)
+	invocationFromContext(ctx).logger = testDiscardLogger()
+	syncMailbox := func() {
+		summary, err := runScheduledIMAPSync(ctx, src, st, invocationFromContext(ctx))
+		require.NoError(t, err)
+		require.Zero(t, summary.Errors)
+	}
+	syncMailbox()
+	_, err := st.DB().ExecContext(ctx, st.Rebind(`UPDATE messages SET deleted_from_source_at = CURRENT_TIMESTAMP WHERE source_id = ?`), src.ID)
+	require.NoError(t, err)
+	testutil.SetIMAPFlags(t, addr, "Trash", 1, imapapi.FlagSeen)
+	syncMailbox()
+	assert.Equal(t, 1, imapTombstonedMessageCount(t, st, src.ID))
+}
+
+func TestSaveIMAPFolderStates_ExclusionPreservesPriorState(t *testing.T) {
+	assert, require := assert.New(t), require.New(t)
+	addr, user := testutil.StartIMAPMemServer(t, map[string]int{"INBOX": 1, "Trash": 1})
+	st := testutil.NewTestStore(t)
+	src, err := st.GetOrCreateSource(sourceTypeIMAP, "imap://user@example.com")
+	require.NoError(err)
+	first, _ := syncedIMAPClient(t, addr)
+	seedObservedIMAPMessages(t, st, src, first)
+	require.NoError(saveIMAPFolderStates(t.Context(), st, src, first, completedIMAPSyncSummary(t, st, src), 0))
+	require.NoError(first.Close())
+	before, err := loadIMAPFolderStates(st, src.ID)
+	require.NoError(err)
+	_, err = st.DB().ExecContext(t.Context(), st.Rebind(`UPDATE messages SET deleted_from_source_at = CURRENT_TIMESTAMP WHERE source_id = ? AND source_message_id = 'Trash|1'`), src.ID)
+	require.NoError(err)
+	testutil.ExpungeIMAPMessage(t, addr, "INBOX", imapapi.UID(1))
+	testutil.ExpungeIMAPMessage(t, addr, "Trash", imapapi.UID(1))
+	testutil.AppendIMAPMessage(t, user, "INBOX")
+	opts := append(imapFolderStateOptions(st, src, false, testConfigValue(), testDiscardLogger()), imaplib.WithFolderFilter(nil, []string{"Trash"}))
+	second, labels := syncedIMAPClient(t, addr, opts...)
+	require.Len(labels, 1, "the changed selected mailbox was listed again")
+	seedObservedIMAPMessages(t, st, src, second)
+	require.NoError(saveIMAPFolderStates(t.Context(), st, src, second, completedIMAPSyncSummary(t, st, src), 0))
+	after, err := loadIMAPFolderStates(st, src.ID)
+	require.NoError(err)
+	assert.Equal(before, after, "filtered runs retain prior cursors and known UIDs")
+	assert.Equal(2, imapMembershipRowCount(t, st, src.ID))
+	assert.Equal(1, imapTombstonedMessageCount(t, st, src.ID))
+}
 
 // listedIMAPClient returns an IMAP client that has enumerated the test
 // server, so it holds observed folder states ready for persistence.
@@ -31,7 +149,7 @@ func listedIMAPClient(t *testing.T, addr string, opts ...imaplib.Option) *imapli
 	}, testutil.IMAPTestPassword, opts...)
 	t.Cleanup(func() { _ = client.Close() })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	pageToken := ""
 	for {
@@ -44,6 +162,72 @@ func listedIMAPClient(t *testing.T, addr string, opts ...imaplib.Option) *imapli
 	}
 }
 
+func imapMembershipRowCount(t *testing.T, st *store.Store, sourceID int64) int {
+	t.Helper()
+	var count int
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), st.Rebind(
+		`SELECT COUNT(*) FROM imap_message_memberships WHERE source_id = ?`,
+	), sourceID).Scan(&count))
+	return count
+}
+
+func imapTombstonedMessageCount(t *testing.T, st *store.Store, sourceID int64) int {
+	t.Helper()
+	var count int
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), st.Rebind(
+		`SELECT COUNT(*) FROM messages
+		 WHERE source_id = ? AND deleted_from_source_at IS NOT NULL`,
+	), sourceID).Scan(&count))
+	return count
+}
+
+func seedObservedIMAPMessages(
+	t *testing.T, st *store.Store, src *store.Source, client *imaplib.Client,
+) {
+	t.Helper()
+	conversationID, err := st.EnsureConversation(t.Context(), src.ID, "imap-membership", "IMAP membership")
+	require.NoError(t, err)
+	for _, observation := range client.ObservedMemberships() {
+		_, err := st.UpsertMessage(&store.Message{
+			ConversationID:  conversationID,
+			SourceID:        src.ID,
+			SourceMessageID: observation.SourceMessageID,
+			RFC822MessageID: sql.NullString{
+				String: observation.RFC822MessageID,
+				Valid:  observation.RFC822MessageID != "",
+			},
+			MessageType: "email",
+		})
+		require.NoError(t, err)
+	}
+}
+
+func seedIMAPMessage(
+	t *testing.T, st *store.Store, src *store.Source, sourceMessageID, rfc822MessageID string,
+) {
+	t.Helper()
+	conversationID, err := st.EnsureConversation(t.Context(), src.ID, "imap-delta", "IMAP delta")
+	require.NoError(t, err)
+	_, err = st.UpsertMessage(&store.Message{
+		ConversationID:  conversationID,
+		SourceID:        src.ID,
+		SourceMessageID: sourceMessageID,
+		RFC822MessageID: sql.NullString{String: rfc822MessageID, Valid: rfc822MessageID != ""},
+		MessageType:     "email",
+	})
+	require.NoError(t, err)
+}
+
+func completedIMAPSyncSummary(
+	t *testing.T, st *store.Store, src *store.Source,
+) *gmail.SyncSummary {
+	t.Helper()
+	syncRunID, err := st.StartSync(src.ID, "full")
+	require.NoError(t, err)
+	require.NoError(t, st.CompleteSync(syncRunID, "0"))
+	return &gmail.SyncSummary{SyncRunID: syncRunID}
+}
+
 func TestSaveIMAPFolderStates_CleanRunPersists(t *testing.T) {
 	require := require.New(t)
 	addr, _ := testutil.StartIMAPMemServer(t, map[string]int{"INBOX": 2, "Archive": 1})
@@ -52,14 +236,57 @@ func TestSaveIMAPFolderStates_CleanRunPersists(t *testing.T) {
 	require.NoError(err)
 
 	client := listedIMAPClient(t, addr)
-	saveIMAPFolderStates(st, src, client, &gmail.SyncSummary{}, 0)
+	seedObservedIMAPMessages(t, st, src, client)
+	require.NoError(saveIMAPFolderStates(
+		t.Context(), st, src, client, completedIMAPSyncSummary(t, st, src), 0))
 
 	loaded, err := loadIMAPFolderStates(st, src.ID)
 	require.NoError(err)
 	assert.Equal(t, map[string]imaplib.FolderState{
-		"INBOX":   {UIDValidity: loaded["INBOX"].UIDValidity, UIDNext: 3},
-		"Archive": {UIDValidity: loaded["Archive"].UIDValidity, UIDNext: 2},
+		"INBOX": {
+			UIDValidity: loaded["INBOX"].UIDValidity, UIDNext: 3,
+			HighestModSeq: loaded["INBOX"].HighestModSeq, KnownUIDs: []uint32{1, 2},
+		},
+		"Archive": {
+			UIDValidity: loaded["Archive"].UIDValidity, UIDNext: 2,
+			HighestModSeq: loaded["Archive"].HighestModSeq, KnownUIDs: []uint32{1},
+		},
 	}, loaded)
+}
+
+func TestSaveIMAPFolderStates_SupersededGenerationCannotOverwriteNewerRun(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	addr, _ := testutil.StartIMAPMemServer(t, map[string]int{"INBOX": 1})
+	st := testutil.NewTestStore(t)
+	src, err := st.GetOrCreateSource("imap", "imap://generation@example.com")
+	require.NoError(err)
+	require.NoError(st.UpsertIMAPFolderStates(src.ID, []store.IMAPFolderState{{
+		Mailbox: "Prior", UIDValidity: 7, UIDNext: 9, HighestModSeq: 11,
+	}}))
+
+	client := listedIMAPClient(t, addr)
+	seedObservedIMAPMessages(t, st, src, client)
+	oldRunID, err := st.StartSync(src.ID, "full")
+	require.NoError(err)
+	require.NoError(st.CompleteSync(oldRunID, "0"))
+	newRunID, err := st.StartSync(src.ID, "full")
+	require.NoError(err)
+
+	err = saveIMAPFolderStates(
+		t.Context(), st, src, client, &gmail.SyncSummary{SyncRunID: oldRunID}, 0)
+	require.ErrorIs(err, store.ErrSyncRunSuperseded)
+
+	loaded, err := loadIMAPFolderStates(st, src.ID)
+	require.NoError(err)
+	assert.Equal(map[string]imaplib.FolderState{
+		"Prior": {
+			UIDValidity: 7, UIDNext: 9, HighestModSeq: 11, KnownUIDs: []uint32{},
+		},
+	}, loaded)
+	active, err := st.GetActiveSync(src.ID)
+	require.NoError(err)
+	assert.Equal(newRunID, active.ID)
 }
 
 func TestSaveIMAPFolderStates_ErrorsBlockPersistence(t *testing.T) {
@@ -70,31 +297,52 @@ func TestSaveIMAPFolderStates_ErrorsBlockPersistence(t *testing.T) {
 	require.NoError(err)
 
 	client := listedIMAPClient(t, addr)
-	saveIMAPFolderStates(st, src, client, &gmail.SyncSummary{Errors: 1}, 0)
+	require.NoError(st.UpsertIMAPFolderStates(src.ID, []store.IMAPFolderState{{
+		Mailbox: "prior", UIDValidity: 7, UIDNext: 9, HighestModSeq: 11,
+	}}))
+	require.NoError(saveIMAPFolderStates(
+		t.Context(), st, src, client, &gmail.SyncSummary{Errors: 1}, 0))
 
 	loaded, err := loadIMAPFolderStates(st, src.ID)
 	require.NoError(err)
-	assert.Empty(t, loaded, "a run with fetch errors must not advance folder high water marks")
+	assert.Equal(t, map[string]imaplib.FolderState{
+		"prior": {UIDValidity: 7, UIDNext: 9, HighestModSeq: 11, KnownUIDs: []uint32{}},
+	}, loaded, "a run with fetch errors must not advance folder high water marks")
 }
 
-func TestSaveIMAPFolderStates_LeavesDeferredFoldersUnpersisted(t *testing.T) {
+func TestSaveIMAPFolderStates_InterruptionBlocksPersistence(t *testing.T) {
 	require := require.New(t)
-	addr, _ := testutil.StartIMAPMemServer(t, map[string]int{
-		"INBOX":   1,
-		"Archive": 0,
-	})
+	addr, _ := testutil.StartIMAPMemServer(t, map[string]int{"INBOX": 1})
 	st := testutil.NewTestStore(t)
 	src, err := st.GetOrCreateSource("imap", "imap://alice@example.com")
 	require.NoError(err)
 
-	client := listedIMAPClient(t, addr, imapFolderStateSaveOption(st, src))
-	saveIMAPFolderStates(st, src, client, &gmail.SyncSummary{}, 0)
+	client := listedIMAPClient(t, addr)
+	seedObservedIMAPMessages(t, st, src, client)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.NoError(saveIMAPFolderStates(ctx, st, src, client, &gmail.SyncSummary{}, 0))
 
 	loaded, err := loadIMAPFolderStates(st, src.ID)
 	require.NoError(err)
-	assert.Contains(t, loaded, "Archive")
-	assert.NotContains(t, loaded, "INBOX",
-		"a folder with an unacknowledged message must remain retryable")
+	assert.Empty(t, loaded, "an interrupted run must leave durable incremental state untouched")
+}
+
+func TestSaveIMAPFolderStates_ResumedRunBlocksPersistence(t *testing.T) {
+	require := require.New(t)
+	addr, _ := testutil.StartIMAPMemServer(t, map[string]int{"INBOX": 1})
+	st := testutil.NewTestStore(t)
+	src, err := st.GetOrCreateSource("imap", "imap://alice@example.com")
+	require.NoError(err)
+
+	client := listedIMAPClient(t, addr)
+	seedObservedIMAPMessages(t, st, src, client)
+	require.NoError(saveIMAPFolderStates(
+		t.Context(), st, src, client, &gmail.SyncSummary{WasResumed: true}, 0))
+
+	loaded, err := loadIMAPFolderStates(st, src.ID)
+	require.NoError(err)
+	assert.Empty(t, loaded, "a resumed run must not publish a partial membership snapshot")
 }
 
 func TestSaveIMAPFolderStates_LimitTruncationBlocksPersistence(t *testing.T) {
@@ -105,11 +353,30 @@ func TestSaveIMAPFolderStates_LimitTruncationBlocksPersistence(t *testing.T) {
 	require.NoError(err)
 
 	client := listedIMAPClient(t, addr)
-	saveIMAPFolderStates(st, src, client, &gmail.SyncSummary{MessagesFound: 3}, 3)
+	require.NoError(saveIMAPFolderStates(
+		t.Context(), st, src, client, &gmail.SyncSummary{MessagesFound: 3}, 3))
 
 	loaded, err := loadIMAPFolderStates(st, src.ID)
 	require.NoError(err)
 	assert.Empty(t, loaded, "a --limit-truncated run must not advance folder high water marks")
+}
+
+func TestSaveIMAPFolderStates_BelowLimitStillBlocksPersistence(t *testing.T) {
+	require := require.New(t)
+	addr, _ := testutil.StartIMAPMemServer(t, map[string]int{"INBOX": 1})
+	st := testutil.NewTestStore(t)
+	src, err := st.GetOrCreateSource("imap", "imap://alice@example.com")
+	require.NoError(err)
+
+	client := listedIMAPClient(t, addr)
+	seedObservedIMAPMessages(t, st, src, client)
+	require.NoError(saveIMAPFolderStates(
+		t.Context(), st, src, client, &gmail.SyncSummary{MessagesFound: 1}, 3))
+
+	loaded, err := loadIMAPFolderStates(st, src.ID)
+	require.NoError(err)
+	assert.Empty(t, loaded,
+		"any nonzero --limit must leave durable incremental state untouched")
 }
 
 func TestSaveIMAPFolderStates_NonIMAPClientIsNoOp(t *testing.T) {
@@ -119,7 +386,8 @@ func TestSaveIMAPFolderStates_NonIMAPClientIsNoOp(t *testing.T) {
 	require.NoError(err)
 
 	var notIMAP gmail.API
-	saveIMAPFolderStates(st, src, notIMAP, &gmail.SyncSummary{}, 0)
+	require.NoError(saveIMAPFolderStates(
+		t.Context(), st, src, notIMAP, &gmail.SyncSummary{}, 0))
 
 	loaded, err := loadIMAPFolderStates(st, src.ID)
 	require.NoError(err)
@@ -134,19 +402,34 @@ func TestIMAPFolderStateOptions_RoundTripSkipsUnchangedFolders(t *testing.T) {
 	require.NoError(err)
 
 	first := listedIMAPClient(t, addr)
-	saveIMAPFolderStates(st, src, first, &gmail.SyncSummary{}, 0)
+	seedObservedIMAPMessages(t, st, src, first)
+	require.NoError(saveIMAPFolderStates(
+		t.Context(), st, src, first, completedIMAPSyncSummary(t, st, src), 0))
 	require.NoError(first.Close())
 
-	opts := imapFolderStateOptions(st, src, false)
+	beforeMemberships := imapMembershipRowCount(t, st, src.ID)
+	require.NotZero(beforeMemberships)
+
+	opts := imapFolderStateOptions(st, src, false, testConfigValue(), testDiscardLogger())
 	require.NotEmpty(opts, "saved states must produce a client option")
 
 	second := listedIMAPClient(t, addr, opts...)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	resp, err := second.ListMessages(ctx, "", "")
 	require.NoError(err)
 	assert.Empty(t, resp.Messages,
-		"a resync against an unchanged server must list no messages")
+		"a stored baseline plus a matching message count proves nothing changed")
+
+	// The whole point of the skip is that it costs nothing durable: applying
+	// the resulting deltas must leave every membership row and every message
+	// exactly as the first sync left them.
+	require.NoError(saveIMAPFolderStates(
+		t.Context(), st, src, second, completedIMAPSyncSummary(t, st, src), 0))
+	assert.Equal(t, beforeMemberships, imapMembershipRowCount(t, st, src.ID),
+		"skipping a mailbox must not delete its memberships")
+	assert.Zero(t, imapTombstonedMessageCount(t, st, src.ID),
+		"skipping a mailbox must not tombstone its messages")
 }
 
 func TestIMAPFolderStateOptions_ForceRescanRetainsStatesAndEnumerates(t *testing.T) {
@@ -160,16 +443,16 @@ func TestIMAPFolderStateOptions_ForceRescanRetainsStatesAndEnumerates(t *testing
 	require.NoError(err)
 
 	first := listedIMAPClient(t, addr)
-	saveIMAPFolderStates(st, src, first, &gmail.SyncSummary{}, 0)
+	seedObservedIMAPMessages(t, st, src, first)
+	require.NoError(saveIMAPFolderStates(
+		t.Context(), st, src, first, completedIMAPSyncSummary(t, st, src), 0))
 	require.NoError(first.Close())
 
-	opts := imapFolderStateOptions(st, src, true)
-	require.Len(opts, 2,
-		"--noresume needs saved identity state and forced enumeration")
+	opts := imapFolderStateOptions(st, src, true, testConfigValue(), testDiscardLogger())
 
 	second := listedIMAPClient(t, addr, opts...)
 	ctx, cancel := context.WithTimeout(
-		context.Background(), 30*time.Second)
+		t.Context(), 30*time.Second)
 	defer cancel()
 	resp, err := second.ListMessages(ctx, "", "")
 	require.NoError(err)
@@ -177,35 +460,142 @@ func TestIMAPFolderStateOptions_ForceRescanRetainsStatesAndEnumerates(t *testing
 		"forced enumeration must not skip an unchanged mailbox")
 }
 
-func TestIMAPFolderStateSaveOption_PersistsCompletedFolders(t *testing.T) {
+// imapMembershipFlagsJSON reads the saved flags of one membership row.
+func imapMembershipFlagsJSON(
+	t *testing.T, st *store.Store, sourceID int64, mailbox string, uid uint32,
+) string {
+	t.Helper()
+	var flags string
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), st.Rebind(`
+		SELECT flags FROM imap_message_memberships
+		WHERE source_id = ? AND mailbox = ? AND uid = ?
+	`), sourceID, mailbox, uid).Scan(&flags))
+	return flags
+}
+
+const imapMembershipStamp = "1999-01-01 00:00:00"
+
+// stampIMAPMemberships moves updated_at on every membership row to a fixed
+// past value, so imapMembershipsWritten can count the rows a later apply
+// inserted or updated.
+func stampIMAPMemberships(t *testing.T, st *store.Store, sourceID int64) {
+	t.Helper()
+	_, err := st.DB().ExecContext(t.Context(), st.Rebind(`
+		UPDATE imap_message_memberships SET updated_at = ? WHERE source_id = ?
+	`), imapMembershipStamp, sourceID)
+	require.NoError(t, err)
+}
+
+func imapMembershipsWritten(t *testing.T, st *store.Store, sourceID int64) int {
+	t.Helper()
+	var count int
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), st.Rebind(`
+		SELECT COUNT(*) FROM imap_message_memberships
+		WHERE source_id = ? AND updated_at <> ?
+	`), sourceID, imapMembershipStamp).Scan(&count))
+	return count
+}
+
+// TestIMAPFolderStateOptions_RefreshesFlagChangeWithoutModSeq follows a reply
+// made from another mail client through the production wiring: the saved
+// state loader, the stored-membership loader, the listing and the durable
+// apply. The in-memory server reports no mod-sequence, like Proton Mail Bridge
+// or DavMail, so the flag change moves neither UIDNEXT nor the message count.
+func TestIMAPFolderStateOptions_RefreshesFlagChangeWithoutModSeq(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
+	ctx := t.Context()
 	addr, _ := testutil.StartIMAPMemServer(t, map[string]int{"INBOX": 2, "Archive": 1})
+	st := testutil.NewTestStore(t)
+	src, err := st.GetOrCreateSource("imap", "imap://flags@example.com")
+	require.NoError(err)
+
+	first := listedIMAPClient(t, addr)
+	seedObservedIMAPMessages(t, st, src, first)
+	require.NoError(saveIMAPFolderStates(ctx, st, src, first, completedIMAPSyncSummary(t, st, src), 0))
+	require.NoError(first.Close())
+	require.JSONEq(`[]`, imapMembershipFlagsJSON(t, st, src.ID, "INBOX", 2))
+
+	resync := func() {
+		t.Helper()
+		opts := imapFolderStateOptions(st, src, false, testConfigValue(), testDiscardLogger())
+		client := listedIMAPClient(t, addr, opts...)
+		resp, err := client.ListMessages(ctx, "", "")
+		require.NoError(err)
+		require.Empty(resp.Messages, "a flag change must not re-list any message")
+		require.NoError(saveIMAPFolderStates(ctx, st, src, client, completedIMAPSyncSummary(t, st, src), 0))
+		require.NoError(client.Close())
+	}
+
+	testutil.SetIMAPFlags(t, addr, "INBOX", 2, imapapi.FlagAnswered, imapapi.FlagSeen)
+	stampIMAPMemberships(t, st, src.ID)
+	resync()
+	assert.JSONEq(`["\\Answered","\\Seen"]`, imapMembershipFlagsJSON(t, st, src.ID, "INBOX", 2))
+	assert.Equal(1, imapMembershipsWritten(t, st, src.ID),
+		"only the row whose flags changed may be written")
+	assert.Equal(3, imapMembershipRowCount(t, st, src.ID))
+	assert.Zero(imapTombstonedMessageCount(t, st, src.ID))
+
+	stampIMAPMemberships(t, st, src.ID)
+	resync()
+	assert.Zero(imapMembershipsWritten(t, st, src.ID),
+		"a run with no flag change must not write any membership row")
+	assert.JSONEq(`["\\Answered","\\Seen"]`, imapMembershipFlagsJSON(t, st, src.ID, "INBOX", 2))
+}
+
+func TestSaveIMAPFolderStates_UnmappableObservationRollsBackCursor(t *testing.T) {
+	require := require.New(t)
+	addr, _ := testutil.StartIMAPMemServer(t, map[string]int{"INBOX": 1})
 	st := testutil.NewTestStore(t)
 	src, err := st.GetOrCreateSource("imap", "imap://alice@example.com")
 	require.NoError(err)
 
-	client := listedIMAPClient(t, addr, imapFolderStateSaveOption(st, src))
+	client := listedIMAPClient(t, addr)
+	err = saveIMAPFolderStates(
+		t.Context(), st, src, client, completedIMAPSyncSummary(t, st, src), 0)
+	require.Error(err)
+	assert.Contains(t, err.Error(), "resolve IMAP membership")
+	loaded, loadErr := loadIMAPFolderStates(st, src.ID)
+	require.NoError(loadErr)
+	assert.Empty(t, loaded)
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	client.AcknowledgeMessages(ctx, []string{"INBOX|1"})
-	loaded, err := loadIMAPFolderStates(st, src.ID)
+func TestSaveIMAPFolderStates_StatusFailureBlocksDurableApply(t *testing.T) {
+	require := require.New(t)
+	addr, user := testutil.StartIMAPMemServerWithStatusError(
+		t,
+		map[string]int{
+			"INBOX":            0,
+			"[Gmail]/All Mail": 0,
+		},
+		map[string][]imapapi.MailboxAttr{
+			"[Gmail]/All Mail": {imapapi.MailboxAttrAll},
+		},
+		"INBOX",
+	)
+	const messageID = "status-failure-store@example.com"
+	testutil.AppendIMAPMessageWithMessageID(t, user, "INBOX", messageID)
+	testutil.AppendIMAPMessageWithMessageID(t, user, "[Gmail]/All Mail", messageID)
+	st := testutil.NewTestStore(t)
+	src, err := st.GetOrCreateSource("imap", "imap://alice@example.com")
 	require.NoError(err)
-	assert.Empty(loaded, "partial folder acknowledgement must not persist its high water mark")
 
-	client.AcknowledgeMessages(ctx, []string{"INBOX|2"})
-	loaded, err = loadIMAPFolderStates(st, src.ID)
-	require.NoError(err)
-	require.Contains(loaded, "INBOX")
-	assert.Equal(uint32(3), loaded["INBOX"].UIDNext)
-	assert.NotContains(loaded, "Archive")
+	client := listedIMAPClient(t, addr)
+	seedObservedIMAPMessages(t, st, src, client)
+	require.NoError(saveIMAPFolderStates(
+		t.Context(), st, src, client, &gmail.SyncSummary{}, 0))
 
-	client.AcknowledgeMessages(ctx, []string{"Archive|1"})
-	loaded, err = loadIMAPFolderStates(st, src.ID)
+	states, err := st.GetIMAPFolderStates(src.ID)
 	require.NoError(err)
-	require.Contains(loaded, "Archive")
-	assert.Equal(uint32(2), loaded["Archive"].UIDNext)
+	assert.Empty(t, states)
+	known, err := st.GetIMAPKnownUIDs(src.ID)
+	require.NoError(err)
+	assert.Empty(t, known)
+	var membershipCount int
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
+		SELECT COUNT(*) FROM imap_message_memberships WHERE source_id = ?
+	`), src.ID).Scan(&membershipCount))
+	assert.Zero(t, membershipCount)
 }
 
 func TestSaveIMAPFolderStates_StoreRoundTripValues(t *testing.T) {
@@ -214,12 +604,427 @@ func TestSaveIMAPFolderStates_StoreRoundTripValues(t *testing.T) {
 	src, err := st.GetOrCreateSource("imap", "imap://alice@example.com")
 	require.NoError(err)
 
-	require.NoError(st.UpsertIMAPFolderStates(src.ID, []store.IMAPFolderState{
-		{Mailbox: "INBOX", UIDValidity: 42, UIDNext: 100},
-	}))
+	seedIMAPMessage(t, st, src, "INBOX|7", "round-trip@example.com")
+	require.NoError(st.ApplyIMAPMailboxDeltas(src.ID, []store.IMAPMailboxDelta{{
+		Mailbox: "INBOX",
+		State: store.IMAPFolderState{
+			Mailbox: "INBOX", UIDValidity: 42, UIDNext: 100, HighestModSeq: 123456789,
+		},
+		Memberships: []store.IMAPMembershipObservation{{
+			Mailbox: "INBOX", UIDValidity: 42, UID: 7, SourceMessageID: "INBOX|7",
+		}},
+	}}))
 	loaded, err := loadIMAPFolderStates(st, src.ID)
 	require.NoError(err)
 	assert.Equal(t, map[string]imaplib.FolderState{
-		"INBOX": {UIDValidity: 42, UIDNext: 100},
+		"INBOX": {
+			UIDValidity: 42, UIDNext: 100, HighestModSeq: 123456789, KnownUIDs: []uint32{7},
+		},
 	}, loaded)
+}
+
+func TestApplyIMAPMailboxDeltas_ConvertsObservationsAndVanishedUIDs(t *testing.T) {
+	require := require.New(t)
+	st := testutil.NewTestStore(t)
+	src, err := st.GetOrCreateSource("imap", "imap://alice@example.com")
+	require.NoError(err)
+	seedIMAPMessage(t, st, src, "INBOX|1", "removed@example.com")
+	seedIMAPMessage(t, st, src, "INBOX|2", "retained@example.com")
+	seedIMAPMessage(t, st, src, "INBOX|3", "added@example.com")
+	require.NoError(st.ApplyIMAPMailboxDeltas(src.ID, []store.IMAPMailboxDelta{{
+		Mailbox: "INBOX",
+		State: store.IMAPFolderState{
+			Mailbox: "INBOX", UIDValidity: 17, UIDNext: 3, HighestModSeq: 100,
+		},
+		Memberships: []store.IMAPMembershipObservation{
+			{UID: 1, SourceMessageID: "INBOX|1"},
+			{UID: 2, SourceMessageID: "INBOX|2"},
+		},
+	}}))
+
+	summary := completedIMAPSyncSummary(t, st, src)
+	err = applyIMAPMailboxDeltas(t.Context(), st, src, summary.SyncRunID, []imaplib.MailboxDelta{{
+		Mailbox: "INBOX",
+		State: imaplib.FolderState{
+			UIDValidity: 17, UIDNext: 4, HighestModSeq: 101, KnownUIDs: []uint32{2, 3},
+		},
+		ChangedUIDs:  []imapapi.UID{3},
+		VanishedUIDs: []imapapi.UID{1},
+		Incremental:  true,
+	}}, []imaplib.MembershipObservation{{
+		Mailbox: "INBOX", UIDValidity: 17, UID: 3,
+		SourceMessageID: "INBOX|3", RFC822MessageID: "added@example.com",
+		Flags: []string{"\\Flagged"},
+	}}, false)
+	require.NoError(err)
+
+	known, err := st.GetIMAPKnownUIDs(src.ID)
+	require.NoError(err)
+	assert.Equal(t, map[string][]uint32{"INBOX": {2, 3}}, known)
+	states, err := st.GetIMAPFolderStates(src.ID)
+	require.NoError(err)
+	assert.Equal(t, []store.IMAPFolderState{{
+		Mailbox: "INBOX", UIDValidity: 17, UIDNext: 4, HighestModSeq: 101,
+	}}, states)
+}
+
+// TestSaveIMAPFolderStates_MessageGoneMidRunStillPersists is the durable half
+// of the expunge race. The sync treats a message that left the mailbox between
+// enumeration and fetch as handled, so the run finishes without errors and
+// reaches this commit. Nothing ingested that message, so its enumeration
+// observation would find no message row to resolve and would roll back every
+// mailbox cursor in the source.
+func TestSaveIMAPFolderStates_MessageGoneMidRunStillPersists(t *testing.T) {
+	require := require.New(t)
+	addr, _, hideUID := testutil.StartIMAPMemServerWithMissingUID(
+		t, map[string]int{"INBOX": 2}, "INBOX", imapapi.UID(2))
+	hideUID(true)
+	st := testutil.NewTestStore(t)
+	src, err := st.GetOrCreateSource("imap", "imap://alice@example.com")
+	require.NoError(err)
+
+	client := listedIMAPClient(t, addr)
+	results, err := client.GetMessageLabelsBatch(
+		t.Context(), []string{"INBOX|1", "INBOX|2"})
+	require.NoError(err)
+	require.Len(results, 2)
+	require.NoError(results[0].Err)
+	require.ErrorIs(results[1].Err, gmail.ErrMessageGone)
+
+	// Only the survivor was ingested, which is what the run itself would have
+	// stored: the message that left the mailbox was acknowledged, never fetched.
+	seedIMAPMessage(t, st, src, "INBOX|1", "")
+
+	require.NoError(saveIMAPFolderStates(
+		t.Context(), st, src, client, completedIMAPSyncSummary(t, st, src), 0))
+
+	loaded, err := loadIMAPFolderStates(st, src.ID)
+	require.NoError(err)
+	require.Contains(loaded, "INBOX")
+	assert.Equal(t, []uint32{1}, loaded["INBOX"].KnownUIDs)
+}
+
+// TestSaveIMAPFolderStates_LiveMessageWithoutHeadersBlocksPersistence is the
+// other side of that line. The server returned the UID, so the message is
+// still in the mailbox and only its headers are missing. Acknowledging it
+// would drop a live message from the authoritative snapshot, so it stays a
+// fetch error and the commit does not run.
+func TestSaveIMAPFolderStates_LiveMessageWithoutHeadersBlocksPersistence(t *testing.T) {
+	require := require.New(t)
+	addr, _ := testutil.StartIMAPMemServer(t, map[string]int{"INBOX": 2})
+	client := listedIMAPClient(t, addr)
+	// The in-memory server answers a FETCH of a UID expunged by another
+	// session with an empty body rather than leaving it out of the response.
+	testutil.ExpungeIMAPMessage(t, addr, "INBOX", imapapi.UID(2))
+	results, err := client.GetMessageLabelsBatch(
+		t.Context(), []string{"INBOX|1", "INBOX|2"})
+	require.NoError(err)
+	require.Len(results, 2)
+	require.Error(results[1].Err)
+	assert.NotErrorIs(t, results[1].Err, gmail.ErrMessageGone)
+}
+
+// syncedIMAPClient enumerates the server the way a run does and refreshes the
+// labels of every message it listed, so the client ends holding the membership
+// observations the commit will publish.
+func syncedIMAPClient(
+	t *testing.T, addr string, opts ...imaplib.Option,
+) (*imaplib.Client, []gmail.MessageLabelsBatchResult) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	client := listedIMAPClient(t, addr, opts...)
+	var ids []string
+	pageToken := ""
+	for {
+		resp, err := client.ListMessages(ctx, "", pageToken)
+		require.NoError(t, err)
+		for _, msg := range resp.Messages {
+			ids = append(ids, msg.ID)
+		}
+		if resp.NextPageToken == "" {
+			break
+		}
+		pageToken = resp.NextPageToken
+	}
+	if len(ids) == 0 {
+		return client, nil
+	}
+	results, err := client.GetMessageLabelsBatch(ctx, ids)
+	require.NoError(t, err)
+	return client, results
+}
+
+// TestSaveIMAPFolderStates_RepublishGoneUIDRecoversByMessageCount measures
+// what a confirmed-gone UID costs a republish. The server here leaves the UID
+// out of every response, including the recheck, so this is a message that
+// really did leave the mailbox.
+//
+// A republish keeps only what the run read: ApplyIMAPMailboxDeltas answers a
+// Reset delta by deleting every membership row for the mailbox and
+// re-inserting the observations. The UID is therefore deleted, and tombstoned
+// when that was its last mailbox.
+//
+// **The recovery asserted here is the message-count check, and it does not
+// exist on every path.** planMailboxScan reconciles a mailbox by comparing the
+// server's MESSAGES count against the saved UID list, and it runs only when
+// the account is not using QRESYNC -- paths B and C of the sync. A QRESYNC
+// account advances HIGHESTMODSEQ instead and never revisits the mailbox on its
+// own. That gap is why an omission is rechecked before it is believed, and
+// TestOmittedUIDIsRecheckedBeforeItCountsAsGone covers the recheck itself.
+func TestSaveIMAPFolderStates_RepublishGoneUIDRecoversByMessageCount(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	ctx := t.Context()
+	addr, _, hideUID := testutil.StartIMAPMemServerWithMissingUID(
+		t, map[string]int{"INBOX": 2}, "INBOX", imapapi.UID(2))
+	st := testutil.NewTestStore(t)
+	src, err := st.GetOrCreateSource("imap", "imap://alice@example.com")
+	require.NoError(err)
+
+	// Run one: the healthy baseline. No saved state, so the mailbox is
+	// republished and both messages are stored.
+	first, firstLabels := syncedIMAPClient(t, addr)
+	require.Len(firstLabels, 2)
+	require.NoError(firstLabels[0].Err)
+	require.NoError(firstLabels[1].Err)
+	seedObservedIMAPMessages(t, st, src, first)
+	require.NoError(saveIMAPFolderStates(
+		ctx, st, src, first, completedIMAPSyncSummary(t, st, src), 0))
+	require.NoError(first.Close())
+	require.Equal(2, imapMembershipRowCount(t, st, src.ID))
+	require.Zero(imapTombstonedMessageCount(t, st, src.ID))
+
+	// Run two: another republish, with the server leaving UID 2 out of every
+	// FETCH response. The run treats it as gone and finishes without errors,
+	// so the commit proceeds -- which on main it never did.
+	hideUID(true)
+	second, secondLabels := syncedIMAPClient(t, addr)
+	require.Len(secondLabels, 2)
+	require.ErrorIs(secondLabels[1].Err, gmail.ErrMessageGone)
+	seedObservedIMAPMessages(t, st, src, second)
+	require.NoError(saveIMAPFolderStates(
+		ctx, st, src, second, completedIMAPSyncSummary(t, st, src), 0))
+	require.NoError(second.Close())
+
+	assert.Equal(1, imapMembershipRowCount(t, st, src.ID),
+		"a republish deletes the membership of a UID it did not read back")
+	assert.Equal(1, imapTombstonedMessageCount(t, st, src.ID),
+		"losing its last mailbox tombstones the message -- this is the cost")
+
+	// Run three: the server stops hiding the UID. The saved baseline is one
+	// row short of the server's message count, so the mailbox cannot be
+	// skipped, and reading it again restores both the membership and the
+	// message.
+	hideUID(false)
+	third, thirdLabels := syncedIMAPClient(t, addr, imapFolderStateOptions(st, src, false, testConfigValue(), testDiscardLogger())...)
+	// The recovery is the count check, not another republish. The saved
+	// baseline holds one UID and the server reports two, so the mailbox is
+	// read again and the one missing UID is diffed back in.
+	thirdDeltas := third.ObservedMailboxDeltas()
+	require.Len(thirdDeltas, 1)
+	assert.False(thirdDeltas[0].Reset,
+		"the mailbox recovers by diff, not by republishing it again")
+	assert.Equal([]imapapi.UID{2}, thirdDeltas[0].ChangedUIDs)
+	seedObservedIMAPMessages(t, st, src, third)
+	require.NoError(saveIMAPFolderStates(
+		ctx, st, src, third, completedIMAPSyncSummary(t, st, src), 0))
+	require.NoError(third.Close())
+	for _, result := range thirdLabels {
+		require.NoError(result.Err)
+	}
+
+	assert.Equal(2, imapMembershipRowCount(t, st, src.ID),
+		"the next run must read the mailbox again and restore the membership")
+	assert.Zero(imapTombstonedMessageCount(t, st, src.ID),
+		"a message that regains a mailbox must lose its tombstone")
+}
+
+func TestRunScheduledIMAPSync_FilteredDeletionReconciliation(t *testing.T) {
+	assert, require := assert.New(t), require.New(t)
+	addr, user := testutil.StartIMAPMemServer(t, map[string]int{"INBOX": 2, "Trash": 0, "Archive": 0})
+	st, src, cfg, ctx := scheduledIMAPSyncFixture(t, addr)
+	sync := func(skip ...string) {
+		t.Helper()
+		cfg.Sync.IMAPSkipFolders = map[string][]string{src.Identifier: skip}
+		summary, err := runScheduledIMAPSync(ctx, src, st, invocationFromContext(ctx))
+		require.NoError(err)
+		require.Zero(summary.Errors)
+	}
+	// Skipping a folder other than Trash or Junk pauses deletion tracking,
+	// so these syncs archive mail without memberships.
+	sync("Trash", "Archive")
+	require.Zero(imapMembershipRowCount(t, st, src.ID))
+	mover, err := imapclient.DialInsecure(addr, nil)
+	require.NoError(err)
+	t.Cleanup(func() { _ = mover.Close() })
+	require.NoError(mover.Login(testutil.IMAPTestUsername, testutil.IMAPTestPassword).Wait())
+	_, err = mover.Select("INBOX", nil).Wait()
+	require.NoError(err)
+	_, err = mover.Move(imapapi.UIDSetNum(1), "Trash").Wait()
+	require.NoError(err)
+	require.NoError(mover.Close())
+
+	// Skipping only Trash reconciles deletions in the scanned folders.
+	sync("Trash")
+	assert.Equal(1, imapTombstonedMessageCount(t, st, src.ID))
+	assert.Equal(1, imapMembershipRowCount(t, st, src.ID))
+
+	// An incremental reconciling sync catches an expunged import that never got a membership.
+	testutil.AppendIMAPMessageWithMessageID(t, user, "INBOX", "late@example.com")
+	sync("Trash", "Archive")
+	testutil.ExpungeIMAPMessage(t, addr, "INBOX", 3)
+	sync("Trash")
+	assert.Equal(2, imapTombstonedMessageCount(t, st, src.ID))
+	assert.Equal(1, imapMembershipRowCount(t, st, src.ID))
+}
+
+func TestRunScheduledIMAPSync_FilteredSentRefreshesRetainedDraft(t *testing.T) {
+	assert, require := assert.New(t), require.New(t)
+	addr, user := testutil.StartIMAPMemServerWithSpecialUse(t,
+		map[string]int{"INBOX": 0, "Drafts": 0, "Sent": 0, "Trash": 0},
+		map[string][]imapapi.MailboxAttr{
+			"Drafts": {imapapi.MailboxAttrDrafts},
+			"Sent":   {imapapi.MailboxAttrSent},
+		})
+	st, src, cfg, ctx := scheduledIMAPSyncFixture(t, addr)
+	cfg.Sync.IMAPSkipFolders = map[string][]string{src.Identifier: {"Trash"}}
+	sync := func() *gmail.SyncSummary {
+		t.Helper()
+		summary, err := runScheduledIMAPSync(ctx, src, st, invocationFromContext(ctx))
+		require.NoError(err)
+		require.Zero(summary.Errors)
+		return summary
+	}
+	const messageID = "<filtered-sent-refresh@example.com>"
+	draft := testemail.NewMessage().Subject("Draft subject").
+		Header("Message-ID", messageID).Body("draftobsoleteword").CRLF().Bytes()
+	testutil.AppendIMAPRawMessage(t, user, "Drafts", draft)
+	assert.Equal(int64(1), sync().MessagesAdded)
+	id, err := st.GetMessageIDByRFC822ID(t.Context(), src.ID, messageID)
+	require.NoError(err)
+	require.Positive(id)
+	trashLabelID, err := st.EnsureLabel(t.Context(), src.ID, "Trash", "Trash", "system")
+	require.NoError(err)
+	_, err = st.ReconcileMessageLabels(t.Context(), id, []int64{trashLabelID}, false)
+	require.NoError(err)
+
+	sent := testemail.NewMessage().Subject("Sent subject").
+		Header("Message-ID", messageID).
+		To("Final Recipient <final-recipient@example.com>").
+		Cc("Final Copy <final-copy@example.com>").
+		Body("sentfinalword").CRLF().Bytes()
+	testutil.AppendIMAPRawMessage(t, user, "Sent", sent)
+	assert.Equal(int64(1), sync().MessagesUpdated)
+	message, err := st.GetMessage(id)
+	require.NoError(err)
+	assert.Equal("Sent|1", message.SourceMessageID)
+	assert.Equal("Sent subject", message.Subject)
+	assert.Contains(message.BodyText, "sentfinalword")
+	assert.NotContains(message.BodyText, "draftobsoleteword")
+	assert.Equal([]string{"Final Recipient <final-recipient@example.com>"}, message.To)
+	assert.Equal([]string{"Final Copy <final-copy@example.com>"}, message.Cc)
+	assert.ElementsMatch([]string{"Drafts", "Sent", "Trash"}, message.Labels)
+	raw, err := st.GetMessageRaw(id)
+	require.NoError(err)
+	assert.Equal(sent, raw)
+	states, err := st.GetIMAPFolderStates(src.ID)
+	require.NoError(err)
+	require.Len(states, 3)
+
+	summary := sync()
+	assert.Zero(summary.MessagesAdded)
+	assert.Zero(summary.MessagesUpdated)
+	after, err := st.GetMessage(id)
+	require.NoError(err)
+	assert.Equal(message, after)
+	afterStates, err := st.GetIMAPFolderStates(src.ID)
+	require.NoError(err)
+	assert.Equal(states, afterStates)
+}
+
+func scheduledIMAPSyncFixture(t *testing.T, addr string) (*store.Store, *store.Source, *config.Config, context.Context) {
+	t.Helper()
+	host, portText, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portText)
+	require.NoError(t, err)
+	imapCfg := &imaplib.Config{Host: host, Port: port, Username: testutil.IMAPTestUsername}
+	st := testutil.NewTestStore(t)
+	src, err := st.GetOrCreateSource(sourceTypeIMAP, imapCfg.Identifier())
+	require.NoError(t, err)
+	configJSON, err := imapCfg.ToJSON()
+	require.NoError(t, err)
+	require.NoError(t, st.UpdateSourceSyncConfig(t.Context(), src.ID, configJSON))
+	src, err = st.GetSourceByID(src.ID)
+	require.NoError(t, err)
+	home := t.TempDir()
+	cfg := &config.Config{HomeDir: home, Data: config.DataConfig{DataDir: home}}
+	require.NoError(t, imaplib.SaveCredentials(cfg.TokensDir(), src.Identifier, testutil.IMAPTestPassword))
+	return st, src, cfg, testInvocationContext(t.Context(), cfg, invocationOptions{})
+}
+
+// A download failure clears once a complete scan of its mailbox no longer
+// finds the message. Failures in mailboxes the scan skipped stay, and so does
+// an attachment failure for a message still archived.
+func TestApplyIMAPMailboxDeltas_SettlesFailuresForDeletedMessages(t *testing.T) {
+	require := require.New(t)
+	st := testutil.NewTestStore(t)
+	src, err := st.GetOrCreateSource("imap", "imap://alice@example.com")
+	require.NoError(err)
+	seedIMAPMessage(t, st, src, "INBOX|5", "attachment@example.com")
+	failed, err := st.StartSync(src.ID, "full")
+	require.NoError(err)
+	for _, item := range []struct{ id, kind string }{
+		{"INBOX|2", "fetch_error"}, {"INBOX|4", "fetch_error"},
+		{"INBOX|5", "attachment_error"}, {"Archive|9", "fetch_error"},
+		{"All Mail|7", "fetch_error"}, {"Renumbered|8", "fetch_error"},
+	} {
+		require.NoError(st.RecordSyncRunItemContext(t.Context(), store.SyncRunItem{SyncRunID: failed, SourceMessageID: item.id, Phase: "fetch", Status: store.SyncRunItemStatusError, ErrorKind: item.kind}))
+	}
+	require.NoError(st.FailSync(failed, "completed with 4 errors"))
+	require.NoError(st.UpsertIMAPFolderStates(src.ID, []store.IMAPFolderState{
+		{Mailbox: "All Mail", UIDValidity: 17, UIDNext: 8},
+		{Mailbox: "Renumbered", UIDValidity: 3, UIDNext: 9},
+	}))
+
+	summary := completedIMAPSyncSummary(t, st, src)
+	// A rebuilt snapshot in the same UIDVALIDITY epoch still confirms deletion;
+	// a new epoch renumbers UIDs, so it confirms nothing.
+	require.NoError(applyIMAPMailboxDeltas(t.Context(), st, src, summary.SyncRunID, []imaplib.MailboxDelta{
+		{Mailbox: "INBOX", State: imaplib.FolderState{UIDValidity: 17, UIDNext: 6, KnownUIDs: []uint32{2, 3, 5}}},
+		{Mailbox: "All Mail", Reset: true, State: imaplib.FolderState{UIDValidity: 17, UIDNext: 8, KnownUIDs: []uint32{1}}},
+		{Mailbox: "Renumbered", Reset: true, State: imaplib.FolderState{UIDValidity: 4, UIDNext: 9, KnownUIDs: []uint32{1}}},
+	}, nil, true))
+
+	items, err := st.ListUnresolvedSyncItemErrors(t.Context(), src.ID)
+	require.NoError(err)
+	var ids []string
+	for _, item := range items {
+		ids = append(ids, item.SourceMessageID)
+	}
+	assert.ElementsMatch(t, []string{"INBOX|2", "INBOX|5", "Archive|9", "Renumbered|8"}, ids)
+}
+
+// A complete topology without a mailbox confirms the mailbox and its
+// messages are gone.
+func TestApplyIMAPMailboxDeltas_SettlesFailuresInDeletedMailbox(t *testing.T) {
+	require := require.New(t)
+	st := testutil.NewTestStore(t)
+	src, err := st.GetOrCreateSource("imap", "imap://alice@example.com")
+	require.NoError(err)
+	failed, err := st.StartSync(src.ID, "full")
+	require.NoError(err)
+	require.NoError(st.RecordSyncRunItemContext(t.Context(), store.SyncRunItem{SyncRunID: failed, SourceMessageID: "Archive|9", Phase: "fetch", Status: store.SyncRunItemStatusError, ErrorKind: "fetch_error"}))
+	require.NoError(st.FailSync(failed, "completed with 1 errors"))
+
+	summary := completedIMAPSyncSummary(t, st, src)
+	require.NoError(applyIMAPMailboxDeltas(t.Context(), st, src, summary.SyncRunID, []imaplib.MailboxDelta{
+		{Mailbox: "INBOX", State: imaplib.FolderState{UIDValidity: 17, UIDNext: 2, KnownUIDs: []uint32{1}}},
+	}, nil, false))
+
+	items, err := st.ListUnresolvedSyncItemErrors(t.Context(), src.ID)
+	require.NoError(err)
+	assert.Empty(t, items)
 }

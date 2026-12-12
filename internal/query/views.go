@@ -3,16 +3,32 @@ package query
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"go.kenn.io/msgvault/internal/identityindex"
 )
 
 // QueryResult holds raw SQL query results in a columnar format.
 type QueryResult struct {
-	Columns  []string `json:"columns"`
-	Rows     [][]any  `json:"rows"`
-	RowCount int      `json:"row_count"`
+	Columns  []string        `json:"columns"`
+	Rows     [][]any         `json:"rows"`
+	RowCount int             `json:"row_count"`
+	Cache    *CacheFreshness `json:"cache,omitempty"`
+}
+
+// CacheFreshness describes the committed analytics publication used by a SQL
+// result. The engine sets its generation while holding the cache read lock;
+// callers may add source-database drift details after the query completes.
+type CacheFreshness struct {
+	Generation       string    `json:"generation"`
+	PublishedAt      time.Time `json:"published_at"`
+	StaleReason      string    `json:"stale_reason,omitempty"`
+	PendingAdditions int64     `json:"pending_additions,omitempty"`
+	Building         bool      `json:"building,omitempty"`
 }
 
 // SQLQuerier is implemented by engines that support raw SQL queries.
@@ -22,10 +38,11 @@ type SQLQuerier interface {
 
 // probeColumns checks which columns exist in a Parquet file.
 // Returns a set of column names present in the schema.
-// On any error, returns an empty map (callers supply defaults).
+// Missing optional schemas return an empty map (callers supply defaults).
+// Context cancellation remains an error so incomplete probes are not cached.
 func probeColumns(
-	db *sql.DB, pathPattern string, hivePartitioning bool,
-) map[string]bool {
+	ctx context.Context, db *sql.DB, pathPattern string, hivePartitioning bool,
+) (map[string]bool, error) {
 	cols := make(map[string]bool)
 	hiveOpt := ""
 	if hivePartitioning {
@@ -36,9 +53,9 @@ func probeColumns(
 		"DESCRIBE SELECT * FROM read_parquet('%s'%s)",
 		escaped, hiveOpt,
 	)
-	rows, err := db.Query(q)
+	rows, err := db.QueryContext(ctx, q)
 	if err != nil {
-		return cols
+		return cols, ctx.Err()
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
@@ -53,9 +70,9 @@ func probeColumns(
 		}
 	}
 	if rows.Err() != nil {
-		return cols
+		return cols, ctx.Err()
 	}
-	return cols
+	return cols, ctx.Err()
 }
 
 // viewDef holds the parameters needed to create one DuckDB view
@@ -107,51 +124,73 @@ func buildViewSQL(def viewDef, probedCols map[string]bool) string {
 		selectClause += ", " + strings.Join(extra, ", ")
 	}
 
+	filter := ""
+	if def.name == datasetMessages && probedCols["conversation_tier"] {
+		filter = " WHERE conversation_tier='full'"
+	}
 	return fmt.Sprintf(
-		"CREATE OR REPLACE VIEW %s AS %s FROM read_parquet('%s'%s)",
-		def.name, selectClause, escaped, hiveOpt,
+		"CREATE OR REPLACE VIEW %s AS %s FROM read_parquet('%s'%s)%s",
+		def.name, selectClause, escaped, hiveOpt, filter,
 	)
 }
 
 // probeAllOptionalColumns probes Parquet schemas for all tables that
 // have optional columns, returning a map of table name -> column set.
 // Used by both RegisterViews and RegisterViewsWithColumns.
-func probeAllOptionalColumns(db *sql.DB, analyticsDir string) map[string]map[string]bool {
+func probeAllOptionalColumns(ctx context.Context, db *sql.DB, analyticsDir string) (map[string]map[string]bool, error) {
 	msgGlob := filepath.Join(analyticsDir, datasetMessages, "**", "*.parquet")
 	tablePath := func(name string) string {
 		return filepath.Join(analyticsDir, name, "*.parquet")
 	}
-	return map[string]map[string]bool{
-		datasetMessages:      probeColumns(db, msgGlob, true),
-		datasetParticipants:  probeColumns(db, tablePath(datasetParticipants), false),
-		datasetConversations: probeColumns(db, tablePath(datasetConversations), false),
-		"attachments":        probeColumns(db, tablePath("attachments"), false),
-		"sources":            probeColumns(db, tablePath("sources"), false),
-		"message_recipients": probeColumns(db, tablePath("message_recipients"), false),
+	cols := make(map[string]map[string]bool)
+	for _, table := range []string{datasetMessages, datasetParticipants, datasetConversations, "attachments", "sources", "message_recipients"} {
+		path := tablePath(table)
+		partitioned := table == datasetMessages
+		if partitioned {
+			path = msgGlob
+		}
+		var err error
+		cols[table], err = probeColumns(ctx, db, path, partitioned)
+		if err != nil {
+			return nil, err
+		}
 	}
+	return cols, nil
 }
 
 // RegisterViews creates DuckDB views over the Parquet files in
 // analyticsDir. Each view normalises types and supplies defaults
 // for optional columns that may be absent in older cache files.
-func RegisterViews(db *sql.DB, analyticsDir string) error {
-	optCols := probeAllOptionalColumns(db, analyticsDir)
-	return RegisterViewsWithColumns(db, analyticsDir, optCols)
+func RegisterViews(ctx context.Context, db *sql.DB, analyticsDir string) error {
+	optCols, err := probeAllOptionalColumns(ctx, db, analyticsDir)
+	if err != nil {
+		return err
+	}
+	return RegisterViewsWithColumns(ctx, db, analyticsDir, optCols)
 }
 
 // RegisterViewsWithColumns is like RegisterViews but uses pre-computed
 // optional column info instead of probing Parquet schemas. Used by
 // NewDuckDBEngine which already probed columns during initialisation.
-func RegisterViewsWithColumns(db *sql.DB, analyticsDir string, optCols map[string]map[string]bool) error {
-	if err := createBaseViews(db, analyticsDir, optCols); err != nil {
+func RegisterViewsWithColumns(ctx context.Context, db *sql.DB, analyticsDir string, optCols map[string]map[string]bool) error {
+	if err := createBaseViews(ctx, db, analyticsDir, optCols); err != nil {
 		return fmt.Errorf("create base views: %w", err)
 	}
-	return createConvenienceViews(db)
+	if err := createRelationshipActivityView(ctx, db, analyticsDir); err != nil {
+		return err
+	}
+	if err := createMessageRecordsView(ctx, db, analyticsDir); err != nil {
+		return err
+	}
+	return createConvenienceViews(ctx, db)
 }
 
 // createBaseViews creates the raw Parquet-backed views using the
 // pre-computed optional column map so no additional Parquet probes occur.
-func createBaseViews(db *sql.DB, analyticsDir string, optCols map[string]map[string]bool) error {
+func createBaseViews(ctx context.Context, db *sql.DB, analyticsDir string, optCols map[string]map[string]bool) error {
+	if _, err := db.ExecContext(ctx, "CREATE OR REPLACE VIEW mailbox_state AS SELECT * FROM read_parquet('"+quoteIdentitySQLPath(filepath.Join(analyticsDir, "mailbox_state", "*.parquet"))+"')"); err != nil {
+		return fmt.Errorf("create mailbox state view: %w", err)
+	}
 	msgGlob := filepath.Join(
 		analyticsDir, datasetMessages, "**", "*.parquet",
 	)
@@ -184,8 +223,11 @@ func createBaseViews(db *sql.DB, analyticsDir string, optCols map[string]map[str
 					"CAST(snippet AS VARCHAR) AS snippet",
 					"CAST(size_estimate AS BIGINT) AS size_estimate",
 					"COALESCE(TRY_CAST(has_attachments AS BOOLEAN), false) AS has_attachments",
+					"CAST(archive_only AS BOOLEAN) AS archive_only",
 				},
 				optionalCols: []optionalCol{
+					{name: "account_address", replaceExpr: "CAST(account_address AS VARCHAR) AS account_address", defaultExpr: "NULL::VARCHAR AS account_address"},
+					{name: "account_path", replaceExpr: "CAST(account_path AS VARCHAR) AS account_path", defaultExpr: "NULL::VARCHAR AS account_path"},
 					{
 						name:        "attachment_count",
 						replaceExpr: "COALESCE(TRY_CAST(attachment_count AS INTEGER), 0) AS attachment_count",
@@ -197,9 +239,19 @@ func createBaseViews(db *sql.DB, analyticsDir string, optCols map[string]map[str
 						defaultExpr: "NULL::BIGINT AS sender_id",
 					},
 					{
+						name:        "owner_participant_id",
+						replaceExpr: "TRY_CAST(owner_participant_id AS BIGINT) AS owner_participant_id",
+						defaultExpr: "NULL::BIGINT AS owner_participant_id",
+					},
+					{
 						name:        messageTypeDimension,
 						replaceExpr: "COALESCE(CAST(message_type AS VARCHAR), '') AS message_type",
 						defaultExpr: "'' AS message_type",
+					},
+					{
+						name:        "list_id",
+						replaceExpr: "CAST(list_id AS VARCHAR) AS list_id",
+						defaultExpr: "NULL::VARCHAR AS list_id",
 					},
 					{
 						name:        "deleted_at",
@@ -245,16 +297,29 @@ func createBaseViews(db *sql.DB, analyticsDir string, optCols map[string]map[str
 					"CAST(recipient_type AS VARCHAR) AS recipient_type",
 					"CAST(display_name AS VARCHAR) AS display_name",
 				},
-				optionalCols: []optionalCol{{
-					// Envelope address snapshot (cache schema v17). The ''
-					// default keeps pre-v17 caches readable: an empty
-					// envelope makes identity filters fall back to
-					// participant matching (see
-					// buildIdentityPredicateCondition).
-					name:        "email_address",
-					replaceExpr: "COALESCE(CAST(email_address AS VARCHAR), '') AS email_address",
-					defaultExpr: "'' AS email_address",
-				}},
+				optionalCols: []optionalCol{
+					{
+						// Resolved recipient address (cache schema v26): the
+						// header address when one was recorded, otherwise the
+						// participant's current address. NULL only for
+						// participants without an email address.
+						name:        "email_address",
+						replaceExpr: "CAST(email_address AS VARCHAR) AS email_address",
+						defaultExpr: "NULL::VARCHAR AS email_address",
+					},
+					{
+						// Header address exactly as recorded (cache schema
+						// v26); NULL when none was — chat, calendar, and mail
+						// ingested before the store column existed. Identity
+						// filters key on its presence (see
+						// buildIdentityPredicateCondition); a cache without
+						// the column reads as NULL and falls back to
+						// participant matching.
+						name:        "envelope_address",
+						replaceExpr: "CAST(envelope_address AS VARCHAR) AS envelope_address",
+						defaultExpr: "NULL::VARCHAR AS envelope_address",
+					},
+				},
 			},
 			probe: colsFor("message_recipients"),
 		},
@@ -287,11 +352,18 @@ func createBaseViews(db *sql.DB, analyticsDir string, optCols map[string]map[str
 					"CAST(size AS BIGINT) AS size",
 					"CAST(filename AS VARCHAR) AS filename",
 				},
-				optionalCols: []optionalCol{{
-					name:        "mime_type",
-					replaceExpr: "COALESCE(CAST(mime_type AS VARCHAR), '') AS mime_type",
-					defaultExpr: "'' AS mime_type",
-				}},
+				optionalCols: []optionalCol{
+					{
+						name:        "mime_type",
+						replaceExpr: "COALESCE(CAST(mime_type AS VARCHAR), '') AS mime_type",
+						defaultExpr: "'' AS mime_type",
+					},
+					{
+						name:        "attachment_metadata",
+						replaceExpr: "TRY_CAST(attachment_metadata AS VARCHAR) AS attachment_metadata",
+						defaultExpr: "NULL::VARCHAR AS attachment_metadata",
+					},
+				},
 			},
 			probe: colsFor("attachments"),
 		},
@@ -366,9 +438,102 @@ func createBaseViews(db *sql.DB, analyticsDir string, optCols map[string]map[str
 			probe = map[string]bool{}
 		}
 		stmt := buildViewSQL(d.def, probe)
-		if _, err := db.Exec(stmt); err != nil {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("create view %s: %w", d.def.name, err)
 		}
+	}
+	return nil
+}
+
+func hasNormalizedRelationshipActivity(analyticsDir string) (bool, error) {
+	activityFiles, err := filepath.Glob(filepath.Join(analyticsDir, identityindex.DatasetActivity, "*", "*.parquet"))
+	if err != nil {
+		return false, fmt.Errorf("find relationship activity: %w", err)
+	}
+	return len(activityFiles) > 0, nil
+}
+
+// The normalized relationship view is used by internal query paths even when
+// legacy analytical views are disabled.
+func createRelationshipActivityView(ctx context.Context, db *sql.DB, analyticsDir string) error {
+	hasActivity, err := hasNormalizedRelationshipActivity(analyticsDir)
+	if err != nil {
+		return err
+	}
+	if hasActivity {
+		parquet := func(dataset string, hive bool) string {
+			glob := filepath.Join(analyticsDir, dataset, "*.parquet")
+			options := ""
+			if hive {
+				glob = filepath.Join(analyticsDir, dataset, "**", "*.parquet")
+				options = ", hive_partitioning=true, union_by_name=true"
+			}
+			return "read_parquet('" + quoteIdentitySQLPath(glob) + "'" + options + ")"
+		}
+		relation := identityindex.ExpandedActivityRelation(
+			parquet(identityindex.DatasetActivity, true),
+			parquet(datasetConversationParticipants, false),
+			parquet(datasetParticipants, false),
+			parquet(datasetParticipantClusters, false),
+			parquet(datasetOwnerParticipants, false),
+		)
+		if _, err := db.ExecContext(ctx, "CREATE OR REPLACE VIEW relationship_activity_expanded AS SELECT * FROM "+relation); err != nil {
+			return fmt.Errorf("create relationship activity view: %w", err)
+		}
+	}
+	return nil
+}
+
+// refreshRelationshipQuerySets loads excluded and owner event message IDs and owner canonicals once
+// per committed cache publication, avoiding sparse-fact scans on each request.
+func refreshRelationshipQuerySets(ctx context.Context, db *sql.DB, analyticsDir string) error {
+	if analyticsDir == "" {
+		return nil
+	}
+	hasActivity, err := hasNormalizedRelationshipActivity(analyticsDir)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(analyticsDir, identityindex.DatasetActivity, "**", "*.parquet")
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin relationship query set refresh: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, "CREATE OR REPLACE TEMP TABLE relationship_activity_exclusions AS SELECT message_id FROM read_parquet('"+quoteIdentitySQLPath(path)+"', hive_partitioning=true, union_by_name=true) WHERE canonical_id IS NULL AND (unsent OR email_invite)")
+	if err != nil {
+		return errors.Join(fmt.Errorf("load activity exclusion IDs: %w", err), tx.Rollback())
+	}
+	ownerSQL := "SELECT NULL::BIGINT AS canonical_id WHERE false"
+	// Match the expanded view: unpartitioned caches have no normalized activity.
+	if hasActivity {
+		canon := "(" + identityindex.CanonicalParticipantsSQL(
+			fmt.Sprintf("read_parquet('%s')", quoteIdentitySQLPath(filepath.Join(analyticsDir, datasetParticipants, "*.parquet"))),
+			fmt.Sprintf("read_parquet('%s')", quoteIdentitySQLPath(filepath.Join(analyticsDir, datasetParticipantClusters, "*.parquet"))),
+		) + ")"
+		owners := fmt.Sprintf("read_parquet('%s')", quoteIdentitySQLPath(filepath.Join(analyticsDir, datasetOwnerParticipants, "*.parquet")))
+		// Source-native is_from_me messages can identify an owner absent from owner_participants.
+		ownerSQL = fmt.Sprintf(`
+  %s
+  UNION
+  SELECT canonical_id FROM read_parquet('%s', hive_partitioning=true, union_by_name=true)
+  WHERE canonical_id IS NOT NULL AND is_owner AND NOT email_invite`,
+			identityindex.OwnerCanonicalsSQL(owners, canon), quoteIdentitySQLPath(path))
+	}
+	_, err = tx.ExecContext(ctx, "CREATE OR REPLACE TEMP TABLE relationship_owner_canonicals AS "+ownerSQL)
+	if err != nil {
+		return errors.Join(fmt.Errorf("load relationship owner canonicals: %w", err), tx.Rollback())
+	}
+	eventSQL := "SELECT NULL::BIGINT AS message_id WHERE false"
+	if hasActivity {
+		// Sparse activity marks is_owner only on direct rows with a confirmed owner canonical or the is_from_me owner sender, so roster expansion adds no owner-attended events.
+		eventSQL = "SELECT message_id FROM read_parquet('" + quoteIdentitySQLPath(path) + "', hive_partitioning=true, union_by_name=true) WHERE entry_kind IN ('event', 'meeting') AND is_owner AND NOT email_invite"
+	}
+	if _, err := tx.ExecContext(ctx, "CREATE OR REPLACE TEMP TABLE relationship_owner_event_messages AS "+eventSQL); err != nil {
+		return errors.Join(fmt.Errorf("load owner event message IDs: %w", err), tx.Rollback())
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit relationship query set refresh: %w", err)
 	}
 	return nil
 }
@@ -376,7 +541,7 @@ func createBaseViews(db *sql.DB, analyticsDir string, optCols map[string]map[str
 // createConvenienceViews builds higher-level views on top of the
 // base Parquet views. Each view joins or aggregates the base views
 // to provide ready-to-query datasets.
-func createConvenienceViews(db *sql.DB) error {
+func createConvenienceViews(ctx context.Context, db *sql.DB) error {
 	views := []struct {
 		name string
 		sql  string
@@ -389,7 +554,7 @@ func createConvenienceViews(db *sql.DB) error {
 		{"analytical_entries", sqlAnalyticalEntries},
 	}
 	for _, v := range views {
-		if _, err := db.Exec(v.sql); err != nil {
+		if _, err := db.ExecContext(ctx, v.sql); err != nil {
 			return fmt.Errorf("create view %s: %w", v.name, err)
 		}
 	}
@@ -398,12 +563,88 @@ func createConvenienceViews(db *sql.DB) error {
 
 // sqlAnalyticalEntriesParticipantLabel renders the canonical participant
 // label used by every analytical participant list: display name, then phone
-// number, then email address, then empty string. alias is the participants
+// number, then email address, then numeric X ID, then empty string. alias is the participants
 // table alias. Any query that rebuilds participant labels outside the
 // analytical_entries view (the explore/files page-enrichment fast paths)
 // must use this so labels cannot drift from the view's.
 func sqlAnalyticalEntriesParticipantLabel(alias string) string {
-	return "COALESCE(NULLIF(" + alias + ".display_name, ''), NULLIF(" + alias + ".phone_number, ''), " + alias + ".email_address, '')"
+	return "COALESCE(NULLIF(" + alias + ".display_name, ''), NULLIF(" + alias + ".phone_number, ''), NULLIF(" + alias + ".email_address, ''), " + identityindex.ParticipantIdentifierExpr(alias, "") + ", '')"
+}
+
+// buildNarrowAnalyticalEntriesCTE renders the scalar part of
+// analytical_entries without its archive-wide participant-list aggregates.
+// Listing fast paths page or count this relation before enriching only the
+// returned rows with participant facts.
+func buildNarrowAnalyticalEntriesCTE(name string) string {
+	return buildScalarAnalyticalEntriesCTE(name, true)
+}
+
+// buildNarrowFileEntriesCTE omits the per-message attachment summary because
+// Files joins the individual attachment rows and never consumes those totals.
+func buildNarrowFileEntriesCTE(name string) string {
+	return buildScalarAnalyticalEntriesCTE(name, false)
+}
+
+func buildScalarAnalyticalEntriesCTE(name string, includeAttachmentSummary bool) string {
+	return buildScalarAnalyticalEntriesCTEWithSource(name, includeAttachmentSummary, "s.account_email", "m.archive_only", "")
+}
+
+// A non-empty where filters the message rows. Cache datasets already exclude
+// Cold rooms, so only live SQLite reads pass the policy predicate.
+func buildScalarAnalyticalEntriesCTEWithSource(name string, includeAttachmentSummary bool, sourceIdentifier, archiveOnly, where string) string {
+	if where != "" {
+		where = `
+	WHERE ` + where
+	}
+	attachmentColumns := `
+		CAST(0 AS BIGINT) AS attachment_count,
+		CAST(0 AS BIGINT) AS attachment_size`
+	attachmentJoin := ""
+	if includeAttachmentSummary {
+		attachmentColumns = `
+		COALESCE(att.attachment_count, 0) AS attachment_count,
+		COALESCE(att.attachment_size, 0) AS attachment_size`
+		attachmentJoin = `
+	LEFT JOIN (
+		SELECT message_id, COUNT(*) AS attachment_count,
+			COALESCE(SUM(size), 0) AS attachment_size
+		FROM attachments GROUP BY message_id
+	) att ON att.message_id = m.id`
+	}
+	return name + ` AS NOT MATERIALIZED (
+	SELECT
+		m.id AS message_id,
+		m.source_id,
+		COALESCE(s.source_type, '') AS source_type,
+		COALESCE(` + sourceIdentifier + `, '') AS source_identifier,
+		COALESCE(mailbox.inbox_state, 'unknown') AS inbox_state,
+		COALESCE(mailbox.read_state, 'unknown') AS read_state,
+		m.source_message_id,
+		m.conversation_id,
+		COALESCE(c.source_conversation_id, '') AS source_conversation_id,
+		COALESCE(CAST(c.conversation_type AS VARCHAR), '') AS conversation_type,
+		COALESCE(c.title, '') AS conversation_title,
+		COALESCE(m.message_type, '') AS message_type,
+		m.list_id,
+		m.sender_id,
+		COALESCE(` + identityindex.RelayAddressSubquery("m.id", "message_recipients") + `, NULLIF(sender.email_address, ''), NULLIF(sender.phone_number, ''), ` + identityindex.ParticipantIdentifierExpr("sender", "") + `, '') AS sender_identifier,
+		` + sqlAnalyticalEntriesParticipantLabel("sender") + ` AS sender_display,
+		COALESCE(NULLIF(` + identityindex.SenderEnvelopeDomainExpr(identityindex.RelayAddressSubquery("m.id", "message_recipients")) + `, ''), sender.domain, '') AS sender_domain,
+		m.sent_at AS occurred_at,
+		COALESCE(m.subject, '') AS subject,
+		COALESCE(m.snippet, '') AS snippet,
+		m.is_from_me,
+		m.size_estimate,
+		m.deleted_at IS NOT NULL AS internally_deleted,
+		` + archiveOnly + ` AS archive_only,
+		m.deleted_from_source_at IS NOT NULL AS deleted_from_source,
+		COALESCE(m.has_attachments, false) AS has_attachments,` + attachmentColumns + `
+	FROM messages m
+	JOIN sources s ON s.id = m.source_id
+	LEFT JOIN mailbox_state mailbox ON mailbox.message_id = m.id
+	LEFT JOIN conversations c ON c.id = m.conversation_id
+	LEFT JOIN participants sender ON sender.id = m.sender_id` + attachmentJoin + where + `
+)`
 }
 
 // sqlAnalyticalEntries normalizes every durable message-shaped source row.
@@ -442,22 +683,26 @@ SELECT
     m.source_id,
     COALESCE(s.source_type, '') AS source_type,
     COALESCE(s.account_email, '') AS source_identifier,
+    COALESCE(mailbox.inbox_state, 'unknown') AS inbox_state,
+    COALESCE(mailbox.read_state, 'unknown') AS read_state,
     m.source_message_id,
     m.conversation_id,
     COALESCE(c.source_conversation_id, '') AS source_conversation_id,
-    COALESCE(c.conversation_type, '') AS conversation_type,
+    COALESCE(CAST(c.conversation_type AS VARCHAR), '') AS conversation_type,
     COALESCE(c.title, '') AS conversation_title,
     COALESCE(m.message_type, '') AS message_type,
+    m.list_id,
     m.sender_id,
-    COALESCE(NULLIF(sender.email_address, ''), NULLIF(sender.phone_number, ''), '') AS sender_identifier,
-    COALESCE(NULLIF(sender.display_name, ''), NULLIF(sender.phone_number, ''), sender.email_address, '') AS sender_display,
-    COALESCE(sender.domain, '') AS sender_domain,
+    COALESCE(` + identityindex.RelayAddressSubquery("m.id", "message_recipients") + `, NULLIF(sender.email_address, ''), NULLIF(sender.phone_number, ''), ` + identityindex.ParticipantIdentifierExpr("sender", "") + `, '') AS sender_identifier,
+    ` + sqlAnalyticalEntriesParticipantLabel("sender") + ` AS sender_display,
+    COALESCE(NULLIF(` + identityindex.SenderEnvelopeDomainExpr(identityindex.RelayAddressSubquery("m.id", "message_recipients")) + `, ''), sender.domain, '') AS sender_domain,
     m.sent_at AS occurred_at,
     COALESCE(m.subject, '') AS subject,
     COALESCE(m.snippet, '') AS snippet,
     m.is_from_me,
 	m.size_estimate,
 	m.deleted_at IS NOT NULL AS internally_deleted,
+	m.archive_only,
     m.deleted_from_source_at IS NOT NULL AS deleted_from_source,
     COALESCE(m.has_attachments, false) AS has_attachments,
     COALESCE(att.attachment_count, 0) AS attachment_count,
@@ -470,6 +715,7 @@ SELECT
     COALESCE(conv_part.participant_domains, []::VARCHAR[]) AS conversation_participant_domains
 FROM messages m
 JOIN sources s ON s.id = m.source_id
+LEFT JOIN mailbox_state mailbox ON mailbox.message_id = m.id
 LEFT JOIN conversations c ON c.id = m.conversation_id
 LEFT JOIN participants sender ON sender.id = m.sender_id
 LEFT JOIN message_participant_facts recip ON recip.message_id = m.id
@@ -484,7 +730,7 @@ LEFT JOIN (
 // sqlVMessages: messages with sender resolved via dual-path
 // (message_recipients for email, messages.sender_id for chat)
 // and labels as sorted JSON array.
-const sqlVMessages = `
+var sqlVMessages = `
 CREATE OR REPLACE VIEW v_messages AS
 SELECT
     m.id,
@@ -509,31 +755,7 @@ SELECT
     ) AS labels,
     m.deleted_from_source_at
 FROM messages m
-LEFT JOIN (
-    SELECT
-        mr.message_id,
-        FIRST(p.email_address) AS from_email,
-        FIRST(
-            COALESCE(NULLIF(TRIM(mr.display_name), ''), NULLIF(TRIM(p.display_name), ''), NULLIF(p.phone_number, ''), p.email_address, '')
-        ) AS from_name,
-        FIRST(p.domain) AS from_domain,
-        FIRST(COALESCE(p.phone_number, '')) AS from_phone
-    FROM message_recipients mr
-    JOIN participants p ON p.id = mr.participant_id
-    WHERE mr.recipient_type = 'from'
-    GROUP BY mr.message_id
-) ms ON ms.message_id = m.id
-LEFT JOIN (
-    SELECT
-        msg.id AS message_id,
-        COALESCE(p.email_address, '') AS from_email,
-        COALESCE(p.display_name, '') AS from_name,
-        COALESCE(p.domain, '') AS from_domain,
-        COALESCE(p.phone_number, '') AS from_phone
-    FROM messages msg
-    JOIN participants p ON p.id = msg.sender_id
-    WHERE msg.sender_id IS NOT NULL
-) ds ON ds.message_id = m.id AND ms.message_id IS NULL
+` + sqlMessageSenderJoins + `
 LEFT JOIN (
     SELECT
         ml.message_id,
@@ -545,16 +767,16 @@ LEFT JOIN (
 `
 
 // sqlVSenders: per-sender aggregates.
-const sqlVSenders = `
+var sqlVSenders = `
 CREATE OR REPLACE VIEW v_senders AS
 SELECT
-    p.email_address AS from_email,
-    COALESCE(
-        NULLIF(TRIM(FIRST(mr.display_name)), ''),
-        NULLIF(TRIM(FIRST(p.display_name)), ''),
+    ` + identityindex.SenderAddressExpr("mr", "p") + ` AS from_email,
+    FIRST(CASE WHEN mr.is_relayed THEN mr.email_address ELSE COALESCE(
+        NULLIF(TRIM(mr.display_name), ''),
+        NULLIF(TRIM(p.display_name), ''),
         p.email_address
-    ) AS from_name,
-    p.domain AS from_domain,
+    ) END) AS from_name,
+    ` + identityindex.SenderDomainExpr("mr", "p") + ` AS from_domain,
     COUNT(*) AS message_count,
     SUM(m.size_estimate) AS total_size,
     COALESCE(SUM(att.attachment_size), 0) AS attachment_size,
@@ -573,22 +795,22 @@ LEFT JOIN (
     GROUP BY message_id
 ) att ON att.message_id = m.id
 WHERE mr.recipient_type = 'from'
-GROUP BY p.email_address, p.domain
+GROUP BY ` + identityindex.SenderAddressExpr("mr", "p") + `, ` + identityindex.SenderDomainExpr("mr", "p") + `
 `
 
 // sqlVDomains: per-domain aggregates.
-const sqlVDomains = `
+var sqlVDomains = `
 CREATE OR REPLACE VIEW v_domains AS
 SELECT
-    p.domain,
+    ` + identityindex.SenderDomainExpr("mr", "p") + ` AS domain,
     COUNT(*) AS message_count,
     SUM(m.size_estimate) AS total_size,
-    COUNT(DISTINCT p.email_address) AS sender_count
+    COUNT(DISTINCT ` + identityindex.SenderAddressExpr("mr", "p") + `) AS sender_count
 FROM message_recipients mr
 JOIN participants p ON p.id = mr.participant_id
 JOIN messages m ON m.id = mr.message_id
 WHERE mr.recipient_type = 'from'
-GROUP BY p.domain
+GROUP BY ` + identityindex.SenderDomainExpr("mr", "p") + `
 `
 
 // sqlVLabels: label name with message count and total size.
@@ -628,3 +850,49 @@ LEFT JOIN message_recipients mr ON mr.message_id = m.id
 LEFT JOIN participants p ON p.id = mr.participant_id
 GROUP BY c.id, c.source_conversation_id, c.title, c.conversation_type
 `
+
+// sqlMessageSenderJoins resolves a message's From recipient before its direct
+// sender. Separate fragments let page queries bound each input before aggregation.
+var sqlMessageSenderJoins = sqlMessageSenderJoinsStart + sqlMessageSenderJoinsMiddle + sqlMessageSenderJoinsEnd
+
+var sqlMessageSenderJoinsStart = `LEFT JOIN (
+    SELECT
+        mr.message_id,
+        FIRST(` + identityindex.SenderAddressExpr("mr", "p") + `) AS from_email,
+        FIRST(
+            ` + recipientNameExpr("mr", "p") + `
+        ) AS from_name,
+        FIRST(` + identityindex.SenderDomainExpr("mr", "p") + `) AS from_domain,
+        FIRST(COALESCE(p.phone_number, '')) AS from_phone
+    FROM message_recipients mr
+    JOIN participants p ON p.id = mr.participant_id
+    WHERE mr.recipient_type = 'from'`
+
+var sqlMessageSenderJoinsMiddle = `
+    GROUP BY mr.message_id
+) ms ON ms.message_id = m.id
+LEFT JOIN (
+    SELECT
+        msg.id AS message_id,
+        COALESCE(p.email_address, '') AS from_email,
+        ` + directSenderNameExpr("p", "") + ` AS from_name,
+        COALESCE(p.domain, '') AS from_domain,
+        COALESCE(p.phone_number, '') AS from_phone
+    FROM messages msg
+    JOIN participants p ON p.id = msg.sender_id
+    WHERE msg.sender_id IS NOT NULL`
+
+const sqlMessageSenderJoinsEnd = `
+) ds ON ds.message_id = m.id AND ms.message_id IS NULL`
+
+// sqlPageSenderLabels reuses v_messages' sender relation with bounded inputs.
+// Only the page label falls back from an unnamed direct sender to its identifier.
+func sqlPageSenderLabels(messageIDs string) string {
+	return `SELECT m.id AS sender_message_id,
+		COALESCE(NULLIF(TRIM(COALESCE(ms.from_name, ds.from_name)), ''),
+			NULLIF(COALESCE(ms.from_phone, ds.from_phone), ''), ms.from_email, ds.from_email, '') AS sender_label
+	FROM messages m
+	` + sqlMessageSenderJoinsStart + " AND mr.message_id IN (" + messageIDs + ")" +
+		sqlMessageSenderJoinsMiddle + " AND msg.id IN (" + messageIDs + ")" + sqlMessageSenderJoinsEnd + `
+	WHERE m.id IN (` + messageIDs + `)`
+}

@@ -2,11 +2,13 @@ package discord
 
 import (
 	"encoding/json"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/msgvault/internal/attachmentpolicy"
 	"go.kenn.io/msgvault/internal/store"
 )
 
@@ -200,6 +202,7 @@ func TestDecodeAndMapRetainsUnknownAttachmentAndEmbedFields(t *testing.T) {
 		Filename: "diagram.png", MimeType: "image/png", Size: 4096,
 		StoragePath:        "https://cdn.discordapp.com/attachments/800/asset-1/diagram.png",
 		SourceAttachmentID: "discord:asset-1", MediaType: "image", Width: 640, Height: 480,
+		State: attachmentpolicy.StatePending,
 	}}, got.Attachments)
 	assert.Contains(got.BodyText, "release details")
 	assert.Contains(got.BodyText, "Release 2.0")
@@ -296,17 +299,19 @@ func TestMapDiscordAttachments(t *testing.T) {
 		},
 	}}
 
-	got := mapAttachments(msg.Attachments)
+	got := mapAttachments(msg.Attachments, msg.Flags)
 	assert.Equal([]store.AttachmentRef{
 		{
 			Filename: "image.png", MimeType: "image/png", Size: 4096,
 			StoragePath:        "https://cdn.discordapp.com/attachments/1/a1/image.png",
 			SourceAttachmentID: "discord:a1", MediaType: "image", Width: 640, Height: 480,
+			State: attachmentpolicy.StatePending,
 		},
 		{
 			Filename: "voice.ogg", MimeType: "audio/ogg", Size: 8192,
 			StoragePath:        "https://cdn.discordapp.com/attachments/1/a2/voice.ogg",
 			SourceAttachmentID: "discord:a2", MediaType: "audio", DurationMS: 1250,
+			State: attachmentpolicy.StatePending,
 		},
 	}, got)
 
@@ -315,4 +320,37 @@ func TestMapDiscordAttachments(t *testing.T) {
 	assert.True(mapped.Message.HasAttachments)
 	assert.Equal(2, mapped.Message.AttachmentCount)
 	assert.Equal(got, mapped.Attachments)
+}
+
+func TestMapDiscordVoiceMessageMetadata(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	voice := &Message{
+		Type: 0, Flags: discordVoiceMessageFlag,
+		Attachments: []Attachment{
+			{ID: "empty", Filename: "empty.ogg", ContentType: "audio/ogg", Duration: 5.94},
+			{ID: "wave", Filename: "voice.ogg", ContentType: "audio/ogg", Duration: 5.94, Waveform: "%%%"},
+		},
+	}
+	mapped, err := mapMessage(voice, 10, 20)
+	require.NoError(err)
+	assert.JSONEq(`{"discord_message_type":0,"discord_message_flags":8192}`, string(mapped.Metadata))
+	assert.JSONEq(`{"discord":{}}`, mapped.Attachments[0].Metadata)
+	assert.JSONEq(`{"discord":{"waveform":"%%%"}}`, mapped.Attachments[1].Metadata)
+	assert.Equal("audio", mapped.Attachments[0].MediaType)
+	assert.Equal(int64(5940), mapped.Attachments[0].DurationMS)
+
+	for _, flags := range []int{0, discordVoiceMessageFlag - 1} {
+		mapped, err := mapMessage(&Message{
+			Type: 0, Flags: flags,
+			Attachments: []Attachment{{ID: "ordinary", Filename: "voice.ogg", ContentType: "audio/ogg", Waveform: "%%%"}},
+		}, 10, 20)
+		require.NoError(err)
+		if flags == 0 {
+			assert.NotContains(string(mapped.Metadata), "discord_message_flags")
+		} else {
+			assert.Contains(string(mapped.Metadata), `"discord_message_flags":`+strconv.Itoa(flags))
+		}
+		assert.Empty(mapped.Attachments[0].Metadata)
+	}
 }

@@ -2,32 +2,66 @@ package cmd
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	stdsync "sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/spf13/cobra"
+	"go.kenn.io/kit/embedlocal"
+	"go.kenn.io/kit/telemetry/posthog"
 	"go.kenn.io/msgvault/internal/api"
+	"go.kenn.io/msgvault/internal/beeper"
+	"go.kenn.io/msgvault/internal/bland"
+	"go.kenn.io/msgvault/internal/carddav"
 	"go.kenn.io/msgvault/internal/circleback"
+	"go.kenn.io/msgvault/internal/clirun"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/deletion"
 	"go.kenn.io/msgvault/internal/discord"
+	"go.kenn.io/msgvault/internal/export"
+	"go.kenn.io/msgvault/internal/gcal"
 	"go.kenn.io/msgvault/internal/gmail"
 	"go.kenn.io/msgvault/internal/granola"
+	"go.kenn.io/msgvault/internal/hex"
+	imaplib "go.kenn.io/msgvault/internal/imap"
+	"go.kenn.io/msgvault/internal/jobctx"
+	"go.kenn.io/msgvault/internal/kataevidence"
+	"go.kenn.io/msgvault/internal/logging"
 	"go.kenn.io/msgvault/internal/meetingimport"
-	"go.kenn.io/msgvault/internal/microsoft"
+	"go.kenn.io/msgvault/internal/messageimport"
+	"go.kenn.io/msgvault/internal/msmail"
+	"go.kenn.io/msgvault/internal/muesli"
+	"go.kenn.io/msgvault/internal/notionmeetings"
 	"go.kenn.io/msgvault/internal/oauth"
+	"go.kenn.io/msgvault/internal/operations"
+	"go.kenn.io/msgvault/internal/peoplesweep"
+	"go.kenn.io/msgvault/internal/personagenda"
+	"go.kenn.io/msgvault/internal/personenrichment"
+	"go.kenn.io/msgvault/internal/personfacts"
+	"go.kenn.io/msgvault/internal/personmatch"
+	"go.kenn.io/msgvault/internal/plaud"
+	"go.kenn.io/msgvault/internal/pocket"
+	"go.kenn.io/msgvault/internal/provideridentity"
 	"go.kenn.io/msgvault/internal/query"
+	"go.kenn.io/msgvault/internal/rederive"
 	"go.kenn.io/msgvault/internal/scheduler"
 	"go.kenn.io/msgvault/internal/search"
 	"go.kenn.io/msgvault/internal/store"
@@ -35,12 +69,16 @@ import (
 	"go.kenn.io/msgvault/internal/syncerr"
 	"go.kenn.io/msgvault/internal/synctechsms"
 	"go.kenn.io/msgvault/internal/teams"
+	"go.kenn.io/msgvault/internal/telemetry"
+	"go.kenn.io/msgvault/internal/twilio"
+	"go.kenn.io/msgvault/internal/vector/visual"
 	"golang.org/x/oauth2"
 )
 
 var serveCmd = &cobra.Command{
-	Use:   "serve",
-	Short: "Run msgvault as a daemon with scheduled sync",
+	Use:         "serve",
+	Annotations: map[string]string{strictConfigAnnotation: "required"},
+	Short:       "Run msgvault as a daemon with scheduled sync",
 	Long: `Run msgvault as a long-running daemon that syncs email accounts on schedule.
 
 The daemon runs in the foreground and performs:
@@ -100,7 +138,10 @@ var runDerivedCacheSubprocess = func(ctx context.Context, analyticsDir string) e
 		// auto_build_cache=false, PostgreSQL) deliberately leaves absent;
 		// the caller reports the cache stale instead.
 		readiness, inspectErr := query.InspectCacheReadiness(analyticsDir)
-		if inspectErr != nil || readiness == query.CacheAbsent {
+		if inspectErr == nil && readiness == query.CacheAbsent {
+			return api.ErrIdentityCacheBuildRequired
+		}
+		if inspectErr != nil {
 			return err
 		}
 		return executeBuildCacheSubprocessMode(ctx, buildCacheModeFull)
@@ -109,6 +150,12 @@ var runDerivedCacheSubprocess = func(ctx context.Context, analyticsDir string) e
 }
 
 var (
+	prepareServeSchema = func(ctx context.Context, s *store.Store) (func(context.Context) error, error) {
+		return s.PrepareSchemaForDaemonContext(ctx)
+	}
+	prepareServeAnalyticsEngine         = prepareDaemonAnalyticsEngine
+	registerServePersonEnrichmentJob    = registerPersonEnrichmentJob
+	startServeVectorInit                = startVectorInit
 	importDiscordSourceForScheduledRun  = importDiscordSource
 	rebuildCacheAfterScheduledSourceRun = rebuildCacheAfterScheduledSync
 	startServeAPIServer                 = func(server *api.Server, listener net.Listener) error {
@@ -124,24 +171,71 @@ type serveRuntimeScheduler interface {
 	Stop() context.Context
 }
 
+// serveSchedulers stops every daemon scheduler and reports when all have drained.
+type serveSchedulers []serveRuntimeScheduler
+
+func (s serveSchedulers) Stop() context.Context {
+	stopped := make([]context.Context, 0, len(s))
+	for _, sched := range s {
+		stopped = append(stopped, sched.Stop())
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		for _, done := range stopped {
+			<-done.Done()
+		}
+		cancel()
+	}()
+	return ctx
+}
+
+// newServeSchedulers returns the daemon scheduler, whose jobs hold the
+// operation gate, and one for Beeper media delivery. A media upload can run
+// for minutes, so that job takes the gate only around its Store writes.
+// Media passes do not count as activity; shutdown cancels and drains them.
+func newServeSchedulers(
+	syncFunc scheduler.SyncFunc, logger *slog.Logger, idle scheduler.WorkTracker, gate api.LabeledOperationGate,
+	capture func(string, map[string]any) error,
+) (*scheduler.Scheduler, *scheduler.Scheduler) {
+	sched := scheduler.New(syncFunc).WithLogger(logger).
+		WithWorkTracker(combineWorkTrackers(scheduleIdleWorkTracker(idle), labelWorkTracker(gate, "a scheduled sync")))
+	media := scheduler.New(nil).WithLogger(logger)
+	if capture != nil {
+		for _, target := range []*scheduler.Scheduler{sched, media} {
+			target.WithCompletion(func() { _ = capture(telemetry.EventSyncFinished, map[string]any{"surface": "web"}) })
+		}
+	}
+	return sched, media
+}
+
 type serveRuntimeOperationGate interface {
 	StartDrain()
 	Wait(ctx context.Context) error
 }
 
 func init() {
+	addServeConfigFlags(serveCmd)
 	rootCmd.AddCommand(serveCmd)
 	rootCmd.AddCommand(daemonCmd)
 	addServeLifecycleCommands(serveCmd)
 }
 
 func runServe(cmd *cobra.Command, args []string) error {
-	// Validate security posture before doing any work
-	if err := cfg.Server.ValidateSecure(); err != nil {
+	state := invocationFromCommand(cmd)
+	if state == nil || state.cfg == nil || state.logger == nil {
+		return errors.New("configuration is unavailable")
+	}
+	state.liveMailClients = true
+	// Resolve the interface before reserving a listener. Credential creation
+	// waits until this process owns the daemon lock.
+	configured := state.cfg
+	cfg, _, err := restartServeConfig(cmd, state)
+	if err != nil {
 		return err
 	}
-	if cfg.Server.APIKey != "" && len(cfg.Server.APIKey) < 16 {
-		logger.Warn("api_key is very short — use a randomly generated key of at least 32 characters")
+	logger := state.logger
+	if runtime := findAnyDaemonRuntimeContext(cmd.Context(), cfg.Data.DataDir); runtime != nil {
+		return daemonOwnerLockHeldError{url: urlFromDaemonRuntime(runtime)}
 	}
 
 	// Missing provider credentials should not prevent the daemon from serving
@@ -161,10 +255,16 @@ func runServe(cmd *cobra.Command, args []string) error {
 	if bindAddr == "" {
 		bindAddr = defaultDaemonBindAddr
 	}
-	apiListener, err := listenServeAPI(bindAddr, cfg.Server.APIPort)
+	port, err := restartListenPort(cfg.Server.APIPort)
 	if err != nil {
 		return err
 	}
+	apiListener, err := listenServeAPI(cmd.Context(), bindAddr, port)
+	if err != nil {
+		_ = os.Remove(restartPortPath(cfg.Data.DataDir))
+		return err
+	}
+	logger.Info("Server listener bound", "address", apiListener.Addr().String(), "bind_source", cfg.BindAddressSource())
 	listenerReserved := true
 	defer func() {
 		if listenerReserved {
@@ -184,6 +284,13 @@ func runServe(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("claim daemon ownership: %w", err)
 	}
+	_ = os.Remove(restartPortPath(cfg.Data.DataDir))
+	if !cfg.Server.HasCredentialSource() && !cfg.Server.AllowInsecure && cfg.Server.AuthenticationKey() != "" {
+		logger.Info("Server API credential is persisted", "path", cfg.ServerKeyFilePath())
+	}
+	if cfg.Server.AuthenticationKey() != "" && len(cfg.Server.AuthenticationKey()) < 16 {
+		logger.Warn("api_key is very short — use a randomly generated key of at least 32 characters")
+	}
 	heartbeatCtx, stopHeartbeat := context.WithCancel(cmd.Context())
 	heartbeatDone := make(chan struct{})
 	go func() {
@@ -196,6 +303,12 @@ func runServe(cmd *cobra.Command, args []string) error {
 		if err := ownership.Close(); err != nil {
 			logger.Warn("release daemon ownership failed", "error", err)
 		}
+	}()
+	telemetryReporter := telemetry.NewReporterOrDisabled(telemetry.Options{
+		DataDir: cfg.Data.DataDir, Version: Version, Commit: Commit,
+	})
+	defer func() {
+		_ = telemetryReporter.Close()
 	}()
 	setStartupPhase := func(phase string) {
 		if err := ownership.SetStartupPhase(phase); err != nil {
@@ -213,10 +326,13 @@ func runServe(cmd *cobra.Command, args []string) error {
 	}
 	var analyticsInit *daemonAnalyticsInitHandle
 	var vectorInit *vectorInitHandle
+	var mcpInitDone <-chan struct{}
+	var cardDAVReconcileDone <-chan struct{}
+	var policyDone <-chan struct{}
 	resourceCleanupSafe := true
 	defer func() {
 		if !resourceCleanupSafe {
-			logger.Warn("archive database cleanup skipped", "error", "HTTP shutdown did not complete")
+			logger.Warn("archive database cleanup skipped", "error", "daemon shutdown did not complete safely")
 			return
 		}
 		if err := closeDaemonStoreAfterInitializers(s, analyticsInit, vectorInit); err != nil {
@@ -235,10 +351,28 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// remaining move is SIGKILL on a writing process. Cancelling here stops it
 	// at the next batch boundary, keeps every batch already committed, and
 	// leaves the migration unmarked so the next start resumes.
-	if err := s.InitSchemaContext(cmd.Context()); err != nil {
+	finishUpgrade, err := prepareServeSchema(cmd.Context(), s)
+	if err != nil {
 		return fmt.Errorf("init schema: %w", err)
 	}
+	failedUnfinishedImports, err := s.FailUnfinishedSyncOperationsContext(cmd.Context())
+	if err != nil {
+		return fmt.Errorf("recover unfinished historical imports: %w", err)
+	}
+	if failedUnfinishedImports > 0 {
+		logger.Warn("marked historical imports abandoned by the previous daemon as failed",
+			"count", failedUnfinishedImports)
+	}
 	logger.Info("daemon startup step complete", "step", "init_archive_schema")
+	if err := recoverNativeOperationRunsAtStartup(cmd.Context(), s, logger); err != nil {
+		return err
+	}
+	if cfg == nil {
+		return errors.New("conversation policy configuration is unavailable")
+	}
+	if err := cfg.ConversationPolicySettings().Validate(); err != nil {
+		return fmt.Errorf("configure conversation policy: %w", err)
+	}
 	// Legacy [identity] migration is deferred to the first scheduled sync's
 	// runPostSourceCreateMigrations call, which fires AFTER that sync's
 	// confirmDefaultIdentity. Calling the migration here would race
@@ -250,8 +384,17 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// (which may open files and run migrations) respects Ctrl+C.
 	ctx, cancel := context.WithCancel(cmd.Context())
 	defer cancel()
-	idleTracker := newDaemonIdleTracker(cfg, cancel)
+	idleTracker := newDaemonIdleTracker(cfg, cancel, logger)
 	operationGate := api.NewSerialOperationGate()
+	var upgradePending, upgradeFailed atomic.Bool
+	var upgradeRelease func()
+	upgradeReady := make(chan struct{})
+	policyReady := make(chan struct{})
+	if finishUpgrade != nil {
+		upgradePending.Store(true)
+	} else {
+		close(upgradeReady)
+	}
 	// Closed on shutdown so cached pack readers don't hold attachment pack
 	// files open past the daemon's lifetime (blocks deletion on Windows).
 	attachmentMaint, err := newAttachmentMaintenance(
@@ -265,16 +408,51 @@ func runServe(cmd *cobra.Command, args []string) error {
 			_ = attachmentMaint.close()
 		}
 	}()
+	var initialAnalyticsEngine query.Engine
+	analyticsServerStarted := false
+	defer func() {
+		if resourceCleanupSafe && !analyticsServerStarted && initialAnalyticsEngine != nil {
+			_ = initialAnalyticsEngine.Close()
+		}
+	}()
+	// Due analytics cache rebuilds run here, off the scheduled job that asked
+	// for them, so a sync never holds the operation gate for a cache build.
+	cacheRefresher := newBackgroundCacheRefresher(ctx, nil, afterArchiveUpgrade{ready: policyReady, work: idleTracker})
+	daemonCacheRefresher = cacheRefresher
+	defer func() { daemonCacheRefresher = nil }()
+	cacheRefresherShutdown := false
+	defer func() {
+		if cacheRefresherShutdown {
+			return
+		}
+		if err := shutdownBackgroundCacheRefresher(cacheRefresher); err != nil {
+			resourceCleanupSafe = false
+			return
+		}
+		cacheRefresherShutdown = true
+	}()
+	defer func() {
+		if policyDone == nil {
+			return
+		}
+		cancel()
+		select {
+		case <-policyDone:
+		case <-time.After(serveAPIShutdownTimeout):
+			resourceCleanupSafe = false
+			logger.Warn("conversation policy refresh did not stop; retaining archive resources")
+		}
+	}()
 	blobStore := attachmentMaint.blob
 
 	// Vector misconfiguration still fails startup fast; the expensive
 	// backend open/migrate/backfill runs in the background after the API
 	// server is listening (startVectorInit below), so the TUI and other
 	// clients are not blocked by vector maintenance.
-	if err := precheckVectorFeatures(dbPath); err != nil {
+	if err := precheckVectorFeatures(dbPath, cfg); err != nil {
 		return fmt.Errorf("vector features: %w", err)
 	}
-	if !cfg.Vector.Enabled {
+	if !cfg.Vector.AnyLaneEnabled() {
 		logger.Info("daemon startup step", "step", "skip_vector_backend", "enabled", false)
 	}
 
@@ -284,7 +462,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	engine, analyticsMode, cacheOutcome, analyticsAsync, engineErr := prepareDaemonAnalyticsEngine(
+	engine, analyticsMode, cacheOutcome, analyticsAsync, engineErr := prepareServeAnalyticsEngine(
 		ctx, cfg, s, startupCacheIntent,
 	)
 	if startupCacheIntent != startupCacheBuildIntentNone && !analyticsAsync {
@@ -301,18 +479,16 @@ func runServe(cmd *cobra.Command, args []string) error {
 		}
 		return engineErr
 	}
-	initialAnalyticsEngine := engine
-	analyticsServerStarted := false
-	defer func() {
-		if resourceCleanupSafe && !analyticsServerStarted && initialAnalyticsEngine != nil {
-			_ = initialAnalyticsEngine.Close()
-		}
-	}()
+	engine, analyticsMode, engineErr = prepareUpgradeSQLReader(cfg, s, engine, analyticsMode, finishUpgrade != nil)
+	if engineErr != nil {
+		return engineErr
+	}
+	initialAnalyticsEngine = engine
 	if !analyticsAsync {
 		logger.Info("daemon startup step complete", "step", "init_analytics_engine")
 	}
 
-	getOAuthMgr := oauthManagerCache()
+	getOAuthMgr := oauthManagerCache(invocationFromCommand(cmd))
 
 	// Create sync function for the scheduler. Under scan-and-fill the
 	// Syncer no longer needs an enqueuer — newly-ingested messages get
@@ -320,14 +496,27 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// by the background startVectorInit) discovers them on its next run, so
 	// the sync path no longer threads the vector features.
 	syncFunc := func(ctx context.Context, email string) error {
+		ctx = withInvocation(ctx, state)
 		return runScheduledSource(ctx, attachmentMaint, true, func(ctx context.Context) error {
-			return runScheduledSync(ctx, email, s, getOAuthMgr)
+			return runScheduledSync(ctx, email, s, getOAuthMgr, state)
 		})
 	}
 
 	// Create and configure scheduler
-	sched := scheduler.New(syncFunc).WithLogger(logger).
-		WithWorkTracker(combineWorkTrackers(idleTracker, labelWorkTracker(operationGate, "a scheduled sync")))
+	state.syncFailures = &telemetry.SyncFailures{Capture: telemetryReporter.Capture}
+	state.syncAttempts = newSyncAttempts(ctx, s, cfg.Sync.AlertCommand, logger)
+	sched, mediaSched := newServeSchedulers(syncFunc, logger, idleTracker, operationGate, telemetryReporter.Capture)
+	sched.WithRunWrapper(state.syncAttempts.wrap)
+	sched.WithAccountPreemptionPolicy(func(identifier string) bool {
+		return scheduledSyncPreemptible(ctx, s, identifier, logger)
+	})
+	cardDAVController, err := api.NewCardDAVController(cfg, s, logger)
+	if err != nil {
+		return fmt.Errorf("configure CardDAV: %w", err)
+	}
+	cardDAVController.SetConnectionScheduleReconciler(func(name string, cardDAVConfig config.CardDAVConfig, service api.CardDAVOperations) error {
+		return reconcileCardDAVSchedulerJob(sched, cardDAVConfig, service, logger, name, state, upgradePending.Load)
+	})
 
 	// Add all scheduled accounts
 	count, errs := sched.AddAccountsFromConfig(cfg)
@@ -354,15 +543,53 @@ func runServe(cmd *cobra.Command, args []string) error {
 		if err := sched.AddJob(scheduler.Job{
 			Name:     jobName,
 			Schedule: source.Schedule,
-			Run: func(ctx context.Context) error {
+			Run: invocationBoundJobRun(state, func(ctx context.Context) error {
 				return runScheduledSource(ctx, attachmentMaint, true, func(ctx context.Context) error {
-					return runConfiguredSynctechSMSSourceWithStore(ctx, s, source)
+					return runScheduledSynctechSMSSource(ctx, s, source)
 				})
-			},
+			}),
 		}); err != nil {
 			logger.Error("failed to schedule synctech-sms source", "source", source.Name, "error", err)
 		} else {
 			logger.Info("scheduled synctech-sms source", "source", source.Name, "schedule", source.Schedule)
+		}
+	}
+
+	for _, source := range cfg.WhatsAppApple {
+		if source.Enabled && source.Schedule == "" {
+			logger.Warn("whatsapp apple source is enabled without a schedule", "source", source.Name)
+		}
+	}
+	for _, source := range cfg.ScheduledWhatsAppAppleSources() {
+		jobName, _ := api.SchedulerJobNameForSource("whatsapp", source.Phone)
+		if err := sched.AddJob(scheduler.Job{
+			Name:     jobName,
+			Schedule: source.Schedule,
+			Run: invocationBoundJobRun(state, func(ctx context.Context) error {
+				return runScheduledSource(ctx, attachmentMaint, false, func(ctx context.Context) error {
+					return runScheduledWhatsAppApple(ctx, s, source)
+				})
+			}),
+		}); err != nil {
+			logger.Error("failed to schedule whatsapp apple source", "source", source.Name, "error", err)
+		}
+	}
+	if cfg.IMessage.Enabled {
+		if cfg.IMessage.Schedule == "" {
+			logger.Warn("imessage is enabled without a schedule")
+		} else {
+			jobName, _ := api.SchedulerJobNameForSource(sourceTypeAppleMessages, localValue)
+			if err := sched.AddJob(scheduler.Job{
+				Name:     jobName,
+				Schedule: cfg.IMessage.Schedule,
+				Run: invocationBoundJobRun(state, func(ctx context.Context) error {
+					return runScheduledSource(ctx, attachmentMaint, true, func(ctx context.Context) error {
+						return runScheduledIMessage(ctx, s, cfg.IMessage)
+					})
+				}),
+			}); err != nil {
+				logger.Error("failed to schedule imessage", "error", err)
+			}
 		}
 	}
 
@@ -388,11 +615,11 @@ func runServe(cmd *cobra.Command, args []string) error {
 		if err := sched.AddJob(scheduler.Job{
 			Name:     jobName,
 			Schedule: source.Schedule,
-			Run: func(ctx context.Context) error {
+			Run: invocationBoundJobRun(state, func(ctx context.Context) error {
 				return runScheduledSource(ctx, attachmentMaint, false, func(ctx context.Context) error {
 					return runConfiguredGCalSync(ctx, s, source)
 				})
-			},
+			}),
 		}); err != nil {
 			logger.Error("failed to schedule gcal source", "source", source.Name, "error", err)
 		} else {
@@ -402,18 +629,72 @@ func runServe(cmd *cobra.Command, args []string) error {
 	if err := registerAttachmentMaintenanceJob(sched, attachmentMaint); err != nil {
 		return fmt.Errorf("schedule attachment maintenance: %w", err)
 	}
+	if err := registerAttachmentPackJob(sched, attachmentMaint); err != nil {
+		return fmt.Errorf("schedule attachment packing: %w", err)
+	}
+	if err := registerSQLiteMaintenanceJob(sched, s); err != nil {
+		return fmt.Errorf("schedule SQLite maintenance: %w", err)
+	}
+	if err := registerFilenameDiscoveryJob(sched, s); err != nil {
+		return fmt.Errorf("schedule filename discovery: %w", err)
+	}
+	if err := configureBeeperMediaJob(ctx, mediaSched, operationGate, s, blobStore,
+		filepath.Join(cfg.Data.DataDir, "tmp", "beeper-media"), cfg.AttachmentsDir(), cfg.Integrations.Docbank, logger); err != nil {
+		logger.Warn("Beeper media submission unavailable", "error", err)
+	}
+	if err := configureRecordingReferenceJob(ctx, mediaSched, operationGate, s, cfg.Integrations.Docbank, logger); err != nil {
+		logger.Warn("Recording reference submission unavailable", "error", err)
+	}
+	if err := registerActivityProjectionJob(
+		sched, s, cfg.Activity, logger); err != nil {
+		return fmt.Errorf("schedule activity projection: %w", err)
+	}
+	if cfg.People.Sweep.Enabled {
+		if err := cfg.People.Sweep.Validate(); err != nil {
+			return fmt.Errorf("validate people sweep: %w", err)
+		}
+	}
+	if err := addPeopleSweepJob(
+		sched, cfg.People.Sweep, newPeopleSweepScheduledRun(cfg, s),
+	); err != nil {
+		return fmt.Errorf("schedule people sweep: %w", err)
+	}
+	if err := registerServePersonEnrichmentJob(
+		ctx, sched, s, cfg.People.Enrichment, personEnrichmentRuntimeCredentials{
+			Suppression: personEnrichmentEnvironmentLookup(cfg),
+			Provider:    personEnrichmentProviderCredentialLookup(cfg),
+		}); err != nil {
+		return fmt.Errorf("schedule person enrichment: %w", err)
+	}
 
 	if cfg.Beeper.Enabled && cfg.Beeper.Schedule == "" {
 		logger.Warn("beeper is enabled but has no schedule — the daemon will not sync it; its freshness will eventually go stale",
 			"hint", `set a cron schedule (e.g. "*/30 * * * *") on the [beeper] entry`)
 	}
 	if cfg.Beeper.Enabled && cfg.Beeper.Schedule != "" {
-		if err := registerScheduledBeeperJob(sched, cfg.Beeper.Schedule, attachmentMaint, func(ctx context.Context) error {
+		if err := registerScheduledBeeperJob(sched, cfg.Beeper.Schedule, attachmentMaint, invocationBoundJobRun(state, func(ctx context.Context) error {
 			return runConfiguredBeeperSync(ctx, s)
-		}); err != nil {
+		})); err != nil {
 			logger.Error("failed to schedule beeper sync", "error", err)
 		} else {
 			logger.Info("scheduled beeper sync", "schedule", cfg.Beeper.Schedule)
+		}
+	}
+
+	if cfg.Matrix.Enabled && cfg.Matrix.Schedule == "" {
+		logger.Warn("matrix is enabled but has no schedule — the daemon will not sync it",
+			"hint", `set a cron schedule (e.g. "*/30 * * * *") on the [matrix] entry`)
+	}
+	if cfg.Matrix.Enabled && cfg.Matrix.Schedule != "" {
+		if err := sched.AddJob(scheduler.Job{
+			Name: api.MatrixJobName, Schedule: cfg.Matrix.Schedule, Preemptible: true,
+			Run: invocationBoundJobRun(state, func(ctx context.Context) error {
+				return runConfiguredMatrixSync(ctx, s, matrixMediaMutation(attachmentMaint))
+			}),
+		}); err != nil {
+			logger.Error("failed to schedule matrix sync", "error", err)
+		} else {
+			logger.Info("scheduled matrix sync", "schedule", cfg.Matrix.Schedule)
 		}
 	}
 
@@ -423,13 +704,14 @@ func runServe(cmd *cobra.Command, args []string) error {
 	}
 	if cfg.Slack.Enabled && cfg.Slack.Schedule != "" {
 		if err := sched.AddJob(scheduler.Job{
-			Name:     api.SlackJobName,
-			Schedule: cfg.Slack.Schedule,
-			Run: func(ctx context.Context) error {
+			Name:        api.SlackJobName,
+			Schedule:    cfg.Slack.Schedule,
+			Preemptible: true,
+			Run: invocationBoundJobRun(state, func(ctx context.Context) error {
 				return runScheduledSource(ctx, attachmentMaint, true, func(ctx context.Context) error {
 					return runConfiguredSlackSync(ctx, s)
 				})
-			},
+			}),
 		}); err != nil {
 			logger.Error("failed to schedule slack sync", "error", err)
 		} else {
@@ -437,8 +719,130 @@ func runServe(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Meeting sources (Granola/Circleback) mirror the gcal treatment: warn
+	if cfg.Inline.Enabled && cfg.Inline.Schedule == "" {
+		logger.Warn("inline is enabled but has no schedule; set [inline].schedule to sync automatically")
+	}
+	if cfg.Inline.Enabled && cfg.Inline.Schedule != "" {
+		if err := sched.AddJob(scheduler.Job{
+			Name: api.InlineJobName, Schedule: cfg.Inline.Schedule, Preemptible: true,
+			Run: invocationBoundJobRun(state, func(ctx context.Context) error {
+				return runScheduledSource(ctx, attachmentMaint, true, func(ctx context.Context) error {
+					return runConfiguredInlineSync(ctx, s)
+				})
+			}),
+		}); err != nil {
+			logger.Error("failed to schedule inline sync", "error", err)
+		}
+	}
+
+	for _, source := range cfg.FacebookComments {
+		if source.Enabled && source.Schedule == "" {
+			logger.Warn("Facebook comments profile is enabled but has no schedule", "profile", source.Identifier)
+		}
+	}
+	for _, source := range cfg.ScheduledFacebookCommentsSources() {
+		if err := registerScheduledFacebookCommentsJob(sched, source, attachmentMaint, invocationBoundJobRun(state, func(ctx context.Context) error {
+			return runConfiguredFacebookCommentsSync(ctx, s, source)
+		})); err != nil {
+			logger.Error("failed to schedule Facebook comments", "profile", source.Identifier, "error", err)
+		}
+	}
+
+	for _, source := range cfg.InstagramComments {
+		if source.Enabled && source.Schedule == "" {
+			logger.Warn("Instagram comments profile is enabled but has no schedule", "profile", source.Identifier)
+		}
+	}
+	for _, source := range cfg.ScheduledInstagramCommentsSources() {
+		if err := registerScheduledInstagramCommentsJob(sched, source, attachmentMaint, invocationBoundJobRun(state, func(ctx context.Context) error {
+			return runConfiguredInstagramCommentsSync(ctx, s, source)
+		})); err != nil {
+			logger.Error("failed to schedule Instagram comments", "profile", source.Identifier, "error", err)
+		}
+		if !source.Mentions {
+			continue
+		}
+		if err := registerScheduledInstagramMentionsJob(sched, source, attachmentMaint, invocationBoundJobRun(state, func(ctx context.Context) error {
+			return runConfiguredInstagramMentionsSync(ctx, s, source)
+		})); err != nil {
+			logger.Error("failed to schedule Instagram mentions", "profile", source.Identifier, "error", err)
+		}
+	}
+	for _, provider := range []inboxProvider{facebookInbox, instagramInbox} {
+		for _, err := range provider.scheduleJobs(sched, cfg, s, attachmentMaint, state) {
+			logger.Error("failed to schedule Meta inbox sync", "error", err)
+		}
+	}
+
+	if cfg.Feeds.Enabled && cfg.Feeds.Schedule == "" {
+		logger.Warn("feeds are enabled but have no schedule; set [feeds].schedule to fetch them automatically")
+	}
+	if cfg.Feeds.Enabled && cfg.Feeds.Schedule != "" {
+		if err := sched.AddJob(scheduler.Job{
+			Name: api.FeedsJobName, Schedule: cfg.Feeds.Schedule, Preemptible: true,
+			Run: invocationBoundJobRun(state, func(ctx context.Context) error {
+				return runConfiguredFeedSync(ctx, s)
+			}),
+		}); err != nil {
+			logger.Error("failed to schedule feed sync", "error", err)
+		} else {
+			logger.Info("scheduled feed sync", "schedule", cfg.Feeds.Schedule)
+		}
+	}
+
+	for _, source := range cfg.Chatwoot {
+		if source.Enabled && source.Schedule == "" {
+			logger.Warn("chatwoot profile is enabled but has no schedule", "profile", source.Identifier,
+				"hint", `set a cron schedule on the [[chatwoot]] profile`)
+		}
+	}
+	for _, source := range cfg.ScheduledChatwootSources() {
+		if err := registerScheduledChatwootJob(sched, source, attachmentMaint, invocationBoundJobRun(state, func(ctx context.Context) error {
+			return runConfiguredChatwootSync(ctx, s, source)
+		})); err != nil {
+			logger.Error("failed to schedule Chatwoot", "profile", source.Identifier, "error", err)
+		} else {
+			logger.Info("scheduled Chatwoot", "profile", source.Identifier, "schedule", source.Schedule)
+		}
+	}
+
+	for _, src := range cfg.Pocket {
+		if src.Enabled && src.Schedule == "" {
+			logger.Warn("pocket source is enabled but has no schedule; the daemon will not sync it", "source", src.Identifier)
+		}
+	}
+	for _, src := range cfg.ScheduledPocketSources() {
+		source := src
+		jobName, _ := api.SchedulerJobNameForSource(pocket.SourceType, source.Identifier)
+		if err := sched.AddJob(scheduler.Job{
+			Name: jobName, Schedule: source.Schedule,
+			Run: invocationBoundJobRun(state, func(ctx context.Context) error {
+				return runConfiguredPocketSync(ctx, s, source)
+			}),
+		}); err != nil {
+			logger.Error("failed to schedule pocket source", "source", source.Identifier, "error", err)
+		} else {
+			logger.Info("scheduled pocket source", "source", source.Identifier, "schedule", source.Schedule)
+		}
+	}
+
+	// Meeting sources mirror the gcal treatment: warn
 	// when enabled but unscheduled, then register the scheduled ones.
+	for _, src := range cfg.Omi {
+		if src.Enabled && src.Schedule == "" {
+			logger.Warn("omi source is enabled but has no schedule — the daemon will not sync it; its freshness will eventually go stale",
+				"source", src.Identifier,
+				"hint", `set a cron schedule (e.g. "0 */6 * * *") on the [[omi]] entry`)
+		}
+	}
+	for _, src := range cfg.ScheduledOmiSources() {
+		source := src
+		if err := registerScheduledOmiJob(sched, state, s, source); err != nil {
+			logger.Error("failed to schedule omi source", "source", source.Identifier, "error", err)
+		} else {
+			logger.Info("scheduled omi source", "source", source.Identifier, "schedule", source.Schedule)
+		}
+	}
 	for _, src := range cfg.Granola {
 		if src.Enabled && src.Schedule == "" {
 			logger.Warn("granola source is enabled but has no schedule — the daemon will not sync it; its freshness will eventually go stale",
@@ -459,9 +863,9 @@ func runServe(cmd *cobra.Command, args []string) error {
 		if err := sched.AddJob(scheduler.Job{
 			Name:     jobName,
 			Schedule: source.Schedule,
-			Run: func(ctx context.Context) error {
+			Run: invocationBoundJobRun(state, func(ctx context.Context) error {
 				return runConfiguredGranolaSync(ctx, s, source)
-			},
+			}),
 		}); err != nil {
 			logger.Error("failed to schedule granola source", "source", source.Identifier, "error", err)
 		} else {
@@ -488,40 +892,270 @@ func runServe(cmd *cobra.Command, args []string) error {
 		if err := sched.AddJob(scheduler.Job{
 			Name:     jobName,
 			Schedule: source.Schedule,
-			Run: func(ctx context.Context) error {
+			Run: invocationBoundJobRun(state, func(ctx context.Context) error {
 				return runConfiguredCirclebackSync(ctx, s, source)
-			},
+			}),
 		}); err != nil {
 			logger.Error("failed to schedule circleback source", "source", source.Identifier, "error", err)
 		} else {
 			logger.Info("scheduled circleback source", "source", source.Identifier, "schedule", source.Schedule)
 		}
 	}
+	for _, src := range cfg.Plaud {
+		if src.Enabled && src.Schedule == "" {
+			logger.Warn("plaud source is enabled but has no schedule — the daemon will not sync it; its freshness will eventually go stale",
+				"source", src.Identifier,
+				"hint", `set a cron schedule (e.g. "30 */6 * * *") on the [[plaud]] entry`)
+		}
+	}
+	for _, src := range cfg.ScheduledPlaudSources() {
+		source := src
+		jobName, ok := api.SchedulerJobNameForSource(plaud.SourceType, source.Identifier)
+		if !ok {
+			logger.Error("no scheduler job mapping for plaud source", "source", source.Identifier)
+			continue
+		}
+		if err := sched.AddJob(scheduler.Job{
+			Name:     jobName,
+			Schedule: source.Schedule,
+			Run: invocationBoundJobRun(state, func(ctx context.Context) error {
+				return runConfiguredPlaudSync(ctx, s, source)
+			}),
+		}); err != nil {
+			logger.Error("failed to schedule plaud source", "source", source.Identifier, "error", err)
+		} else {
+			logger.Info("scheduled plaud source", "source", source.Identifier, "schedule", source.Schedule)
+		}
+	}
+	for _, src := range cfg.NotionMeetings {
+		if src.Enabled && src.Schedule == "" {
+			logger.Warn("notion meeting source is enabled but has no schedule — the daemon will not sync it; its freshness will eventually go stale",
+				"source", src.Identifier,
+				"hint", `set a cron schedule (e.g. "15 */6 * * *") on the [[notion_meetings]] entry`)
+		}
+	}
+	for _, src := range cfg.ScheduledNotionMeetingsSources() {
+		source := src
+		jobName, ok := api.SchedulerJobNameForSource(notionmeetings.SourceType, source.Identifier)
+		if !ok {
+			logger.Error("no scheduler job mapping for notion meeting source", "source", source.Identifier)
+			continue
+		}
+		if err := sched.AddJob(scheduler.Job{
+			Name:     jobName,
+			Schedule: source.Schedule,
+			Run: invocationBoundJobRun(state, func(ctx context.Context) error {
+				return runConfiguredNotionMeetingsSync(ctx, s, source)
+			}),
+		}); err != nil {
+			logger.Error("failed to schedule notion meeting source", "source", source.Identifier, "error", err)
+		} else {
+			logger.Info("scheduled notion meeting source", "source", source.Identifier, "schedule", source.Schedule)
+		}
+	}
+	for _, src := range cfg.Twilio {
+		if src.Enabled && src.Schedule == "" {
+			logger.Warn("twilio source is enabled but has no schedule — the daemon will not sync it; its freshness will eventually go stale",
+				"source", src.Identifier,
+				"hint", `set a cron schedule (e.g. "15 */6 * * *") on the [[twilio]] entry`)
+		}
+	}
+	for _, src := range cfg.ScheduledTwilioSources() {
+		source := src
+		jobName, ok := api.SchedulerJobNameForSource(twilio.SourceType, source.Identifier)
+		if !ok {
+			logger.Error("no scheduler job mapping for twilio source", "source", source.Identifier)
+			continue
+		}
+		if err := sched.AddJob(scheduler.Job{
+			Name:     jobName,
+			Schedule: source.Schedule,
+			Run: invocationBoundJobRun(state, func(ctx context.Context) error {
+				return runScheduledSource(ctx, attachmentMaint, true, func(ctx context.Context) error {
+					return runConfiguredTwilioSync(ctx, s, source)
+				})
+			}),
+		}); err != nil {
+			logger.Error("failed to schedule twilio source", "source", source.Identifier, "error", err)
+		} else {
+			logger.Info("scheduled twilio source", "source", source.Identifier, "schedule", source.Schedule)
+		}
+	}
+	for _, src := range cfg.Bland {
+		if src.Enabled && src.Schedule == "" {
+			logger.Warn("bland source is enabled but has no schedule — the daemon will not sync it; its freshness will eventually go stale",
+				"source", src.Identifier,
+				"hint", `set a cron schedule (e.g. "15 */6 * * *") on the [[bland]] entry`)
+		}
+	}
+	for _, src := range cfg.ScheduledBlandSources() {
+		source := src
+		jobName, ok := api.SchedulerJobNameForSource(bland.SourceType, source.Identifier)
+		if !ok {
+			logger.Error("no scheduler job mapping for bland source", "source", source.Identifier)
+			continue
+		}
+		if err := sched.AddJob(scheduler.Job{
+			Name:     jobName,
+			Schedule: source.Schedule,
+			Run: invocationBoundJobRun(state, func(ctx context.Context) error {
+				return runScheduledSource(ctx, attachmentMaint, true, func(ctx context.Context) error {
+					return runConfiguredBlandSync(ctx, s, source)
+				})
+			}),
+		}); err != nil {
+			logger.Error("failed to schedule bland source", "source", source.Identifier, "error", err)
+		} else {
+			logger.Info("scheduled bland source", "source", source.Identifier, "schedule", source.Schedule)
+		}
+	}
+	for _, src := range cfg.Muesli {
+		if src.Enabled && src.Schedule == "" {
+			logger.Warn("muesli source is enabled but has no schedule — the daemon will not sync it; its freshness will eventually go stale",
+				"source", src.Identifier,
+				"hint", `set a cron schedule (e.g. "*/30 * * * *") on the [[muesli]] entry`)
+		}
+	}
+	for _, src := range cfg.ScheduledMuesliSources() {
+		source := src
+		jobName, ok := api.SchedulerJobNameForSource(muesli.SourceType, source.Identifier)
+		if !ok {
+			logger.Error("no scheduler job mapping for muesli source", "source", source.Identifier)
+			continue
+		}
+		if err := sched.AddJob(scheduler.Job{
+			Name:     jobName,
+			Schedule: source.Schedule,
+			Run: invocationBoundJobRun(state, func(ctx context.Context) error {
+				return runConfiguredMuesliSync(ctx, s, source, cfg.AttachmentsDir())
+			}),
+		}); err != nil {
+			logger.Error("failed to schedule muesli source", "source", source.Identifier, "error", err)
+		} else {
+			logger.Info("scheduled muesli source", "source", source.Identifier, "schedule", source.Schedule)
+		}
+	}
+	for _, src := range cfg.Hex {
+		if src.Enabled && src.Schedule == "" {
+			logger.Warn("hex source is enabled but has no schedule — the daemon will not sync it; its freshness will eventually go stale",
+				"source", src.Identifier,
+				"hint", `set a cron schedule (e.g. "*/30 * * * *") on the [[hex]] entry`)
+		}
+	}
+	for _, src := range cfg.ScheduledHexSources() {
+		source := src
+		jobName, ok := api.SchedulerJobNameForSource(hex.SourceType, source.Identifier)
+		if !ok {
+			logger.Error("no scheduler job mapping for hex source", "source", source.Identifier)
+			continue
+		}
+		if err := sched.AddJob(scheduler.Job{
+			Name:     jobName,
+			Schedule: source.Schedule,
+			Run: invocationBoundJobRun(state, func(ctx context.Context) error {
+				return runConfiguredHexSync(ctx, s, source, cfg.AttachmentsDir())
+			}),
+		}); err != nil {
+			logger.Error("failed to schedule hex source", "source", source.Identifier, "error", err)
+		} else {
+			logger.Info("scheduled hex source", "source", source.Identifier, "schedule", source.Schedule)
+		}
+	}
+
+	for _, src := range cfg.Twenty {
+		if src.Enabled && src.Schedule == "" {
+			logger.Warn("Twenty source is enabled but has no schedule; the daemon will not sync it",
+				"source", src.Identifier, "hint", `set schedule on the [[twenty]] entry`)
+		}
+	}
+	for _, src := range cfg.ScheduledTwentySources() {
+		source := src
+		jobName, ok := api.SchedulerJobNameForSource(sourceTypeTwenty, source.Identifier)
+		if !ok {
+			logger.Error("no scheduler job mapping for Twenty source", "source", source.Identifier)
+			continue
+		}
+		if err := sched.AddJob(scheduler.Job{
+			Name: jobName, Schedule: source.Schedule,
+			Run: invocationBoundJobRun(state, func(ctx context.Context) error {
+				return runConfiguredTwentySync(ctx, s, source)
+			}),
+		}); err != nil {
+			logger.Error("failed to schedule Twenty source", "source", source.Identifier, "error", err)
+		} else {
+			logger.Info("scheduled Twenty source", "source", source.Identifier, "schedule", source.Schedule)
+		}
+	}
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
-	// Start the scheduler
+	// Setup above takes the gate for index-independent writes; finish it before
+	// holding the gate for the upgrade, schedulers, and listener.
+	if finishUpgrade != nil {
+		var ok bool
+		upgradeRelease, ok = operationGate.BeginLabeledWorkContext(ctx, "archive upgrade")
+		if !ok {
+			return ctx.Err()
+		}
+		upgradeRelease = stdsync.OnceFunc(upgradeRelease)
+		defer upgradeRelease()
+	}
+
+	// Start the schedulers
 	sched.Start()
+	startSQLiteMaintenanceJob(sched, s, logger)
+	mediaSched.Start()
 
 	// Create adapters for the API interfaces
+	refreshCacheAfterWrite := func(_ context.Context, label string) error {
+		// The write is already durable. Keep the refresh independent of the
+		// client, but let daemon shutdown stop it before the store closes.
+		return daemonCacheRefreshError(ctx, rebuildCacheAfterScheduledSync(ctx, label))
+	}
 	meetingImporter := meetingimport.NewImporter(s, meetingimport.Hooks{
 		AfterSourceSetup: func() error {
-			return runPostSourceCreateMigrations(s)
+			return runPostSourceCreateMigrationsForInvocation(ctx, s, state)
 		},
-		RefreshCache: func(_ context.Context, label string) error {
-			// The import is already durable. Keep the refresh independent of the
-			// client, but let daemon shutdown stop it before the store closes.
-			return daemonCacheRefreshError(ctx, rebuildCacheAfterScheduledSync(ctx, label))
-		},
+		RefreshCache: refreshCacheAfterWrite,
 	}).WithLogger(logger)
+	messageImporter := messageimport.NewImporter(s, messageimport.Hooks{
+		AfterSourceSetup: func() error {
+			return runPostSourceCreateMigrationsForInvocation(ctx, s, state)
+		},
+		RefreshCache: refreshCacheAfterWrite,
+	}).WithLogger(logger)
+	cacheJobs := newCacheBuildJobs(ctx, idleTracker, nil)
+	cacheJobs.logger = logger
 	storeAdapter := &storeAPIAdapter{
-		store:                 s,
-		attachmentMaintenance: attachmentMaint,
-		meetingImporter:       meetingImporter,
-		analyticsDir:          cfg.AnalyticsDir(),
+		store:                  s,
+		operationGate:          operationGate,
+		embeddingsScheduler:    sched,
+		config:                 cfg,
+		options:                state.options,
+		logger:                 logger,
+		draftPolicy:            snapshotIMAPDraftPolicy(cfg),
+		gmailDraftPolicy:       snapshotGmailDraftPolicy(cfg),
+		beeperDraftPolicy:      snapshotBeeperDraftPolicy(cfg),
+		draftCacheRefresh:      refreshCacheAfterWrite,
+		attachmentMaintenance:  attachmentMaint,
+		meetingImporter:        meetingImporter,
+		messageImporter:        messageImporter,
+		analyticsDir:           cfg.AnalyticsDir(),
+		cacheJobs:              cacheJobs,
+		personEnrichmentConfig: cfg.People.Enrichment,
+		lookupEnv:              personEnrichmentEnvironmentLookup(cfg),
 	}
-	schedAdapter := &schedulerAdapter{scheduler: sched}
+	schedAdapter := &schedulerAdapter{scheduler: sched, media: mediaSched}
+
+	messageRecordings, err := newMessageRecordingReader(ctx, s, cfg.Integrations.Docbank)
+	if err != nil {
+		logger.Warn("Message transcripts unavailable", "error", err)
+	}
+	docbankAttachments, err := newDocbankAttachmentReader(ctx, s, cfg.Integrations.Docbank, messageRecordings.Client)
+	if err != nil {
+		logger.Warn("Attachment mirror status unavailable", "error", err)
+	}
 
 	// Create and start API server
 	var apiServer *api.Server
@@ -530,27 +1164,142 @@ func runServe(cmd *cobra.Command, args []string) error {
 		Store:          storeAdapter,
 		SavedViewStore: s,
 		Engine:         engine,
-		SQLQueryRunner: func(ctx context.Context, sql string) (*query.QueryResult, error) {
+		SQLQueryRunner: func(requestCtx context.Context, sql string, fresh bool) (*query.QueryResult, *api.CacheBuildAccepted, error) {
 			if apiServer == nil {
-				return nil, errors.New("daemon API server unavailable")
+				return nil, nil, errors.New("daemon API server unavailable")
 			}
-			return runDaemonSQLQuery(ctx, cfg, s, apiServer.QueryEngineForRequest(ctx), sql)
+			return runDaemonSQLQueryWithJobs(requestCtx, cfg, s, apiServer.QueryEngineForRequest(requestCtx), sql, daemonSQLQueryOptions{fresh: fresh}, cacheJobs)
 		},
-		ShutdownToken: ownership.shutdownToken,
-		ShutdownFunc:  cancel,
-		Scheduler:     schedAdapter,
-		Logger:        logger,
-		DaemonVersion: Version,
-		AnalyticsMode: analyticsMode,
-		IdleTracker:   idleTracker,
-		OperationGate: operationGate,
-		BlobStore:     blobStore,
+		ArchiveSQLQueryRunner: func(requestCtx context.Context, sql string, fresh bool) (*query.QueryResult, *api.CacheBuildAccepted, error) {
+			return runDaemonSQLQueryWithJobs(requestCtx, cfg, s, nil, sql, daemonSQLQueryOptions{fresh: fresh, archiveOnly: true}, cacheJobs)
+		},
+		CacheBuildStatusReader: cacheJobs.status,
+		BackupQuiesce:          daemonBackupQuiesce(cacheRefresher, cacheJobs, cfg.AnalyticsDir()),
+		ShutdownToken:          ownership.shutdownToken,
+		ShutdownFunc:           cancel,
+		RestartFunc: func(ctx context.Context) error {
+			fresh, err := config.LoadWithOverrides(state.options.cfgFile, state.options.homeDir, serveRuntimeOverrides(cmd))
+			if err != nil {
+				return err
+			}
+			if err := prepareServeConfig(fresh); err != nil {
+				return err
+			}
+			if err := fresh.ValidateRemoteClientKeys(); err != nil {
+				return err
+			}
+			if err := logging.ValidateLevel(cmp.Or(state.options.logLevel, fresh.Log.Level)); err != nil {
+				return err
+			}
+			if fresh.Activity.Schedule != "" {
+				if err := scheduler.ValidateCronExpr(fresh.Activity.Schedule); err != nil {
+					return err
+				}
+			}
+			if fresh.People.Sweep.Enabled {
+				if err := scheduler.ValidateCronExpr(fresh.People.Sweep.Schedule); err != nil {
+					return err
+				}
+			}
+			connections := make(map[string]config.CardDAVConfig, len(fresh.CardDAVConnections)+1)
+			connections[config.DefaultCardDAVConnection] = fresh.CardDAV
+			maps.Copy(connections, fresh.CardDAVConnections)
+			for name, connection := range connections {
+				if connection.Enabled && connection.Schedule != "" {
+					if err := scheduler.ValidateCronExpr(connection.Schedule); err != nil {
+						return fmt.Errorf("CardDAV connection %q: %w", name, err)
+					}
+				}
+			}
+			if fresh.People.Enrichment.Enabled {
+				if err := scheduler.ValidateCronExpr(fresh.People.Enrichment.Schedule); err != nil {
+					return err
+				}
+				if _, err := personEnrichmentScheduleSuppressionHasher(personEnrichmentEnvironmentLookup(fresh), fresh.People.Enrichment.SuppressionKeyEnv); err != nil {
+					return err
+				}
+				catalog, err := s.BuildPersonFactCatalogContext(ctx, true)
+				if err != nil {
+					return fmt.Errorf("build person enrichment target catalog: %w", err)
+				}
+				for _, provider := range fresh.People.Enrichment.Providers {
+					if provider.Enabled {
+						if _, err := provider.Profile(catalog); err != nil {
+							return fmt.Errorf("build person enrichment profile %q: %w", provider.Name, err)
+						}
+					}
+				}
+			}
+			if err := validateRestartListener(fresh, configured, bindAddr, boundPort); err != nil {
+				return err
+			}
+			if err := precheckVectorFeatures(fresh.DatabaseDSN(), fresh); err != nil {
+				return err
+			}
+			return recordRestart(ctx, state, boundPort)
+		},
+		Scheduler:                     schedAdapter,
+		CardDAV:                       cardDAVController,
+		Logger:                        logger,
+		DaemonVersion:                 Version,
+		AnalyticsMode:                 analyticsMode,
+		AnalyticsInitializationActive: analyticsAsync,
+		IdleTracker:                   idleTracker,
+		OperationGate:                 operationGate,
+		ArchiveUpgradePending:         upgradePending.Load,
+		ArchiveUpgradeFailed:          upgradeFailed.Load,
+		OperationHistoryReader:        storeAdapter,
+		BlobStore:                     blobStore,
+		TelemetryCapture:              telemetry.CaptureHandler(telemetryReporter, cfg.Data.DataDir),
+		MessageRecordings:             messageRecordings,
+		DocbankAttachments:            docbankAttachments,
+		FailingSources:                state.syncAttempts.monitor.Failing,
+	}
+	apiOpts.GmailProfileAddress = func(ctx context.Context, source *store.Source) (string, error) {
+		client, serviceAccount, err := newDaemonGmailClient(
+			ctx, source.Identifier, source, getOAuthMgr, state, oauth.Scopes,
+		)
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = client.Close() }()
+		profile, err := client.GetProfile(ctx)
+		if err != nil {
+			classified := provideridentity.ClassifyGmailProfileError(err, serviceAccount)
+			return "", fmt.Errorf("read authenticated Gmail profile: %w", classified)
+		}
+		if profile == nil {
+			return "", errors.New("authenticated Gmail profile is missing")
+		}
+		return profile.EmailAddress, nil
 	}
 	applyServerRuntimeConfig(&apiOpts, cfg)
-	if cfg.Vector.Enabled {
+	if cfg.Vector.AnyLaneEnabled() {
 		apiOpts.VectorStatus = api.VectorStatusInitializing
 	}
 	apiServer = api.NewServerWithOptions(apiOpts)
+	if finishUpgrade != nil {
+		upgradeDone := startArchiveUpgrade(ctx, finishUpgrade, s.SchemaWriteReady, operationGate, upgradeRelease, idleTracker, &upgradePending, &upgradeFailed, upgradeReady, logger)
+		defer func() {
+			cancel()
+			select {
+			case <-upgradeDone:
+			case <-time.After(serveOperationDrainTimeout):
+				resourceCleanupSafe = false
+				logger.Warn("archive upgrade did not stop before shutdown")
+			}
+		}()
+	}
+	analyticsReady := make(chan struct{})
+	storeAdapter.activateAnalyticsCache = newDaemonAnalyticsCacheActivator(cfg, s, apiServer, analyticsReady, policyReady, &analyticsInit)
+
+	apiServer.StartAccountAttributionRecovery()
+	if cfg.People.Sweep.Enabled {
+		// The daemon owns the people sweep worker, so it owns manual brief
+		// generation: POST /api/v1/people/{id}/brief/generate reports
+		// unavailable in every process that does not.
+		apiServer.SetPersonBriefGenerator(newPersonBriefManualRun(cfg, s))
+	}
 
 	// Start API server in goroutine
 	apiAddr := apiListener.Addr().String()
@@ -563,6 +1312,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		}
 	}()
 	var serverStartupErr error
+	var metaWebhooks *metaWebhookRuntime
 	startErr := apiServer.WaitStarted(ctx)
 	if startErr != nil {
 		if ctx.Err() == nil {
@@ -578,24 +1328,61 @@ func runServe(cmd *cobra.Command, args []string) error {
 			resourceCleanupSafe = false
 		}
 		cancel()
+		close(analyticsReady)
 	} else {
 		listenerReserved = false
 		analyticsServerStarted = true
 		resourceCleanupSafe = false
+		var webhookErr error
+		metaWebhooks, webhookErr = startMetaWebhooks(ctx, cfg, s, idleTracker, combineWorkTrackers(idleTracker, labelWorkTracker(operationGate, "a Meta webhook delivery")))
+		if webhookErr != nil {
+			logger.Error("Meta webhook receiver failed to start", "error", webhookErr)
+			serverStartupErr = webhookErr
+			cancel()
+		}
+		policyCh := make(chan struct{})
+		policyDone = policyCh
+		go func() {
+			defer close(policyCh)
+			lastPolicyRevision, revErr := s.ConversationPolicyRevision(ctx)
+			havePolicyRevision := revErr == nil
+			if revErr != nil && ctx.Err() == nil {
+				logger.Warn("read initial conversation policy revision failed", "error", revErr)
+			}
+			runConversationPolicyBackground(ctx, s, cfg, idleTracker, upgradeReady, policyReady, currentConversationPolicySettingsSource(state), nil, func(err error) {
+				if err != nil && ctx.Err() == nil {
+					logger.Warn("conversation policy refresh failed; retrying in 1 minute", "error", err)
+				}
+				// Existing cache admission rejects stale revisions while this rebuild runs.
+				if ctx.Err() == nil {
+					revision, readErr := s.ConversationPolicyRevision(ctx)
+					if readErr == nil {
+						if havePolicyRevision && revision != lastPolicyRevision && cfg.Analytics.AutoBuildCache && !s.IsPostgreSQL() {
+							cacheRefresher.Request("conversation-policy")
+						}
+						lastPolicyRevision = revision
+						havePolicyRevision = true
+					}
+				}
+			})
+		}()
+		cardDAVCh := make(chan struct{})
+		cardDAVReconcileDone = cardDAVCh
+		go func() {
+			defer close(cardDAVCh)
+			runCardDAVScheduleReconcile(ctx, cardDAVController.ReconcileSchedule, logger)
+		}()
 		if analyticsAsync {
 			analyticsInit = startDaemonAnalyticsInitializer(
 				ctx, cfg, s, startupCacheIntent, apiServer, ownership,
-				combineWorkTrackers(
-					idleTracker,
-					labelWorkTracker(operationGate, "analytics cache initialization"),
-				),
+				afterArchiveUpgrade{ready: policyReady, work: daemonAnalyticsCacheWorkTracker(idleTracker)}, finishUpgrade != nil,
 			)
 		} else {
 			analyticsInit = completedDaemonAnalyticsInitHandle()
 		}
-		// Analytics must acquire the serial mutation gate before vector
-		// initialization can compete for it. This keeps an explicit cache
-		// request from waiting behind a long vector migration or backfill.
+		close(analyticsReady)
+		// Wait for the initializer to publish its startup barrier before vector
+		// initialization can compete for shared archive resources.
 		_ = analyticsInit.WaitStarted(ctx)
 		if idleTracker != nil {
 			idleTracker.Touch()
@@ -603,11 +1390,43 @@ func runServe(cmd *cobra.Command, args []string) error {
 			logger.Info("background daemon idle shutdown enabled", "timeout", cfg.Server.DaemonIdleTimeout)
 		}
 
-		vectorInit = startVectorInit(
+		vectorInit = startServeVectorInit(
 			ctx, s, dbPath,
-			combineWorkTrackers(idleTracker, labelWorkTracker(operationGate, "background embedding work")),
-			apiServer, sched,
+			afterArchiveUpgrade{
+				ready: policyReady,
+				work:  combineWorkTrackers(idleTracker, labelWorkTracker(operationGate, "background embedding work")),
+			},
+			apiServer, sched, blobStore,
 		)
+		mcpInitDone = startServeMCP(ctx, cmd, apiServer, state)
+		localController := &localEmbeddingsController{
+			state: state, store: s, dbPath: dbPath, handle: vectorInit, server: apiServer, scheduler: sched,
+			gate: operationGate, runner: storeAdapter, openers: []visual.StreamOpener{blobStore},
+			inspect: embedlocal.Inspect, install: embedlocal.Install, choice: embedlocal.ChoiceRecorded,
+			serverFor: embedlocal.ServerFor,
+		}
+		apiServer.SetLocalEmbeddings(localController)
+		apiServer.StartLocalEmbeddings(localController.Start)
+		syncAlertsDone := make(chan struct{})
+		go func() {
+			defer close(syncAlertsDone)
+			state.syncAttempts.monitor.Run(ctx, syncAlertInterval)
+		}()
+		// Stop the monitor before the store closes.
+		defer func() {
+			cancel()
+			<-syncAlertsDone
+		}()
+		telemetryHeartbeatDone := make(chan struct{})
+		go func() {
+			defer close(telemetryHeartbeatDone)
+			posthog.RunHeartbeat(ctx, telemetryReporter, logger)
+		}()
+		// Stop the heartbeat before the deferred telemetryReporter.Close.
+		defer func() {
+			cancel()
+			<-telemetryHeartbeatDone
+		}()
 
 		fmt.Printf("msgvault daemon started\n")
 		fmt.Printf("  API server: http://%s\n", apiAddr)
@@ -632,6 +1451,9 @@ func runServe(cmd *cobra.Command, args []string) error {
 			logger.Error("API server error", "error", err)
 			fmt.Printf("\nAPI server error: %v\n", err)
 			serverStartupErr = err
+		case err := <-metaWebhooks.Errors():
+			logger.Error("Meta webhook receiver error", "error", err)
+			serverStartupErr = err
 		case err := <-analyticsInit.Fatal():
 			if ctx.Err() == nil {
 				logger.Error("analytics initialization error", "error", err)
@@ -650,9 +1472,41 @@ func runServe(cmd *cobra.Command, args []string) error {
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), serveOperationDrainTimeout)
 	defer shutdownCancel()
-	shutdownErr := shutdownServeRuntime(shutdownCtx, cmd.OutOrStdout(), apiServer, sched, operationGate)
+	// Stop the in-process capability probes before draining the API and
+	// releasing resources they may still be reading.
+	var mcpInitErr error
+	if mcpInitDone != nil {
+		select {
+		case <-mcpInitDone:
+		case <-shutdownCtx.Done():
+			mcpInitErr = errors.New("native MCP initialization did not stop during shutdown")
+		}
+	}
+	var cardDAVReconcileErr error
+	if cardDAVReconcileDone != nil {
+		select {
+		case <-cardDAVReconcileDone:
+		case <-shutdownCtx.Done():
+			cardDAVReconcileErr = errors.New("CardDAV schedule reconciliation did not stop during shutdown")
+		}
+	}
+	shutdownErr := errors.Join(mcpInitErr, cardDAVReconcileErr, metaWebhooks.Shutdown(shutdownCtx), shutdownServeRuntime(shutdownCtx, cmd.OutOrStdout(), apiServer, serveSchedulers{sched, mediaSched}, operationGate, state.restart.Load() != nil))
+	if !cacheJobs.waitContext(shutdownCtx) {
+		logger.Warn("analytics cache build did not stop within the shutdown drain timeout")
+		shutdownErr = errors.Join(shutdownErr, errors.New("analytics cache build did not stop during shutdown"))
+	}
 	if shutdownErr == nil {
 		resourceCleanupSafe = true
+	}
+	if err := cacheRefresher.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("analytics cache refresh did not stop within the shutdown drain timeout", "error", err)
+		if retryErr := shutdownBackgroundCacheRefresher(cacheRefresher); retryErr != nil {
+			resourceCleanupSafe = false
+		} else {
+			cacheRefresherShutdown = true
+		}
+	} else {
+		cacheRefresherShutdown = true
 	}
 	// Wait for the background vector init regardless of the shutdown
 	// outcome: the deferred s.Close() must not run under a still-running
@@ -664,7 +1518,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 	if vectorInit != nil {
 		if vectorInit.WaitContext(shutdownCtx) {
 			if resourceCleanupSafe {
-				vectorInit.CloseFeatures()
+				vectorInit.CloseFeatures(logger)
 			}
 		} else {
 			logger.Warn("vector init did not stop within the shutdown drain timeout; skipping vectors.db close")
@@ -687,7 +1541,131 @@ func runServe(cmd *cobra.Command, args []string) error {
 	if serverStartupErr != nil {
 		return fmt.Errorf("API server: %w", serverStartupErr)
 	}
+	if state.restart.Load() != nil {
+		if err := os.WriteFile(restartPortPath(cfg.Data.DataDir), []byte(net.JoinHostPort(bindAddr, strconv.Itoa(boundPort))), 0o600); err != nil {
+			return fmt.Errorf("save restart listener: %w", err)
+		}
+	}
 
+	return nil
+}
+
+func snapshotIMAPDraftPolicy(cfg *config.Config) []config.IMAPDraftSource {
+	if cfg == nil {
+		return nil
+	}
+	return append([]config.IMAPDraftSource(nil), cfg.IMAP.Drafts...)
+}
+
+func snapshotGmailDraftPolicy(cfg *config.Config) []config.GmailDraftSource {
+	if cfg == nil {
+		return nil
+	}
+	return append([]config.GmailDraftSource(nil), cfg.Gmail.Drafts...)
+}
+
+func snapshotBeeperDraftPolicy(cfg *config.Config) []config.GmailDraftSource {
+	if cfg == nil {
+		return nil
+	}
+	return append([]config.GmailDraftSource(nil), cfg.Beeper.Drafts...)
+}
+
+func runCardDAVScheduleReconcile(ctx context.Context, reconcile func(context.Context) error, logger *slog.Logger) {
+	retry := backoff.NewExponentialBackOff()
+	retry.InitialInterval = 5 * time.Second
+	retry.MaxInterval = time.Minute
+	_, _ = backoff.Retry(ctx, func() (struct{}, error) {
+		if ctx.Err() != nil {
+			return struct{}{}, backoff.Permanent(ctx.Err())
+		}
+		return struct{}{}, reconcile(ctx)
+	}, backoff.WithBackOff(retry), backoff.WithMaxTries(0), backoff.WithMaxElapsedTime(0), backoff.WithNotify(func(err error, wait time.Duration) {
+		if ctx.Err() == nil && logger != nil {
+			logger.Warn("CardDAV schedule reconciliation failed; retrying", "retry_in", wait, "error", err)
+		}
+	}))
+}
+
+func reconcileCardDAVSchedulerJob(sched *scheduler.Scheduler, cardDAVConfig config.CardDAVConfig, service api.CardDAVOperations, logger *slog.Logger, name string, state *invocation, upgradePending func() bool) error {
+	jobName := api.CardDAVJobNameForConnection(name)
+	if !cardDAVConfig.Enabled || cardDAVConfig.Schedule == "" {
+		sched.RemoveJob(jobName)
+		if cardDAVConfig.Enabled && cardDAVConfig.Schedule == "" {
+			logger.Warn("carddav is enabled but has no schedule — the daemon will not sync it",
+				"connection", name, "hint", `set a cron schedule (e.g. "0 */6 * * *") in [carddav]`)
+		}
+		return nil
+	}
+	if service == nil {
+		sched.RemoveJob(jobName)
+		hint := "save the CardDAV account with its password to repair the connection"
+		switch cardDAVConfig.Provider {
+		case "google":
+			hint = "connect Google in CardDAV account settings, then test and save the account"
+		case "microsoft":
+			hint = "connect Microsoft in CardDAV account settings, then test and save the account"
+		}
+		logger.Warn("carddav credentials are unavailable or do not match saved discovery; skipping scheduled sync",
+			"connection", name, "hint", hint)
+		return nil
+	}
+	if err := sched.AddJob(scheduler.Job{
+		Name: jobName, Schedule: cardDAVConfig.Schedule,
+		Run: invocationBoundJobRun(state, func(ctx context.Context) error {
+			if upgradePending != nil && upgradePending() {
+				logger.Warn("skipping scheduled CardDAV sync while archive upgrade is pending", "connection", name)
+				return errors.New("scheduled CardDAV sync skipped while archive upgrade is running; it runs at the next scheduled time")
+			}
+			_, err := service.Sync(ctx, carddav.SyncOptions{Trigger: store.CardDAVSyncTriggerScheduled})
+			// Completed books remain committed after cancellation.
+			if refreshErr := rebuildCacheAfterScheduledSync(context.WithoutCancel(ctx), jobName); refreshErr != nil {
+				logger.Error("identity cache refresh failed", "error", refreshErr)
+			}
+			return recordSyncAttempt(ctx, "carddav", name, err)
+		}),
+	}); err != nil {
+		return fmt.Errorf("schedule CardDAV connection %s: %w", name, err)
+	}
+	return nil
+}
+
+func recoverCardDAVSyncRunsAtStartup(ctx context.Context, st *store.Store, logger *slog.Logger) error {
+	recovered, err := st.RecoverCardDAVSyncRunsContext(ctx)
+	if err != nil {
+		return fmt.Errorf("recover CardDAV sync runs at daemon startup: %w", err)
+	}
+	if recovered > 0 {
+		logger.Info("recovered orphaned CardDAV sync runs", "count", recovered)
+	}
+	return nil
+}
+
+func recoverNativeOperationRunsAtStartup(ctx context.Context, st *store.Store, logger *slog.Logger) error {
+	recoveredAt := time.Now().UTC()
+	sourceRuns, err := st.RecoverSyncRunsContext(ctx, recoveredAt)
+	if err != nil {
+		return fmt.Errorf("recover source sync runs at daemon startup: %w", err)
+	}
+	if err := recoverCardDAVSyncRunsAtStartup(ctx, st, logger); err != nil {
+		return err
+	}
+	if err := st.RecoverOperationInvocations(ctx, recoveredAt); err != nil {
+		return fmt.Errorf("recover operation invocations at daemon startup: %w", err)
+	}
+	sweepRuns, err := st.RecoverPersonSweepRunsContext(ctx)
+	if err != nil {
+		return fmt.Errorf("recover person sweep runs at daemon startup: %w", err)
+	}
+	enrichmentRuns, err := st.RecoverPersonEnrichmentRunsContext(ctx, recoveredAt)
+	if err != nil {
+		return fmt.Errorf("recover person enrichment runs at daemon startup: %w", err)
+	}
+	if sourceRuns+sweepRuns+enrichmentRuns > 0 {
+		logger.Info("recovered orphaned operation runs",
+			"source_sync", sourceRuns, "person_sweep", sweepRuns,
+			"person_enrichment", enrichmentRuns)
+	}
 	return nil
 }
 
@@ -705,12 +1683,37 @@ func applyServerRuntimeConfig(options *api.ServerOptions, cfg *config.Config) {
 	options.VectorCfg = cfg.Vector
 }
 
-func listenServeAPI(bindAddr string, port int) (net.Listener, error) {
+func restartListenerChangedError(setting string) error {
+	return fmt.Errorf("%s changed; msgvault is still running. Restore the old value, or restart msgvault on its computer and open the new address", setting)
+}
+
+func restartListenPort(configPort int) (int, error) {
+	restartPort := os.Getenv(restartPortEnv)
+	_ = os.Unsetenv(restartPortEnv)
+	if configPort != 0 {
+		return configPort, nil
+	}
+	if restartPort == "" {
+		return 0, nil
+	}
+	port, err := strconv.Atoi(restartPort)
+	if err != nil {
+		return 0, fmt.Errorf("invalid restart port: %w", err)
+	}
+	return port, nil
+}
+
+func listenServeAPI(ctx context.Context, bindAddr string, port int) (net.Listener, error) {
+	resolved, err := resolveServeBind(bindAddr)
+	if err != nil {
+		return nil, err
+	}
+	bindAddr = resolved
 	if bindAddr == "" {
 		bindAddr = defaultDaemonBindAddr
 	}
 	addr := net.JoinHostPort(bindAddr, strconv.Itoa(port))
-	ln, err := net.Listen("tcp", addr)
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
 	if err != nil {
 		if port != 0 {
 			return nil, fmt.Errorf(
@@ -754,6 +1757,7 @@ func shutdownServeRuntime(
 	apiServer serveRuntimeAPIServer,
 	sched serveRuntimeScheduler,
 	gate serveRuntimeOperationGate,
+	restarting bool,
 ) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -765,8 +1769,12 @@ func shutdownServeRuntime(
 		gate.StartDrain()
 	}
 	_, _ = fmt.Fprintln(out, "Shutting down API server...")
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), serveAPIShutdownTimeout)
-	defer shutdownCancel()
+	shutdownCtx := ctx
+	if !restarting {
+		var shutdownCancel context.CancelFunc
+		shutdownCtx, shutdownCancel = context.WithTimeout(context.Background(), serveAPIShutdownTimeout)
+		defer shutdownCancel()
+	}
 	var shutdownErr error
 	if apiServer != nil {
 		shutdownErr = apiServer.Shutdown(shutdownCtx)
@@ -798,51 +1806,157 @@ func shutdownServeRuntime(
 	return nil
 }
 
-func runDaemonSQLQuery(
-	ctx context.Context,
-	c *config.Config,
-	s *store.Store,
-	engine query.Engine,
-	sqlStr string,
-) (*query.QueryResult, error) {
-	if c == nil || s == nil {
-		return nil, errors.New("daemon query unavailable")
+type daemonSQLQueryOptions struct {
+	fresh       bool
+	archiveOnly bool
+}
+
+// runDaemonSQLQueryWithJobs serves committed data while refresh work runs in
+// the daemon's background job registry. The request never waits for a cache
+// builder; a fresh request or unusable publication receives a job ID instead.
+func runDaemonSQLQueryWithJobs(
+	ctx context.Context, c *config.Config, s *store.Store, engine query.Engine,
+	sqlStr string, options daemonSQLQueryOptions, jobs *cacheBuildJobs,
+) (*query.QueryResult, *api.CacheBuildAccepted, error) {
+	if jobs == nil || c == nil || s == nil {
+		return nil, nil, errors.New("daemon cache refresh unavailable")
 	}
-	if engine == nil {
-		return nil, api.ErrSQLQueryEngineUnavailable
+	if err := query.EnsureReadOnly(sqlStr); err != nil {
+		return nil, nil, err
 	}
 	if s.IsPostgreSQL() {
+		if options.archiveOnly {
+			return nil, nil, api.ErrSQLQueryEngineUnavailable
+		}
 		if querier, ok := engine.(query.SQLQuerier); ok {
-			return querier.QuerySQL(ctx, sqlStr)
+			result, err := querier.QuerySQL(ctx, sqlStr)
+			return result, nil, err
 		}
-		return nil, errors.New("SQL query requires DuckDB engine")
+		return nil, nil, api.ErrSQLQueryEngineUnavailable
 	}
-
-	dbPath := c.DatabaseDSN()
-	analyticsDir := c.AnalyticsDir()
-	staleness := cacheNeedsBuild(dbPath, analyticsDir)
-	if !store.IsPostgresURL(dbPath) && !staleness.NeedsBuild {
-		if querier, ok := engine.(query.SQLQuerier); ok {
-			return querier.QuerySQL(ctx, sqlStr)
-		}
-	}
-
-	if staleness.NeedsBuild {
-		if err := buildCacheSubprocessForRun(ctx, staleness.FullRebuild); err != nil {
-			return nil, fmt.Errorf("build cache: %w", err)
-		}
-		logger.Info("rebuilt analytics cache for SQL query",
-			"reason", staleness.Reason,
-			"full_rebuild", staleness.FullRebuild)
-	}
-
-	duckEngine, err := openDaemonDuckDBEngine(c, s)
+	staleness, err := cacheNeedsBuildForServing(ctx, c.DatabaseDSN(), c.AnalyticsDir())
 	if err != nil {
-		return nil, fmt.Errorf("open DuckDB query engine: %w", err)
+		return nil, nil, fmt.Errorf("inspect analytics cache: %w", err)
 	}
-	defer func() { _ = duckEngine.Close() }()
+	if options.fresh {
+		job, err := jobs.acceptAfterWrite(buildCacheModeAuto)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: %w", api.ErrCacheBuildUnavailable, err)
+		}
+		return nil, &api.CacheBuildAccepted{
+			Status: job.Status, JobID: job.JobID,
+		}, nil
+	}
+	if staleness.NeedsBuild {
+		if !c.Analytics.AutoBuildCache {
+			if !staleness.HasUsablePublication {
+				return nil, nil, api.ErrSQLQueryEngineUnavailable
+			}
+		} else if !staleness.HasUsablePublication {
+			job, err := jobs.accept(buildCacheModeAuto)
+			if err != nil {
+				return nil, nil, fmt.Errorf("%w: %w", api.ErrCacheBuildUnavailable, err)
+			}
+			return nil, &api.CacheBuildAccepted{
+				Status: job.Status, JobID: job.JobID, Cache: cacheFreshnessFromStaleness(staleness),
+			}, nil
+		}
+		if c.Analytics.AutoBuildCache {
+			if _, deferBuild := scheduledCacheBuildDelay(staleness, c.Analytics.MinRebuildInterval, time.Now()); !deferBuild {
+				if _, err := jobs.accept(buildCacheModeScheduledAuto); err != nil {
+					return nil, nil, fmt.Errorf("%w: %w", api.ErrCacheBuildUnavailable, err)
+				}
+			}
+		}
+	} else if c.Analytics.AutoBuildCache && staleness.HasUsablePublication {
+		if err := jobs.verifyWhenDue(staleness.PublishedAt, c.Analytics.MinRebuildInterval, time.Now()); err != nil {
+			return nil, nil, fmt.Errorf("%w: %w", api.ErrCacheBuildUnavailable, err)
+		}
+	}
+	// Raw SQL over a SQLite archive must use the committed Parquet views,
+	// even if the aggregate engine is a SQL-capable fallback.
+	querier, ok := engine.(*query.DuckDBEngine)
+	if options.archiveOnly {
+		duckOptions, err := daemonDuckDBOptions(c)
+		if err != nil {
+			return nil, nil, err
+		}
+		duckOptions.PolicyStore = s
+		duckOptions.ConversationPolicyRevision = s.ConversationPolicyRevision
+		duckEngine, err := query.NewArchiveDuckDBEngine(ctx, c.AnalyticsDir(), duckOptions)
+		if err != nil {
+			if errors.Is(err, query.ErrCacheUnavailable) {
+				return acceptUnavailableCacheQuery(c, jobs, options.fresh)
+			}
+			return nil, nil, fmt.Errorf("open archive SQL engine: %w", err)
+		}
+		defer func() { _ = duckEngine.Close() }()
+		querier = duckEngine
+	} else if !ok {
+		duckEngine, err := openDaemonDuckDBEngine(ctx, c, s)
+		if err != nil {
+			if errors.Is(err, query.ErrCacheUnavailable) {
+				return acceptUnavailableCacheQuery(c, jobs, options.fresh)
+			}
+			return nil, nil, fmt.Errorf("open DuckDB query engine: %w", err)
+		}
+		defer func() { _ = duckEngine.Close() }()
+		querier = duckEngine
+	}
+	result, err := queryCommittedSQL(ctx, querier, sqlStr, staleness)
+	if err != nil {
+		if errors.Is(err, query.ErrCacheUnavailable) {
+			return acceptUnavailableCacheQuery(c, jobs, options.fresh)
+		}
+		return nil, nil, err
+	}
+	if result.Cache != nil {
+		result.Cache.Building = jobs.active()
+	}
+	return result, nil, nil
+}
 
-	return duckEngine.QuerySQL(ctx, sqlStr)
+func acceptUnavailableCacheQuery(
+	c *config.Config, jobs *cacheBuildJobs, fresh bool,
+) (*query.QueryResult, *api.CacheBuildAccepted, error) {
+	if !fresh && !c.Analytics.AutoBuildCache {
+		return nil, nil, api.ErrSQLQueryEngineUnavailable
+	}
+	job, err := jobs.accept(buildCacheModeAuto)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", api.ErrCacheBuildUnavailable, err)
+	}
+	return nil, &api.CacheBuildAccepted{Status: job.Status, JobID: job.JobID}, nil
+}
+
+func cacheFreshnessFromStaleness(staleness cacheStaleness) *query.CacheFreshness {
+	if !staleness.HasUsablePublication {
+		return nil
+	}
+	return &query.CacheFreshness{
+		Generation: staleness.Generation, PublishedAt: staleness.PublishedAt,
+		StaleReason: staleness.Reason, PendingAdditions: staleness.PendingAdditions, Building: true,
+	}
+}
+
+func queryCommittedSQL(
+	ctx context.Context, querier query.SQLQuerier, sqlStr string, staleness cacheStaleness,
+) (*query.QueryResult, error) {
+	result, err := querier.QuerySQL(ctx, sqlStr)
+	if err != nil || result == nil || result.Cache == nil {
+		return result, err
+	}
+	if result.Cache.Generation != staleness.Generation ||
+		!result.Cache.PublishedAt.Equal(staleness.PublishedAt) {
+		// A publication may have landed between the staleness probe and the
+		// engine's read lock. Keep the engine's actual generation metadata.
+		return result, nil
+	}
+	if staleness.NeedsBuild {
+		result.Cache.StaleReason = staleness.Reason
+		result.Cache.PendingAdditions = staleness.PendingAdditions
+	}
+	return result, nil
 }
 
 // openDaemonAnalyticsEngine picks the daemon's analytics engine once at
@@ -855,10 +1969,21 @@ func openDaemonAnalyticsEngine(
 	s *store.Store,
 	intent startupCacheBuildIntent,
 ) (query.Engine, string, startupCacheBuildOutcome, error) {
+	return openDaemonAnalyticsEngineWithRebuild(ctx, c, s, intent, nil)
+}
+
+func openDaemonAnalyticsEngineWithRebuild(
+	ctx context.Context,
+	c *config.Config,
+	s *store.Store,
+	intent startupCacheBuildIntent,
+	onFullRebuild func(),
+) (query.Engine, string, startupCacheBuildOutcome, error) {
 	if c == nil || s == nil {
 		return nil, "", startupCacheBuildOutcomeNone,
 			errors.New("daemon analytics engine unavailable")
 	}
+	logger := loggerFromContext(ctx)
 	if s.IsPostgreSQL() {
 		outcome := startupCacheBuildOutcomeNone
 		if intent != startupCacheBuildIntentNone {
@@ -878,21 +2003,40 @@ func openDaemonAnalyticsEngine(
 		if intent != startupCacheBuildIntentNone {
 			outcome = startupCacheBuildOutcomeUnconsumed
 		}
-		return query.NewEngine(s.DB(), false), api.AnalyticsModeSQL, outcome, nil
+		return newDaemonSQLiteEngine(s), api.AnalyticsModeSQL, outcome, nil
 	}
 
 	dbPath := c.DatabaseDSN()
 	analyticsDir := c.AnalyticsDir()
-	staleness := cacheNeedsBuild(dbPath, analyticsDir)
+	staleness := cacheNeedsBuildContext(ctx, dbPath, analyticsDir)
+	if err := ctx.Err(); err != nil {
+		return nil, "", startupCacheBuildOutcomeNone, err
+	}
 	outcome := startupCacheBuildOutcomeNone
-	shouldBuild := intent != startupCacheBuildIntentNone ||
-		(staleness.NeedsBuild && c.Analytics.AutoBuildCache)
+	automaticBuild := intent == startupCacheBuildIntentNone &&
+		staleness.NeedsBuild && c.Analytics.AutoBuildCache
+	if automaticBuild {
+		// A restart must not force the full rebuild the post-sync path is
+		// throttling: serve the recent publication and refresh once the
+		// interval has elapsed.
+		if remaining, throttle := scheduledCacheBuildDelay(
+			staleness, c.Analytics.MinRebuildInterval, scheduledCacheBuildNow(),
+		); throttle {
+			logger.Info("serving existing analytics cache; rebuild deferred by min_rebuild_interval",
+				"published_at", staleness.PublishedAt,
+				"remaining", remaining.String(),
+				"reason", staleness.Reason)
+			if refresher := daemonCacheRefresher; refresher != nil {
+				refresher.RequestAfter(remaining, "startup")
+			}
+			automaticBuild = false
+		}
+	}
+	shouldBuild := intent != startupCacheBuildIntentNone || automaticBuild
+	var automaticBuildErr error
 	if shouldBuild {
-		// Build the cache before serving rather than starting on live-SQL
-		// fallback: incremental rebuilds take seconds, and startup progress
-		// already streams to the CLI that auto-started the daemon. A failed
-		// build is fatal for engine="duckdb" (documented to never fall back)
-		// and falls back to live SQL for engine="auto".
+		// Incremental builds keep the brief cache wait. Full builds let auto
+		// mode serve live entries until the replacement cache opens.
 		fullBuild := staleness.FullRebuild
 		reason := staleness.Reason
 		if intent == startupCacheBuildIntentFull {
@@ -904,11 +2048,24 @@ func openDaemonAnalyticsEngine(
 			"reason", reason,
 			"full_rebuild", fullBuild)
 
+		if fullBuild && engineMode == config.AnalyticsEngineAuto && onFullRebuild != nil {
+			onFullRebuild()
+		}
+
 		var buildErr error
 		if intent != startupCacheBuildIntentNone {
 			buildErr = buildStartupCacheSubprocessForRun(ctx, intent)
 		} else {
 			buildErr = buildCacheSubprocessForRun(ctx, staleness.FullRebuild)
+		}
+		if err := ctx.Err(); err != nil {
+			if intent != startupCacheBuildIntentNone {
+				outcome = startupCacheBuildOutcomeFailed
+				if engineMode == config.AnalyticsEngineDuckDB {
+					outcome = startupCacheBuildOutcomeFatal
+				}
+			}
+			return nil, "", outcome, err
 		}
 		if buildErr != nil {
 			if intent != startupCacheBuildIntentNone {
@@ -919,26 +2076,44 @@ func openDaemonAnalyticsEngine(
 				"reason", reason,
 				"full_rebuild", fullBuild,
 				"error", buildErr)
-			if engineMode == config.AnalyticsEngineDuckDB {
-				if intent != startupCacheBuildIntentNone {
-					outcome = startupCacheBuildOutcomeFatal
-				}
-				return nil, "", outcome, fmt.Errorf("build analytics cache: %w", buildErr)
-			}
 			if intent != startupCacheBuildIntentNone {
-				return query.NewEngine(s.DB(), false), api.AnalyticsModeSQLFallback, outcome, nil
+				if engineMode == config.AnalyticsEngineDuckDB {
+					outcome = startupCacheBuildOutcomeFatal
+					return nil, "", outcome, fmt.Errorf("build analytics cache: %w", buildErr)
+				}
+				return newDaemonSQLiteEngine(s), api.AnalyticsModeSQLFallback, outcome, nil
 			}
+			// A usable publication can still be served below, including a
+			// partial snapshot awaiting a full repair.
+			automaticBuildErr = buildErr
 		} else {
 			logger.Info("daemon startup step complete",
 				"step", "build_analytics_cache",
 				"reason", reason,
 				"full_rebuild", fullBuild)
 		}
-		staleness = cacheNeedsBuild(dbPath, analyticsDir)
+		staleness = cacheNeedsBuildContext(ctx, dbPath, analyticsDir)
+		if err := ctx.Err(); err != nil {
+			if intent != startupCacheBuildIntentNone {
+				outcome = startupCacheBuildOutcomeFailed
+				if engineMode == config.AnalyticsEngineDuckDB {
+					outcome = startupCacheBuildOutcomeFatal
+				}
+			}
+			return nil, "", outcome, err
+		}
 	}
 
-	if !staleness.NeedsBuild {
-		duckEngine, err := openDaemonDuckDBEngineForRun(c, s)
+	// A stale but usable publication is still served while automatic refresh
+	// is on (the post-sync path throttles rebuilds the same way at runtime),
+	// and always for engine="duckdb", which never falls back to live SQL.
+	servesStale := staleness.HasUsablePublication &&
+		(c.Analytics.AutoBuildCache || engineMode == config.AnalyticsEngineDuckDB)
+	if !staleness.NeedsBuild || servesStale {
+		if err := ctx.Err(); err != nil {
+			return nil, "", outcome, err
+		}
+		duckEngine, err := openDaemonDuckDBEngineForRun(ctx, c, s)
 		if err != nil {
 			if intent != startupCacheBuildIntentNone {
 				outcome = startupCacheBuildOutcomeFailed
@@ -951,7 +2126,7 @@ func openDaemonAnalyticsEngine(
 			}
 			logger.Warn("DuckDB engine failed, falling back to live SQL",
 				"error", err)
-			return query.NewEngine(s.DB(), false), api.AnalyticsModeSQLFallback, outcome, nil
+			return newDaemonSQLiteEngine(s), api.AnalyticsModeSQLFallback, outcome, nil
 		}
 		if intent != startupCacheBuildIntentNone {
 			outcome = startupCacheBuildOutcomeFulfilled
@@ -966,12 +2141,18 @@ func openDaemonAnalyticsEngine(
 		return duckEngine, api.AnalyticsModeDuckDB, outcome, nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, "", outcome, err
+	}
 	if intent != startupCacheBuildIntentNone {
 		outcome = startupCacheBuildOutcomeFailed
 	}
 	if engineMode == config.AnalyticsEngineDuckDB {
 		if intent != startupCacheBuildIntentNone {
 			outcome = startupCacheBuildOutcomeFatal
+		}
+		if automaticBuildErr != nil {
+			return nil, "", outcome, fmt.Errorf("build analytics cache: %w", automaticBuildErr)
 		}
 		reason := staleness.Reason
 		if reason == "" {
@@ -988,57 +2169,72 @@ func openDaemonAnalyticsEngine(
 		logger.Info("analytics cache not built - using live SQL engine (run 'msgvault build-cache' for faster aggregates)",
 			"auto_build_cache", c.Analytics.AutoBuildCache)
 	}
-	return query.NewEngine(s.DB(), false), api.AnalyticsModeSQLFallback, outcome, nil
+	return newDaemonSQLiteEngine(s), api.AnalyticsModeSQLFallback, outcome, nil
 }
 
 var openDaemonDuckDBEngineForRun = openDaemonDuckDBEngine
 
-func openDaemonDuckDBEngine(c *config.Config, s *store.Store) (*query.DuckDBEngine, error) {
+func openDaemonDuckDBEngine(ctx context.Context, c *config.Config, s *store.Store) (*query.DuckDBEngine, error) {
 	if c == nil || s == nil {
 		return nil, errors.New("daemon DuckDB engine unavailable")
 	}
-	spillParent, err := query.PrepareDaemonSpillDir(c.HomeDir)
+	options, err := daemonDuckDBOptions(c)
 	if err != nil {
 		return nil, err
 	}
-	// Each engine spills into its own subdirectory: the daemon opens both a
-	// long-lived engine and short-lived per-query engines (runDaemonSQLQuery),
-	// and OwnTempDirectory deletes the directory on Close — sharing one
-	// directory would let a temporary engine remove the live engine's spill
-	// files. The pid-owned parent is reaped by PrepareDaemonSpillDir once
-	// this process exits.
+	options.PolicyStore = s
+	options.ConversationPolicyRevision = s.ConversationPolicyRevision
+	return query.NewDuckDBEngine(ctx, c.AnalyticsDir(), c.DatabaseDSN(), s.DB(), options)
+}
+
+func daemonDuckDBOptions(c *config.Config) (query.DuckDBOptions, error) {
+	spillParent, err := query.PrepareDaemonSpillDir(c.HomeDir)
+	if err != nil {
+		return query.DuckDBOptions{}, err
+	}
+	// Each engine owns its spill directory, so closing a temporary SQL
+	// engine cannot remove the long-lived analytics engine's spill files.
 	tempDirectory, err := os.MkdirTemp(spillParent, "engine-")
 	if err != nil {
-		return nil, fmt.Errorf("create engine spill directory: %w", err)
+		return query.DuckDBOptions{}, fmt.Errorf("create engine spill directory: %w", err)
 	}
-	// DisableSQLiteScanner keeps DuckDB's bundled SQLite library from
-	// ATTACHing the live database for the daemon's lifetime, which can
-	// interfere with the daemon's own go-sqlite3 WAL/lock state. Detail
-	// queries route through the shared go-sqlite3 connection instead;
-	// aggregates still read Parquet.
-	return query.NewDuckDBEngine(
-		c.AnalyticsDir(),
-		c.DatabaseDSN(),
-		s.DB(),
-		query.DuckDBOptions{
-			DisableSQLiteScanner: true,
-			TempDirectory:        tempDirectory,
-			OwnTempDirectory:     true,
-		},
-	)
+	// Keep DuckDB's bundled SQLite library away from the live database;
+	// detail queries use the daemon's shared go-sqlite3 connection.
+	return query.DuckDBOptions{
+		DisableSQLiteScanner:        true,
+		LiveSQLWhenCacheUnavailable: c.Analytics.Engine != config.AnalyticsEngineDuckDB,
+		TempDirectory:               tempDirectory,
+		OwnTempDirectory:            true,
+		MemoryLimit:                 c.Analytics.QueryMemoryLimit,
+		Threads:                     c.Analytics.QueryThreads,
+		MaxTempDirectorySize:        c.Analytics.QueryTempLimit,
+	}, nil
 }
 
 func hasServeOAuthConfig(c *config.Config) bool {
 	if c == nil {
 		return false
 	}
-	return c.OAuth.HasAnyConfig() || c.Microsoft.ClientID != ""
+	return c.OAuth.HasAnyConfig() || hasMicrosoftServeConfig(c.Microsoft)
 }
 
-func newDaemonIdleTracker(c *config.Config, stop context.CancelFunc) *api.IdleTracker {
-	if c == nil || os.Getenv(serveBackgroundChildEnv) != "1" {
-		return nil
+func hasMicrosoftServeConfig(c config.MicrosoftConfig) bool {
+	if c.ClientID != "" {
+		return true
 	}
+	for _, app := range c.Apps {
+		if app.ClientID != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func effectiveDaemonIdleTimeout(c *config.Config, logger *slog.Logger) time.Duration {
+	if c == nil || os.Getenv(serveBackgroundChildEnv) != "1" || os.Getenv(servePersistentChildEnv) == runtimeBackgroundValue {
+		return 0
+	}
+	logger = repairLogger(logger)
 	timeout := c.Server.DaemonIdleTimeout
 	if raw := os.Getenv(daemonIdleTimeoutEnv); raw != "" {
 		parsed, err := time.ParseDuration(raw)
@@ -1051,11 +2247,16 @@ func newDaemonIdleTracker(c *config.Config, stop context.CancelFunc) *api.IdleTr
 			timeout = parsed
 		}
 	}
+	return max(timeout, 0)
+}
+
+func newDaemonIdleTracker(c *config.Config, stop context.CancelFunc, logger *slog.Logger) *api.IdleTracker {
+	timeout := effectiveDaemonIdleTimeout(c, logger)
 	if timeout <= 0 {
 		return nil
 	}
 	return api.NewIdleTracker(timeout, func() {
-		logger.Info("background daemon idle timeout elapsed; shutting down", "timeout", timeout)
+		repairLogger(logger).Info("background daemon idle timeout elapsed; shutting down", "timeout", timeout)
 		stop()
 	})
 }
@@ -1064,18 +2265,116 @@ func newDaemonIdleTracker(c *config.Config, stop context.CancelFunc) *api.IdleTr
 // Since api.APIMessage, api.StoreStats, etc. are type aliases for store types,
 // the adapter methods are simple pass-throughs with no conversion needed.
 type storeAPIAdapter struct {
-	store                 *store.Store
+	operationGate             api.OperationGate
+	embeddingsOptimizeMu      stdsync.Mutex
+	embeddingsBuildMu         stdsync.Mutex
+	embeddingsScheduler       *scheduler.Scheduler
+	store                     *store.Store
+	config                    *config.Config
+	options                   invocationOptions
+	logger                    *slog.Logger
+	draftPolicy               []config.IMAPDraftSource
+	draftClientFactory        func(context.Context, *store.Source) (*imaplib.Client, error)
+	gmailDraftPolicy          []config.GmailDraftSource
+	beeperDraftPolicy         []config.GmailDraftSource
+	gmailDraftClientFactory   func(context.Context, *store.Source) (gmail.DraftAPI, error)
+	calendarClientFactory     func(context.Context, config.GCalSource, bool) (gcal.ControlAPI, error)
+	emailTagClientFactory     func(context.Context, *store.Source) (gmail.API, error)
+	microsoftTagClientFactory func(context.Context, *store.Source, bool) (*msmail.Client, error)
+	// draftCacheRefresh rebuilds the analytics cache after a draft is durable,
+	// the same best-effort hook the meeting importer uses.
+	draftCacheRefresh     func(context.Context, string) error
 	attachmentMaintenance *attachmentMaintenance
 	meetingImporter       *meetingimport.Importer
+	messageImporter       *messageimport.Importer
 	// analyticsDir is the daemon's Parquet analytics cache directory, used
 	// to read the revision committed by the derived-refresh child.
-	analyticsDir string
+	analyticsDir           string
+	activateAnalyticsCache func(context.Context) error
+	cacheJobs              *cacheBuildJobs
+	personEnrichmentConfig personenrichment.Config
+	lookupEnv              personenrichment.CredentialLookup
+}
+
+// publishedConfig applies live mail clients and vector activation without adopting
+// other saved edits that remain pending until their runtime is activated.
+func (a *storeAPIAdapter) publishedConfig(ctx context.Context) *config.Config {
+	cfg := a.config.ReloadMailClients()
+	vectorCfg, ok := api.PublishedVectorConfig(ctx)
+	if !ok || cfg == nil {
+		return cfg
+	}
+	current := *cfg
+	current.Vector = vectorCfg
+	return &current
+}
+
+func (a *storeAPIAdapter) invocationContext(ctx context.Context) context.Context {
+	if a == nil {
+		return ctx
+	}
+	state := newInvocation()
+	state.cfg = a.publishedConfig(ctx)
+	state.options = a.options
+	if a.logger != nil {
+		state.logger = a.logger
+	}
+	return withInvocation(ctx, state)
+}
+
+// OpenMessageExport serves GET /api/v1/cli/messages/export.
+func (a *storeAPIAdapter) OpenMessageExport(ctx context.Context, request export.MessagesRequest) (*export.MessagesExport, error) {
+	return export.OpenMessages(ctx, a.store, request)
+}
+
+func (a *storeAPIAdapter) GrantPersonMatchConsentContext(ctx context.Context, disclosure personmatch.Disclosure, actor string, mutationGate func(context.Context) (func(), error)) (*store.PersonMatchConsent, bool, error) {
+	return a.store.GrantPersonMatchConsentContext(ctx, disclosure, actor, mutationGate)
+}
+
+func (a *storeAPIAdapter) RevokePersonMatchConsentContext(ctx context.Context, fingerprint, actor string, mutationGate func(context.Context) (func(), error)) (bool, error) {
+	return a.store.RevokePersonMatchConsentContext(ctx, fingerprint, actor, mutationGate)
+}
+
+func (a *storeAPIAdapter) HasPersonMatchConsentContext(ctx context.Context, fingerprint string) (bool, error) {
+	return a.store.HasPersonMatchConsentContext(ctx, fingerprint)
+}
+
+func (a *storeAPIAdapter) PersonMatchConsentEgressContext(
+	ctx context.Context, fingerprint string, dispatch func() error,
+) (bool, error) {
+	return a.store.PersonMatchConsentEgressContext(ctx, fingerprint, dispatch)
+}
+
+func (a *storeAPIAdapter) EnsurePersonMatchScoringCandidatesContext(ctx context.Context, limit int) (int, error) {
+	return a.store.EnsurePersonMatchScoringCandidatesContext(ctx, limit)
+}
+
+func (a *storeAPIAdapter) CaptureConversationPolicyWork(ctx context.Context) (context.Context, error) {
+	return a.store.CaptureConversationPolicyWork(ctx)
+}
+
+func (a *storeAPIAdapter) ClaimNextIdentityMatchJudgmentContext(ctx context.Context, owner string, leaseDuration time.Duration, scoringVersion ...string) (*store.IdentityMatchJudgmentLease, error) {
+	return a.store.ClaimNextIdentityMatchJudgmentContext(ctx, owner, leaseDuration, scoringVersion...)
+}
+
+func (a *storeAPIAdapter) RecordIdentityMatchJudgmentContext(ctx context.Context, lease store.IdentityMatchJudgmentLease, input store.IdentityMatchJudgmentInput) (*store.IdentityMatchJudgment, error) {
+	return a.store.RecordIdentityMatchJudgmentContext(ctx, lease, input)
+}
+
+func (a *storeAPIAdapter) ListIdentityMatchJudgmentsContext(ctx context.Context, candidateID int64, limit int, beforeID ...int64) ([]store.IdentityMatchJudgment, error) {
+	return a.store.ListIdentityMatchJudgmentsContext(ctx, candidateID, limit, beforeID...)
 }
 
 var _ api.MessageStore = (*storeAPIAdapter)(nil)
 var _ api.CtxMessageStore = (*storeAPIAdapter)(nil)
 var _ api.MessageIdentityStore = (*storeAPIAdapter)(nil)
+var _ api.PersonFactStore = (*storeAPIAdapter)(nil)
+var _ api.PersonBriefStore = (*storeAPIAdapter)(nil)
 var _ api.MeetingImporter = (*storeAPIAdapter)(nil)
+var _ api.MessageImporter = (*storeAPIAdapter)(nil)
+var _ api.MuesliImporter = (*storeAPIAdapter)(nil)
+var _ api.HexImporter = (*storeAPIAdapter)(nil)
+var _ api.HexRecordingImporter = (*storeAPIAdapter)(nil)
 var _ api.SourceStatusStore = (*storeAPIAdapter)(nil)
 var _ api.CLIStore = (*storeAPIAdapter)(nil)
 var _ api.ContextCLIStore = (*storeAPIAdapter)(nil)
@@ -1084,6 +2383,7 @@ var _ api.CLICacheBuilder = (*storeAPIAdapter)(nil)
 var _ api.CLISyncRunner = (*storeAPIAdapter)(nil)
 var _ api.CLIVerifyRunner = (*storeAPIAdapter)(nil)
 var _ api.CLIRepairEncodingRunner = (*storeAPIAdapter)(nil)
+var _ api.CLIRepairMessageRunner = (*storeAPIAdapter)(nil)
 var _ api.CLIRunner = (*storeAPIAdapter)(nil)
 var _ api.CLIAddCalendarPlanner = (*storeAPIAdapter)(nil)
 var _ api.CLIDeleteStagedPlanner = (*storeAPIAdapter)(nil)
@@ -1095,17 +2395,116 @@ var _ api.CLIEmbeddingsPlanner = (*storeAPIAdapter)(nil)
 var _ api.CLIDedupDeleteStore = (*storeAPIAdapter)(nil)
 var _ api.ContextCLIDedupDeleteStore = (*storeAPIAdapter)(nil)
 var _ api.IdentityLinkStore = (*storeAPIAdapter)(nil)
+var _ api.IdentityMatchStore = (*storeAPIAdapter)(nil)
 var _ api.PersonProfileStore = (*storeAPIAdapter)(nil)
+var _ api.PersonCompletionStore = (*storeAPIAdapter)(nil)
+var _ api.PersonTrackingStore = (*storeAPIAdapter)(nil)
+var _ api.PersonNetworkStore = (*storeAPIAdapter)(nil)
+var _ api.PersonProfileValueStore = (*storeAPIAdapter)(nil)
+var _ api.CommunicationServiceStore = (*storeAPIAdapter)(nil)
 var _ api.AttributeDefinitionStore = (*storeAPIAdapter)(nil)
 var _ api.PersonAttributeStore = (*storeAPIAdapter)(nil)
+var _ api.PersonRelationshipStore = (*storeAPIAdapter)(nil)
+var _ api.OrganizationStore = (*storeAPIAdapter)(nil)
+var _ api.EmploymentStore = (*storeAPIAdapter)(nil)
 var _ api.IdentityCacheRefresher = (*storeAPIAdapter)(nil)
 var _ api.ClusterLookupStore = (*storeAPIAdapter)(nil)
 var _ api.ConversationWindowStore = (*storeAPIAdapter)(nil)
 var _ api.ChangedMessageLister = (*storeAPIAdapter)(nil)
 var _ api.ArchiveIdentifier = (*storeAPIAdapter)(nil)
+var _ operations.HistoryReader = (*storeAPIAdapter)(nil)
+var _ api.ActivityStore = (*storeAPIAdapter)(nil)
+var _ api.ParticipantIdentityContextStore = (*storeAPIAdapter)(nil)
+
+// personagenda.IdentityStore backs the live person agenda routes; without the
+// forwarding method below the backend starts nil and every agenda endpoint
+// answers 503 task_integration_unavailable.
+var _ personagenda.IdentityStore = (*storeAPIAdapter)(nil)
+
+func (a *storeAPIAdapter) ContactStateContext(
+	ctx context.Context, personID int64, now time.Time,
+) (store.ContactState, error) {
+	return a.store.ContactStateContext(ctx, personID, now)
+}
+
+func (a *storeAPIAdapter) PersonDaysContext(
+	ctx context.Context, request store.PersonDaysRequest,
+) (*store.PersonDaysPage, error) {
+	return a.store.PersonDaysContext(ctx, request)
+}
+
+func (a *storeAPIAdapter) PersonDayContext(
+	ctx context.Context, request store.PersonDayRequest,
+) (*store.PersonDayPage, error) {
+	return a.store.PersonDayContext(ctx, request)
+}
+
+// Kata issue evidence reaches the API through the adapter.
+func (a *storeAPIAdapter) LoadKataEvidenceSource(ctx context.Context, selector kataevidence.Selector) (kataevidence.SourceRecord, error) {
+	return a.store.LoadKataEvidenceSource(ctx, selector)
+}
+
+func (a *storeAPIAdapter) ReadKataEvidenceSource(ctx context.Context, ref kataevidence.Reference) (kataevidence.SourceRecord, error) {
+	return a.store.ReadKataEvidenceSource(ctx, ref)
+}
+
+func (a *storeAPIAdapter) KataCitationSource(ctx context.Context, messageID, attachmentID int64) ([]kataevidence.Reference, error) {
+	return a.store.KataCitationSource(ctx, messageID, attachmentID)
+}
+
+func (a *storeAPIAdapter) KataDocbankBinding(ctx context.Context, destination string, attachmentID int64) (kataevidence.DocbankBinding, error) {
+	return a.store.KataDocbankBinding(ctx, destination, attachmentID)
+}
+
+func (a *storeAPIAdapter) MediaRevision(ctx context.Context, attachmentID int64) (string, error) {
+	revision, err := beeper.MediaRevision(ctx, a.store, attachmentID)
+	if beeper.MediaRevisionUnavailable(err) {
+		return "", kataevidence.ErrUnavailable
+	}
+	if beeper.MediaRevisionChanged(err) {
+		return "", kataevidence.ErrChanged
+	}
+	return revision, err
+}
+
+// ListPersonUIDsContext forwards to the store so the daemon's adapter, not a
+// bare *store.Store, satisfies the agenda identity lookup.
+func (a *storeAPIAdapter) ListPersonUIDsContext(ctx context.Context, personID int64) ([]string, error) {
+	return a.store.ListPersonUIDsContext(ctx, personID)
+}
+
+func (a *storeAPIAdapter) DayContext(
+	ctx context.Context, request store.DayRequest,
+) (*store.DayPage, error) {
+	return a.store.DayContext(ctx, request)
+}
+
+func (a *storeAPIAdapter) ListDailyNoteEntriesContext(
+	ctx context.Context, localDate string, limit, offset int,
+) ([]store.DailyNoteEntry, error) {
+	return a.store.ListDailyNoteEntriesContext(ctx, localDate, limit, offset)
+}
+
+func (a *storeAPIAdapter) CreateDailyNoteEntryContext(
+	ctx context.Context, input store.DailyNoteEntryInput,
+) (*store.DailyNoteEntry, error) {
+	return a.store.CreateDailyNoteEntryContext(ctx, input)
+}
+
+func (a *storeAPIAdapter) DeleteDailyNoteEntryContext(ctx context.Context, id int64) error {
+	return a.store.DeleteDailyNoteEntryContext(ctx, id)
+}
 
 func (a *storeAPIAdapter) ConversationExistsContext(ctx context.Context, conversationID int64) (bool, error) {
 	return a.store.ConversationExistsContext(ctx, conversationID)
+}
+
+func (a *storeAPIAdapter) RefreshChatMembersContext(ctx context.Context) error {
+	return a.store.RefreshChatMembersContext(ctx)
+}
+
+func (a *storeAPIAdapter) SearchChatsMetadataContext(ctx context.Context, q store.ChatDiscoveryQuery) (*store.ChatDiscoveryPage, error) {
+	return a.store.SearchChatsMetadataContext(ctx, q)
 }
 
 func (a *storeAPIAdapter) GetConversationWindowContext(
@@ -1136,6 +2535,34 @@ func (a *storeAPIAdapter) ArchiveUIDContext(ctx context.Context) (string, error)
 	return a.store.ArchiveUIDContext(ctx)
 }
 
+func (a *storeAPIAdapter) ActiveOperationTokenKey(ctx context.Context) (store.OperationTokenKey, error) {
+	return a.store.ActiveOperationTokenKey(ctx)
+}
+
+func (a *storeAPIAdapter) OperationTokenKey(
+	ctx context.Context, keyID string,
+) (store.OperationTokenKey, error) {
+	return a.store.OperationTokenKey(ctx, keyID)
+}
+
+func (a *storeAPIAdapter) Kinds() []operations.Kind {
+	return a.store.Kinds()
+}
+
+func (a *storeAPIAdapter) ListRuns(ctx context.Context, query operations.Query) (operations.HistorySnapshot, error) {
+	return a.store.ListRuns(ctx, query)
+}
+
+func (a *storeAPIAdapter) GetRun(ctx context.Context, id operations.StableID) (operations.Run, error) {
+	return a.store.GetRun(ctx, id)
+}
+
+func (a *storeAPIAdapter) LaneStatus(
+	ctx context.Context, kind operations.Kind,
+) (operations.LaneHistoryStatus, error) {
+	return a.store.LaneStatus(ctx, kind)
+}
+
 func (a *storeAPIAdapter) GetStats() (*api.StoreStats, error) {
 	return a.store.GetStats()
 }
@@ -1150,14 +2577,108 @@ func (a *storeAPIAdapter) ImportMeeting(
 	return a.meetingImporter.Import(ctx, req)
 }
 
+func (a *storeAPIAdapter) ImportMessage(
+	ctx context.Context,
+	req messageimport.Request,
+) (messageimport.Result, error) {
+	if a == nil || a.messageImporter == nil {
+		return messageimport.Result{}, messageimport.ErrUnavailable
+	}
+	return a.messageImporter.Import(ctx, req)
+}
+
+// ImportMuesliRecording uses the shared attachment writer; Docbank discovers it
+// through ordinary stored audio classification and attachment journal changes.
+func (a *storeAPIAdapter) ImportMuesliRecording(ctx context.Context, upload muesli.RecordingUpload, input io.Reader, maxBytes int64) (bool, error) {
+	if a == nil || a.store == nil || a.config == nil {
+		return false, errors.New("muesli recording import unavailable")
+	}
+	changed, err := muesli.NewImporter(a.store).ImportRecording(ctx, upload, a.config.AttachmentsDir(), input, maxBytes)
+	if changed && !upload.NoBuildCache {
+		refreshCtx := context.WithoutCancel(a.invocationContext(ctx))
+		if refreshErr := rebuildMuesliCacheAfterScheduledSync(refreshCtx, "muesli"); refreshErr != nil && a.logger != nil {
+			a.logger.Warn("Muesli cache refresh deferred", "error_class", "internal")
+		}
+	}
+	return changed, err
+}
+
+// ImportMuesli receives bounded recorder-local evidence under the API gate.
+func (a *storeAPIAdapter) ImportMuesli(ctx context.Context, req muesli.RemoteRequest) (muesli.RemoteResult, error) {
+	if a == nil || a.store == nil {
+		return muesli.RemoteResult{}, errors.New("muesli import unavailable")
+	}
+	result, err := muesli.NewImporter(a.store).ImportRemote(ctx, req)
+	refreshCtx := context.WithoutCancel(a.invocationContext(ctx))
+	if req.Action == "refresh" && err == nil && req.BuildCache {
+		err = a.queueCacheRefreshAfterManualSync(true, req.NoBuildCache)
+	} else if result.Changed && !req.NoBuildCache {
+		// A committed write still needs a refresh when checkpoint/link work fails.
+		if refreshErr := rebuildMuesliCacheAfterScheduledSync(refreshCtx, "muesli"); refreshErr != nil && a.logger != nil {
+			a.logger.Warn("Muesli cache refresh deferred", "error_class", "internal")
+		}
+	}
+	return result, err
+}
+
+// ImportHexRecording uses the shared attachment writer; Docbank discovers it
+// through ordinary stored audio classification and attachment journal changes.
+func (a *storeAPIAdapter) ImportHexRecording(ctx context.Context, upload hex.RecordingUpload, input io.Reader, maxBytes int64) (bool, error) {
+	if a == nil || a.store == nil || a.config == nil {
+		return false, errors.New("hex recording import unavailable")
+	}
+	changed, err := hex.NewImporter(a.store).ImportRecording(ctx, upload, a.config.AttachmentsDir(), input, maxBytes)
+	if changed && !upload.NoBuildCache {
+		refreshCtx := context.WithoutCancel(a.invocationContext(ctx))
+		if refreshErr := rebuildHexCacheAfterScheduledSync(refreshCtx, "hex"); refreshErr != nil && a.logger != nil {
+			a.logger.Warn("Hex cache refresh deferred", "error_class", "internal")
+		}
+	}
+	return changed, err
+}
+
+// ImportHex receives bounded recorder-local evidence under the API gate.
+func (a *storeAPIAdapter) ImportHex(ctx context.Context, req hex.RemoteRequest) (hex.RemoteResult, error) {
+	if a == nil || a.store == nil {
+		return hex.RemoteResult{}, errors.New("hex import unavailable")
+	}
+	result, err := hex.NewImporter(a.store).ImportRemote(ctx, req)
+	refreshCtx := context.WithoutCancel(a.invocationContext(ctx))
+	if req.Action == "refresh" && err == nil && req.BuildCache {
+		err = a.queueCacheRefreshAfterManualSync(true, req.NoBuildCache)
+	} else if result.Changed && !req.NoBuildCache {
+		// A committed write still needs a refresh when checkpoint/link work fails.
+		if refreshErr := rebuildHexCacheAfterScheduledSync(refreshCtx, "hex"); refreshErr != nil && a.logger != nil {
+			a.logger.Warn("Hex cache refresh deferred", "error_class", "internal")
+		}
+	}
+	return result, err
+}
+
 func (a *storeAPIAdapter) GetStatsContext(ctx context.Context) (*api.StoreStats, error) {
 	return a.store.GetStatsContext(ctx)
 }
 
+func (a *storeAPIAdapter) BeginReadSnapshotContext(ctx context.Context) (context.Context, func(), error) {
+	return a.store.BeginReadSnapshotContext(ctx)
+}
+func (a *storeAPIAdapter) DB() *sql.DB          { return a.store.DB() }
+func (a *storeAPIAdapter) IsPostgreSQL() bool   { return a.store.IsPostgreSQL() }
+func (a *storeAPIAdapter) FTSSearchReady() bool { return a.store.FTSSearchReady() }
+func (a *storeAPIAdapter) RepairAccountAttributionContext(ctx context.Context, sourceID int64, progress func(store.AccountAttributionRepairSummary)) (store.AccountAttributionRepairSummary, error) {
+	return a.store.RepairAccountAttributionContext(ctx, sourceID, progress)
+}
+
 func (a *storeAPIAdapter) ListMessagesContext(
-	ctx context.Context, offset, limit int,
+	ctx context.Context, offset, limit int, sourceIDs []int64,
 ) ([]api.APIMessage, int64, error) {
-	return a.store.ListMessagesContext(ctx, offset, limit)
+	return a.store.ListMessagesContext(ctx, offset, limit, sourceIDs)
+}
+
+var _ api.MessageBodyLoader = (*storeAPIAdapter)(nil)
+
+func (a *storeAPIAdapter) PopulateMessageBodiesContext(ctx context.Context, messages []store.APIMessage) error {
+	return a.store.PopulateMessageBodiesContext(ctx, messages)
 }
 
 func (a *storeAPIAdapter) GetMessageContext(ctx context.Context, id int64) (*api.APIMessage, error) {
@@ -1178,11 +2699,15 @@ func (a *storeAPIAdapter) GetFileMetadataBatch(ctx context.Context, ids []int64)
 	return a.store.GetFileMetadataBatch(ctx, ids)
 }
 
+func (a *storeAPIAdapter) MessageHeaderBlockContext(ctx context.Context, id int64) ([]byte, error) {
+	return a.store.MessageHeaderBlockContext(ctx, id)
+}
+
 func (a *storeAPIAdapter) GetArchivedMessageRaw(ctx context.Context, id int64) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return a.store.GetMessageRaw(id)
+	return a.store.GetMessageRawContext(ctx, id)
 }
 
 func (a *storeAPIAdapter) GetStatsForScope(sourceIDs []int64) (*store.Stats, error) {
@@ -1202,6 +2727,10 @@ func (a *storeAPIAdapter) ListMessages(offset, limit int) ([]api.APIMessage, int
 
 func (a *storeAPIAdapter) GetMessage(id int64) (*api.APIMessage, error) {
 	return a.store.GetMessage(id)
+}
+
+func (a *storeAPIAdapter) MessageRemoteImagesContext(ctx context.Context, id int64) (map[string]store.AttachmentRef, error) {
+	return a.store.MessageRemoteImagesContext(ctx, id)
 }
 
 func (a *storeAPIAdapter) GetMessagesSummariesByIDs(ids []int64) ([]api.APIMessage, error) {
@@ -1224,6 +2753,15 @@ func (a *storeAPIAdapter) SearchMessagesQueryContext(ctx context.Context, q *sea
 	return a.store.SearchMessagesQueryContext(ctx, q, offset, limit)
 }
 
+func (a *storeAPIAdapter) SearchMessageIDsQueryContext(
+	ctx context.Context, q *search.Query, limit int,
+) ([]int64, int64, error) {
+	return a.store.SearchMessageIDsQueryContext(ctx, q, limit)
+}
+
+func (a *storeAPIAdapter) NeedsFTSBackfillContext(ctx context.Context) (bool, error) {
+	return a.store.NeedsFTSBackfillContext(ctx)
+}
 func (a *storeAPIAdapter) NeedsFTSBackfill() bool {
 	return a.store.NeedsFTSBackfill()
 }
@@ -1238,6 +2776,10 @@ func (a *storeAPIAdapter) NeedsFTSBackfillQuickContext(ctx context.Context) bool
 
 func (a *storeAPIAdapter) BackfillFTS(progress func(done, total int64)) (int64, error) {
 	return a.store.BackfillFTS(progress)
+}
+
+func (a *storeAPIAdapter) BackfillFTSContext(ctx context.Context, progress func(done, total int64)) (int64, error) {
+	return a.store.BackfillFTSContext(ctx, progress)
 }
 
 func (a *storeAPIAdapter) RebuildFTS(progress func(done, total int64)) (int64, error) {
@@ -1263,7 +2805,14 @@ func (a *storeAPIAdapter) BuildCLICache(
 	fullRebuild bool,
 	emit func(api.CLICacheBuildEvent) error,
 ) error {
-	return buildCacheSubprocessStream(ctx, fullRebuild, false, emit)
+	ctx = a.invocationContext(ctx)
+	if err := buildCacheSubprocessStream(ctx, fullRebuild, false, emit); err != nil {
+		return err
+	}
+	if a.activateAnalyticsCache != nil {
+		return a.activateAnalyticsCache(ctx)
+	}
+	return nil
 }
 
 func (a *storeAPIAdapter) RunCLISync(
@@ -1271,7 +2820,36 @@ func (a *storeAPIAdapter) RunCLISync(
 	req api.CLISyncRequest,
 	emit func(api.CLISyncEvent) error,
 ) error {
-	return a.runCLISyncWithRunner(ctx, req, emit, runDaemonCLISubprocessStream)
+	ctx = a.invocationContext(ctx)
+	return a.runCLISyncOperationWithRunner(ctx, req, emit, func(ctx context.Context, args []string, emit func(string, string) error) error {
+		return a.runChild(ctx, args, nil, "", emit)
+	})
+}
+
+func (a *storeAPIAdapter) runCLISyncOperationWithRunner(
+	ctx context.Context,
+	req api.CLISyncRequest,
+	emit func(api.CLISyncEvent) error,
+	run cliSyncSubprocessRunner,
+) error {
+	err := a.runCLISyncWithRunner(ctx, req, emit, run)
+	if err == nil && ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if req.OperationID != "" {
+		status := "done"
+		if err != nil {
+			status = "failed"
+		}
+		// A canceled run still records its terminal state.
+		if finishErr := a.store.FinishSyncOperation(context.WithoutCancel(ctx), req.OperationID, status); finishErr != nil {
+			return errors.Join(err, fmt.Errorf("finish sync operation: %w", finishErr))
+		}
+	}
+	if queueErr := a.queueCacheRefreshAfterManualSync(req.BuildCache, req.NoBuildCache); queueErr != nil {
+		err = errors.Join(err, queueErr)
+	}
+	return err
 }
 
 type cliSyncSubprocessRunner func(
@@ -1292,15 +2870,9 @@ func (a *storeAPIAdapter) runCLISyncWithRunner(
 		}
 		return emit(api.CLISyncEvent{Type: stream, Data: data})
 	}
-	emitWarning := func(message string) error {
-		if emit == nil {
-			return nil
-		}
-		return emit(api.CLISyncEvent{Type: "stderr", Data: message})
-	}
-	return runAfterSuccessfulAttachmentIngest(ctx, a.attachmentMaintenance, func(ctx context.Context) error {
+	return runAttachmentIngest(ctx, a.attachmentMaintenance, func(ctx context.Context) error {
 		return run(ctx, cliSyncSubprocessArgs(req), emitSubprocess)
-	}, emitWarning)
+	})
 }
 
 // emitFolderArgs appends a --folder/--skip-folder flag for each
@@ -1316,11 +2888,26 @@ func emitFolderArgs(args []string, flag string, values []string) []string {
 func cliSyncSubprocessArgs(req api.CLISyncRequest) []string {
 	if req.Full {
 		args := []string{"sync-full"}
+		if req.BuildCache {
+			args = append(args, "--build-cache")
+		}
+		if req.NoBuildCache {
+			args = append(args, "--no-build-cache")
+		}
+		if req.SourceIDSet {
+			args = append(args, "--source-id", strconv.FormatInt(req.SourceID, 10))
+		}
+		if req.OperationID != "" {
+			args = append(args, "--sync-operation-id", req.OperationID)
+		}
 		if req.Query != "" {
 			args = append(args, "--query", req.Query)
 		}
 		if req.NoResume {
 			args = append(args, "--noresume")
+		}
+		if req.RefreshLabels {
+			args = append(args, "--refresh-labels")
 		}
 		if req.Before != "" {
 			args = append(args, "--before", req.Before)
@@ -1334,15 +2921,24 @@ func cliSyncSubprocessArgs(req api.CLISyncRequest) []string {
 		args = emitFolderArgs(args, "--folder", req.Folders)
 		args = emitFolderArgs(args, "--skip-folder", req.SkipFolders)
 		if req.Email != "" {
-			args = append(args, req.Email)
+			args = append(args, "--", req.Email)
 		}
 		return args
 	}
 	args := []string{syncIncrementalCmd.Name()}
+	if req.BuildCache {
+		args = append(args, "--build-cache")
+	}
+	if req.NoBuildCache {
+		args = append(args, "--no-build-cache")
+	}
+	if req.SourceIDSet {
+		args = append(args, "--source-id", strconv.FormatInt(req.SourceID, 10))
+	}
 	args = emitFolderArgs(args, "--folder", req.Folders)
 	args = emitFolderArgs(args, "--skip-folder", req.SkipFolders)
 	if req.Email != "" {
-		args = append(args, req.Email)
+		args = append(args, "--", req.Email)
 	}
 	return args
 }
@@ -1352,7 +2948,8 @@ func (a *storeAPIAdapter) RunCLIVerify(
 	req api.CLIVerifyRequest,
 	emit func(api.CLIVerifyEvent) error,
 ) error {
-	return runDaemonCLISubprocessStream(ctx, cliVerifySubprocessArgs(req), func(stream, data string) error {
+	ctx = a.invocationContext(ctx)
+	return a.runChild(ctx, cliVerifySubprocessArgs(req), nil, "", func(stream, data string) error {
 		if emit == nil {
 			return nil
 		}
@@ -1379,7 +2976,8 @@ func (a *storeAPIAdapter) RunCLIRepairEncoding(
 	ctx context.Context,
 	emit func(api.CLIRepairEncodingEvent) error,
 ) error {
-	return runDaemonCLISubprocessStream(ctx, []string{"repair-encoding"}, func(stream, data string) error {
+	ctx = a.invocationContext(ctx)
+	return a.runChild(ctx, []string{"repair-encoding"}, nil, "", func(stream, data string) error {
 		if emit == nil {
 			return nil
 		}
@@ -1387,12 +2985,69 @@ func (a *storeAPIAdapter) RunCLIRepairEncoding(
 	})
 }
 
+func (a *storeAPIAdapter) RunCLIRepairMessage(
+	ctx context.Context,
+	req api.CLIRepairMessageRequest,
+	emit func(api.CLIRepairMessageEvent) error,
+) error {
+	ctx = a.invocationContext(ctx)
+	return a.runCLIRepairMessageWithRunner(ctx, req, emit, func(ctx context.Context, args []string, emit func(string, string) error) error {
+		return a.runChild(ctx, args, nil, "", emit)
+	})
+}
+
+func (a *storeAPIAdapter) runCLIRepairMessageWithRunner(
+	ctx context.Context,
+	req api.CLIRepairMessageRequest,
+	emit func(api.CLIRepairMessageEvent) error,
+	run cliSyncSubprocessRunner,
+) error {
+	emitSubprocess := func(stream, data string) error {
+		if emit == nil {
+			return nil
+		}
+		return emit(api.CLIRepairMessageEvent{Type: stream, Data: data})
+	}
+	runRepair := func(ctx context.Context) error {
+		return run(ctx, cliRepairMessageSubprocessArgs(req), emitSubprocess)
+	}
+	if req.Audit {
+		return runRepair(ctx)
+	}
+	return runAttachmentIngest(ctx, a.attachmentMaintenance, runRepair)
+}
+
+func cliRepairMessageSubprocessArgs(req api.CLIRepairMessageRequest) []string {
+	args := []string{"repair-message", "--local"}
+	if req.Audit {
+		args = append(args, "--audit")
+	}
+	if req.SourceID > 0 {
+		args = append(args, "--source-id", strconv.FormatInt(req.SourceID, 10))
+	}
+	if req.JSON {
+		args = append(args, "--json")
+	}
+	if req.Reference != "" {
+		// The reference is user data. Terminate flag parsing so a value such
+		// as "--audit" reaches the subprocess as a positional argument.
+		args = append(args, "--", req.Reference)
+	}
+	return args
+}
+
 func (a *storeAPIAdapter) RunCLICommand(
 	ctx context.Context,
 	req api.CLIRunRequest,
 	emit func(api.CLIRunEvent) error,
 ) error {
-	return a.runCLICommandWithRunner(ctx, req, emit, runDaemonCLISubprocessStreamWithEnv)
+	ctx = a.invocationContext(ctx)
+	return a.runCLICommandWithRunner(ctx, req, emit, a.runChild)
+}
+
+func (a *storeAPIAdapter) runChild(ctx context.Context, args []string, env map[string]string, cwd string, emit func(string, string) error) error {
+	defer a.store.ReloadSQLitePlannerStatistics(ctx)
+	return runDaemonCLISubprocessStreamWithEnv(ctx, args, env, cwd, emit)
 }
 
 type cliCommandSubprocessRunner func(
@@ -1408,15 +3063,49 @@ func (a *storeAPIAdapter) runCLICommandWithRunner(
 	req api.CLIRunRequest,
 	emit func(api.CLIRunEvent) error,
 	run cliCommandSubprocessRunner,
-) error {
+) (runErr error) {
+	if api.IsCLIRunEmbeddingsBuild(req.Args) {
+		return a.runCLIEmbeddingsBuild(ctx, req, emit)
+	}
+	if api.IsCLIRunEmbeddingsOptimize(req.Args) {
+		return a.runCLIEmbeddingsOptimize(ctx, req, emit)
+	}
+	if len(req.Args) >= 2 && req.Args[0] == "policy" && (req.Args[1] == "set" || req.Args[1] == "reset") {
+		defer func() { runErr = errors.Join(runErr, a.queueCacheRefreshAfterManualSync(false, false)) }()
+	}
+	if manualSyncCLICommand(req.Args) || commentWriteCLICommand(req.Args) {
+		defer func() {
+			force, skip := manualSyncCacheFlagValues(req.Args)
+			runErr = errors.Join(runErr, a.queueCacheRefreshAfterManualSync(force, skip))
+		}()
+	}
 	emitSubprocess := func(stream, data string) error {
 		if emit == nil {
 			return nil
 		}
 		return emit(api.CLIRunEvent{Type: stream, Data: data})
 	}
+	if api.IsCLIRunDraftCreate(req.Args) {
+		if api.IsCLIRunDraftForward(req.Args) {
+			return a.runCLIForwardDraft(ctx, req, emit)
+		}
+		if api.IsCLIRunDraftCompose(req.Args) {
+			return a.runCLIComposeDraft(ctx, req, emit)
+		}
+		return a.runCLIReplyDraft(ctx, req, emit)
+	}
+	if api.IsCLIRunDraftSendAs(req.Args) {
+		return a.runCLIDraftSendAs(ctx, req, emit)
+	}
+	if api.IsCLIRunDraftLifecycle(req.Args) {
+		return a.runCLIDraftLifecycle(ctx, req, emit)
+	}
 	runSubprocess := func(ctx context.Context) error {
-		return run(ctx, req.Args, req.Env, req.Cwd, emitSubprocess)
+		args := req.Args
+		if req.GrantDecided {
+			args = append([]string{args[0], "--" + addAccountGrantDecidedFlag + "=true"}, args[1:]...)
+		}
+		return run(ctx, args, req.Env, req.Cwd, emitSubprocess)
 	}
 	if len(req.Args) > 0 && req.Args[0] == "repack-attachments" {
 		if !repackAttachmentsParentArgsAllowed(req.Args[1:]) {
@@ -1439,7 +3128,7 @@ func (a *storeAPIAdapter) runCLICommandWithRunner(
 		return nil
 	}
 	if !attachmentProducingCommand(req.Args) {
-		if len(req.Args) == 0 || req.Args[0] != removeAccountCommandName {
+		if !attachmentRemovalCommand(req.Args) {
 			return runSubprocess(ctx)
 		}
 		emitWarning := func(message string) error {
@@ -1452,18 +3141,43 @@ func (a *storeAPIAdapter) runCLICommandWithRunner(
 			ctx, a.attachmentMaintenance, runSubprocess, emitWarning,
 		)
 	}
-	emitWarning := func(message string) error {
-		if emit == nil {
-			return nil
-		}
-		return emit(api.CLIRunEvent{Type: "stderr", Data: message})
+	return runAttachmentIngest(ctx, a.attachmentMaintenance, runSubprocess)
+}
+
+// Lease each media write so downloads can proceed while packing runs.
+func matrixMediaMutation(maintenance *attachmentMaintenance) func(context.Context, func() error) error {
+	if maintenance == nil {
+		return nil
 	}
-	return runAfterSuccessfulAttachmentIngest(
-		ctx,
-		a.attachmentMaintenance,
-		runSubprocess,
-		emitWarning,
-	)
+	return func(ctx context.Context, write func() error) error {
+		return runScheduledSource(ctx, maintenance, true, func(context.Context) error { return write() })
+	}
+}
+
+func attachmentRemovalCommand(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	if args[0] == removeAccountCommandName {
+		return true
+	}
+	if args[0] == "gc" {
+		return true
+	}
+	if args[0] != purgeExcludedMediaCommandName {
+		return false
+	}
+	confirmed := false
+	for _, arg := range args[1:] {
+		switch arg {
+		case "--dry-run", "--dry-run=true":
+			return false
+		case purgeExcludedMediaYesFlag, "-y", purgeExcludedMediaYesFlag + "=true", "--" + purgeExcludedMediaConfirmedFlag,
+			"--" + purgeExcludedMediaConfirmedFlag + "=true":
+			confirmed = true
+		}
+	}
+	return confirmed
 }
 
 // repackAttachmentsParentArgsAllowed accepts only root logging flags that
@@ -1472,25 +3186,15 @@ func (a *storeAPIAdapter) runCLICommandWithRunner(
 // need no further interpretation here, but they must not be mistaken for
 // command-specific arguments.
 func repackAttachmentsParentArgsAllowed(args []string) bool {
-	for _, arg := range args {
-		if !strings.HasPrefix(arg, "--") {
-			return false
-		}
-		name := strings.TrimPrefix(arg, "--")
-		if before, _, ok := strings.Cut(name, "="); ok {
-			name = before
-		}
-		if !loggingPassthroughFlags[name] {
-			return false
-		}
-	}
-	return true
+	flags := clirun.NewFlagSet()
+	return clirun.Parse(flags, args) == nil && flags.NArg() == 0
 }
 
 func (a *storeAPIAdapter) PlanCLIAddCalendar(
 	ctx context.Context,
 	req api.CLIAddCalendarPlanRequest,
 ) (api.CLIAddCalendarPlanResponse, error) {
+	ctx = a.invocationContext(ctx)
 	return planCLIAddCalendar(ctx, a.store, req)
 }
 
@@ -1498,6 +3202,7 @@ func (a *storeAPIAdapter) PlanCLIEmbeddings(
 	ctx context.Context,
 	req api.CLIEmbeddingsPlanRequest,
 ) (api.CLIEmbeddingsPlanResponse, error) {
+	ctx = a.invocationContext(ctx)
 	return planCLIEmbeddings(ctx, req)
 }
 
@@ -1505,11 +3210,15 @@ func (a *storeAPIAdapter) PlanCLIDeleteStaged(
 	ctx context.Context,
 	req api.CLIDeleteStagedPlanRequest,
 ) (api.CLIDeleteStagedPlanResponse, error) {
+	ctx = a.invocationContext(ctx)
 	return planCLIDeleteStaged(ctx, a.store, req)
 }
 
 func (a *storeAPIAdapter) deletionManager() (*deletion.Manager, error) {
-	mgr, err := deletion.NewManager(filepath.Join(cfg.Data.DataDir, "deletions"))
+	if a.config == nil {
+		return nil, errors.New("configuration is unavailable")
+	}
+	mgr, err := deletion.NewManager(filepath.Join(a.config.Data.DataDir, "deletions"))
 	if err != nil {
 		return nil, fmt.Errorf("create deletion manager: %w", err)
 	}
@@ -1563,6 +3272,7 @@ func (a *storeAPIAdapter) PlanCLIDeduplicate(
 	ctx context.Context,
 	req api.CLIDeduplicatePlanRequest,
 ) (api.CLIDeduplicatePlanResponse, error) {
+	ctx = a.invocationContext(ctx)
 	return planCLIDeduplicate(ctx, a.store, req)
 }
 
@@ -1623,26 +3333,8 @@ func (a *storeAPIAdapter) BackupDatabaseContext(ctx context.Context, dst string)
 	return a.store.BackupDatabaseContext(ctx, dst)
 }
 
-func (a *storeAPIAdapter) CountMessagesForSource(sourceID int64) (int64, error) {
-	return a.store.CountMessagesForSource(sourceID)
-}
-
-func (a *storeAPIAdapter) CountMessagesForSourceContext(
-	ctx context.Context,
-	sourceID int64,
-) (int64, error) {
-	return a.store.CountMessagesForSourceContext(ctx, sourceID)
-}
-
-func (a *storeAPIAdapter) CountSourceDeletedMessages(sourceIDs ...int64) (int64, error) {
-	return a.store.CountSourceDeletedMessages(sourceIDs...)
-}
-
-func (a *storeAPIAdapter) CountSourceDeletedMessagesContext(
-	ctx context.Context,
-	sourceIDs ...int64,
-) (int64, error) {
-	return a.store.CountSourceDeletedMessagesContext(ctx, sourceIDs...)
+func (a *storeAPIAdapter) SourceMessageCountsContext(ctx context.Context) (map[int64]store.SourceMessageCounts, error) {
+	return a.store.SourceMessageCountsContext(ctx)
 }
 
 func (a *storeAPIAdapter) ListSources(sourceType string) ([]*store.Source, error) {
@@ -1689,6 +3381,14 @@ func (a *storeAPIAdapter) GetCollectionByNameContext(
 	name string,
 ) (*store.CollectionWithSources, error) {
 	return a.store.GetCollectionByNameContext(ctx, name)
+}
+
+func (a *storeAPIAdapter) GetCollectionSourceIDs(name string) ([]int64, error) {
+	return a.store.GetCollectionSourceIDs(name)
+}
+
+func (a *storeAPIAdapter) GetCollectionSourceIDsContext(ctx context.Context, name string) ([]int64, error) {
+	return a.store.GetCollectionSourceIDsContext(ctx, name)
 }
 
 func (a *storeAPIAdapter) ListCollections() ([]*store.CollectionWithSources, error) {
@@ -1779,6 +3479,38 @@ func (a *storeAPIAdapter) ListAccountIdentitiesContext(
 	return a.store.ListAccountIdentitiesContext(ctx, sourceID)
 }
 
+func (a *storeAPIAdapter) ListVirtualAccountsContext(ctx context.Context) (map[int64][]store.VirtualAccount, error) {
+	return a.store.ListVirtualAccountsContext(ctx)
+}
+
+func (a *storeAPIAdapter) PendingAccountAttributionSourcesContext(ctx context.Context) ([]int64, error) {
+	return a.store.PendingAccountAttributionSourcesContext(ctx)
+}
+
+func (a *storeAPIAdapter) ConversationPolicyRevision(ctx context.Context) (int64, error) {
+	return a.store.ConversationPolicyRevision(ctx)
+}
+
+// AccountIdentityRevisionContext lets the API tell a catalog read from before
+// an identity change from a current one.
+func (a *storeAPIAdapter) AccountIdentityRevisionContext(ctx context.Context) (int64, error) {
+	return a.store.AccountIdentityRevisionContext(ctx)
+}
+
+// AccountCatalogRevisionContext reports attribution rewrites, including ones
+// committed outside the daemon's repair queue.
+func (a *storeAPIAdapter) AccountCatalogRevisionContext(ctx context.Context) (int64, error) {
+	return a.store.AccountCatalogRevisionContext(ctx)
+}
+
+// The API serves the account catalog only from a store that also reports
+// the identity and catalog revisions, so the adapter must keep all three.
+var _ interface {
+	ListVirtualAccountsContext(ctx context.Context) (map[int64][]store.VirtualAccount, error)
+	AccountIdentityRevisionContext(ctx context.Context) (int64, error)
+	AccountCatalogRevisionContext(ctx context.Context) (int64, error)
+} = (*storeAPIAdapter)(nil)
+
 func (a *storeAPIAdapter) ResolveAccountIdentityContext(
 	ctx context.Context,
 	sourceID int64,
@@ -1865,18 +3597,212 @@ func (a *storeAPIAdapter) UnlinkParticipants(participantA, participantB int64) (
 	return a.store.UnlinkParticipants(participantA, participantB)
 }
 
-func (a *storeAPIAdapter) CreatePersonFromParticipantContext(
-	ctx context.Context, participantID int64,
+func (a *storeAPIAdapter) IdentityRevision() (int64, error) {
+	return a.store.IdentityRevision()
+}
+
+func (a *storeAPIAdapter) ListIdentityMatchCandidatesContext(
+	ctx context.Context, states []store.IdentityMatchState, limit, offset int,
+) ([]store.IdentityMatchCandidate, error) {
+	return a.store.ListIdentityMatchCandidatesContext(ctx, states, limit, offset)
+}
+
+func (a *storeAPIAdapter) ListIdentityMatchReviewsContext(
+	ctx context.Context, states []store.IdentityMatchState, limit, offset int,
+) ([]store.IdentityMatchCandidate, error) {
+	return a.store.ListIdentityMatchReviewsContext(ctx, states, limit, offset)
+}
+
+func (a *storeAPIAdapter) GetIdentityMatchReviewContext(
+	ctx context.Context, candidateID int64,
+) (*store.IdentityMatchCandidate, error) {
+	return a.store.GetIdentityMatchReviewContext(ctx, candidateID)
+}
+
+func (a *storeAPIAdapter) DecideIdentityMatchReviewedContext(
+	ctx context.Context, candidateID int64, token string,
+	decision store.IdentityMatchState, notes *string,
+) (*store.IdentityMatchCandidate, int64, error) {
+	return a.store.DecideIdentityMatchReviewedContext(ctx, candidateID, token, decision, notes)
+}
+
+func (a *storeAPIAdapter) GetIdentityMatchCandidateContext(
+	ctx context.Context, candidateID int64,
+) (*store.IdentityMatchCandidate, error) {
+	return a.store.GetIdentityMatchCandidateContext(ctx, candidateID)
+}
+
+func (a *storeAPIAdapter) CreatePersonFromParticipantWithDisplayNameContext(
+	ctx context.Context, participantID int64, displayName *string,
 ) (*store.Person, bool, error) {
-	return a.store.CreatePersonFromParticipantContext(ctx, participantID)
+	return a.store.CreatePersonFromParticipantWithDisplayNameContext(ctx, participantID, displayName)
 }
 
 func (a *storeAPIAdapter) GetPersonContext(ctx context.Context, id int64) (*store.Person, error) {
 	return a.store.GetPersonContext(ctx, id)
 }
 
+func (a *storeAPIAdapter) GetPersonByUIDContext(ctx context.Context, uid string) (*store.Person, error) {
+	return a.store.GetPersonByUIDContext(ctx, uid)
+}
+
+func (a *storeAPIAdapter) EnsurePersonInferenceProfile(ctx context.Context, profile peoplesweep.ProviderProfile) (bool, error) {
+	return a.store.EnsurePersonInferenceProfile(ctx, profile)
+}
+
+func (a *storeAPIAdapter) RecordPersonInferenceCheck(ctx context.Context, check store.PersonInferenceCheck) error {
+	return a.store.RecordPersonInferenceCheck(ctx, check)
+}
+
+func (a *storeAPIAdapter) HasSuccessfulPersonInferenceCheck(ctx context.Context, fingerprint string) (bool, error) {
+	return a.store.HasSuccessfulPersonInferenceCheck(ctx, fingerprint)
+}
+
+func (a *storeAPIAdapter) ListPersonInferenceProfiles(ctx context.Context) ([]peoplesweep.ProviderProfile, error) {
+	return a.store.ListPersonInferenceProfiles(ctx)
+}
+
+func (a *storeAPIAdapter) InvalidatePersonInferenceCheck(ctx context.Context, fingerprint string) (bool, error) {
+	return a.store.InvalidatePersonInferenceCheck(ctx, fingerprint)
+}
+
+func (a *storeAPIAdapter) GrantPersonInferenceConsent(ctx context.Context, fingerprint, actor string) (*store.ProviderConsent, bool, error) {
+	return a.store.GrantPersonInferenceConsent(ctx, fingerprint, actor)
+}
+
+func (a *storeAPIAdapter) HasActivePersonInferenceConsent(ctx context.Context, fingerprint string) (bool, error) {
+	return a.store.HasActivePersonInferenceConsent(ctx, fingerprint)
+}
+
+func (a *storeAPIAdapter) RevokePersonInferenceConsent(ctx context.Context, fingerprint, actor string) (bool, error) {
+	return a.store.RevokePersonInferenceConsent(ctx, fingerprint, actor)
+}
+
+func (a *storeAPIAdapter) GetPersonTrackingContext(
+	ctx context.Context, id int64,
+) (*store.PersonTracking, error) {
+	return a.store.GetPersonTrackingContext(ctx, id)
+}
+
+func (a *storeAPIAdapter) SetPersonTrackingContext(
+	ctx context.Context, id int64, tracked bool,
+) (*store.PersonTracking, error) {
+	return a.store.SetPersonTrackingContext(ctx, id, tracked)
+}
+
+func (a *storeAPIAdapter) PreviewPersonTiersContext(
+	ctx context.Context, options store.PersonTierOptions,
+) (*store.PersonTierPreview, error) {
+	return a.store.PreviewPersonTiersContext(ctx, options)
+}
+
+func (a *storeAPIAdapter) ExplainPersonTierContext(
+	ctx context.Context, personID int64, options store.PersonTierOptions,
+) (*store.PersonTierExplanation, error) {
+	return a.store.ExplainPersonTierContext(ctx, personID, options)
+}
+
+func (a *storeAPIAdapter) GetPersonBriefContext(
+	ctx context.Context, personID int64, version int,
+) (*store.PersonBrief, error) {
+	return a.store.GetPersonBriefContext(ctx, personID, version)
+}
+
+func (a *storeAPIAdapter) ListPersonBriefVersionsContext(
+	ctx context.Context, personID int64, beforeVersion, limit int,
+) ([]store.PersonBrief, error) {
+	return a.store.ListPersonBriefVersionsContext(ctx, personID, beforeVersion, limit)
+}
+
+func (a *storeAPIAdapter) HasOlderPersonBriefVersionContext(ctx context.Context, personID int64, beforeVersion int) (bool, error) {
+	return a.store.HasOlderPersonBriefVersionContext(ctx, personID, beforeVersion)
+}
+
+func (a *storeAPIAdapter) ListPersonBriefEvidenceContext(
+	ctx context.Context, briefID int64,
+) ([]store.PersonBriefEvidencePointer, error) {
+	return a.store.ListPersonBriefEvidenceContext(ctx, briefID)
+}
+
+func (a *storeAPIAdapter) RejectPersonBriefContext(
+	ctx context.Context, personID int64, reason string, at time.Time,
+) (*store.PersonBrief, error) {
+	return a.store.RejectPersonBriefContext(ctx, personID, reason, at)
+}
+
+func (a *storeAPIAdapter) GetPersonBriefEnrollmentContext(
+	ctx context.Context, personID int64,
+) (*store.PersonBriefEnrollment, error) {
+	return a.store.GetPersonBriefEnrollmentContext(ctx, personID)
+}
+
+func (a *storeAPIAdapter) SetPersonBriefEnrollmentContext(
+	ctx context.Context, personID int64, enabled bool, actor string, track bool,
+) (*store.PersonBriefEnrollment, error) {
+	return a.store.SetPersonBriefEnrollmentContext(ctx, personID, enabled, actor, track)
+}
+
+func (a *storeAPIAdapter) BuildPersonFactCatalogContext(
+	ctx context.Context, includeSensitive bool,
+) (personfacts.Catalog, error) {
+	return a.store.BuildPersonFactCatalogContext(ctx, includeSensitive)
+}
+
+func (a *storeAPIAdapter) ListPersonFactEvidenceContext(
+	ctx context.Context, personID int64, filter personfacts.EvidenceFilter,
+) ([]personfacts.Evidence, error) {
+	return a.store.ListPersonFactEvidenceContext(ctx, personID, filter)
+}
+
+func (a *storeAPIAdapter) ListPersonFactEvidenceStatusEventsContext(
+	ctx context.Context, personID int64, filter personfacts.EvidenceStatusFilter,
+) ([]personfacts.EvidenceStatusEvent, error) {
+	return a.store.ListPersonFactEvidenceStatusEventsContext(ctx, personID, filter)
+}
+
+func (a *storeAPIAdapter) ListPersonFactClaimsContext(
+	ctx context.Context, personID int64, filter personfacts.ClaimFilter,
+) ([]personfacts.Claim, error) {
+	return a.store.ListPersonFactClaimsContext(ctx, personID, filter)
+}
+
+func (a *storeAPIAdapter) ListPersonFactDecisionsContext(
+	ctx context.Context, personID int64, filter personfacts.DecisionFilter,
+) ([]personfacts.Decision, error) {
+	return a.store.ListPersonFactDecisionsContext(ctx, personID, filter)
+}
+
+func (a *storeAPIAdapter) PersonFactSummaryContext(ctx context.Context, personID int64) (personfacts.FactSummary, error) {
+	return a.store.PersonFactSummaryContext(ctx, personID)
+}
+
+func (a *storeAPIAdapter) ListPersonFactPinsContext(
+	ctx context.Context, personID int64,
+) ([]personfacts.PinState, error) {
+	return a.store.ListPersonFactPinsContext(ctx, personID)
+}
+
+func (a *storeAPIAdapter) SetPersonFactPinContext(
+	ctx context.Context, personID int64, target personfacts.TargetRef,
+	pinned bool, actor string,
+) (*personfacts.PinWrite, error) {
+	return a.store.SetPersonFactPinContext(ctx, personID, target, pinned, actor)
+}
+
 func (a *storeAPIAdapter) ListPersonsContext(ctx context.Context) ([]store.Person, error) {
 	return a.store.ListPersonsContext(ctx)
+}
+
+func (a *storeAPIAdapter) DirectoryPeoplePageContext(
+	ctx context.Context, query store.DirectoryPeopleQuery,
+) (*store.DirectoryPeoplePage, error) {
+	return a.store.DirectoryPeoplePageContext(ctx, query)
+}
+
+func (a *storeAPIAdapter) GetPersonNetworkContext(
+	ctx context.Context, personID int64, opts store.PersonNetworkOptions,
+) (store.PersonNetwork, error) {
+	return a.store.GetPersonNetworkContext(ctx, personID, opts)
 }
 
 func (a *storeAPIAdapter) UpdatePersonDisplayNameContext(
@@ -1886,13 +3812,260 @@ func (a *storeAPIAdapter) UpdatePersonDisplayNameContext(
 }
 
 func (a *storeAPIAdapter) DeletePersonContext(ctx context.Context, id, expectedRevision int64) error {
-	return a.store.DeletePersonContext(ctx, id, expectedRevision)
+	if !a.personEnrichmentConfig.Enabled {
+		var hasHistory bool
+		if err := a.store.DB().QueryRowContext(ctx, a.store.Rebind(`SELECT EXISTS (
+			SELECT 1 FROM person_enrichment_attempts WHERE person_id = ?)`), id).Scan(&hasHistory); err != nil {
+			return fmt.Errorf("check person enrichment history for deletion: %w", err)
+		}
+		if !hasHistory {
+			return a.store.DeletePersonContext(ctx, id, expectedRevision)
+		}
+	}
+	lookup := a.lookupEnv
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	key, ok := lookup(a.personEnrichmentConfig.SuppressionKeyEnv)
+	if !ok || key == "" {
+		return fmt.Errorf("person enrichment suppression key environment %q is not set",
+			a.personEnrichmentConfig.SuppressionKeyEnv)
+	}
+	keyBytes := []byte(key)
+	hasher, err := personenrichment.NewSuppressionHasher(keyBytes)
+	clear(keyBytes)
+	if err != nil {
+		return fmt.Errorf("load person enrichment suppression key for deletion: %w", err)
+	}
+	configuredKeyID, err := hasher.KeyID()
+	if err != nil {
+		return fmt.Errorf("load person enrichment suppression key ID for deletion: %w", err)
+	}
+	keyIDs, err := a.store.ListPersonEnrichmentSuppressionKeyIDsContext(ctx)
+	if err != nil {
+		return fmt.Errorf("load person enrichment suppression key state for deletion: %w", err)
+	}
+	for _, keyID := range keyIDs {
+		if keyID != configuredKeyID {
+			return personenrichment.ErrSuppressionKeyMismatch
+		}
+	}
+	current, _, err := a.personEnrichmentDeletionDigests(ctx, id, hasher)
+	if err != nil {
+		return err
+	}
+	return a.store.DeletePersonWithEnrichmentSuppressionsContext(ctx,
+		store.DeletePersonEnrichmentInput{
+			PersonID: id, ExpectedRevision: expectedRevision, Actor: "api",
+			Reason: store.PersonEnrichmentSuppressionDeletion, ConfiguredKeyID: configuredKeyID,
+			CurrentIdentifiers: current,
+		})
+}
+
+func (a *storeAPIAdapter) personEnrichmentDeletionDigests(
+	ctx context.Context,
+	personID int64,
+	hasher *personenrichment.SuppressionHasher,
+) ([]store.PersonEnrichmentSuppressionInput, int64, error) {
+	person, err := a.store.GetPersonContext(ctx, personID)
+	if err != nil {
+		return nil, 0, err
+	}
+	input, err := a.store.LoadRequestInput(ctx, personenrichment.WorkLease{PersonID: person.ID})
+	if err != nil {
+		return nil, 0, fmt.Errorf("load current person enrichment identifiers for deletion: %w", err)
+	}
+	defer func() {
+		clearPersonEnrichmentCandidates(input.Names)
+		clearPersonEnrichmentCandidates(input.CurrentCompanies)
+		clearPersonEnrichmentCandidates(input.Emails)
+		clearPersonEnrichmentCandidates(input.Phones)
+		clearPersonEnrichmentCandidates(input.PublicProfileURLs)
+	}()
+	rows, err := a.store.DB().QueryContext(ctx, `
+		SELECT provider_namespace FROM person_enrichment_profiles
+		GROUP BY provider_namespace ORDER BY provider_namespace`)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list persisted person enrichment namespaces for deletion: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	namespaces := make([]string, 0)
+	for rows.Next() {
+		var namespace string
+		if err := rows.Scan(&namespace); err != nil {
+			_ = rows.Close()
+			return nil, 0, fmt.Errorf("read persisted person enrichment namespace for deletion: %w", err)
+		}
+		namespaces = append(namespaces, namespace)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, fmt.Errorf("close persisted person enrichment namespaces for deletion: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("iterate persisted person enrichment namespaces for deletion: %w", err)
+	}
+
+	digests := make([]store.PersonEnrichmentSuppressionInput, 0)
+	seen := make(map[string]struct{})
+	appendDigest := func(namespace string, class personenrichment.SuppressionIdentifierClass, values ...string) error {
+		normalized, normalizeErr := personenrichment.NormalizeSuppressionIdentifier(class, values)
+		for i := range values {
+			values[i] = ""
+		}
+		if normalizeErr != nil {
+			return normalizeErr
+		}
+		digest := hasher.Digest(namespace, normalized.Class, normalized.NormalizationVersion, normalized.Value)
+		normalized.Value = ""
+		key := digest.ProviderNamespace + "\x00" + string(digest.IdentifierClass) + "\x00" +
+			digest.NormalizationVersion + "\x00" + digest.KeyID + "\x00" + string(digest.Digest)
+		if _, exists := seen[key]; exists {
+			return nil
+		}
+		seen[key] = struct{}{}
+		digests = append(digests, store.PersonEnrichmentSuppressionInput{
+			ProviderNamespace: digest.ProviderNamespace, IdentifierClass: digest.IdentifierClass,
+			NormalizationVersion: digest.NormalizationVersion, KeyID: digest.KeyID,
+			Digest: digest.Digest,
+		})
+		return nil
+	}
+	for _, namespace := range namespaces {
+		for i := range input.Emails {
+			if err := appendDigest(namespace, personenrichment.SuppressionEmail, input.Emails[i].Value); err != nil {
+				return nil, 0, fmt.Errorf("normalize current email for deletion: %w", err)
+			}
+		}
+		for i := range input.Phones {
+			if err := appendDigest(namespace, personenrichment.SuppressionPhone, input.Phones[i].Value); err != nil {
+				return nil, 0, fmt.Errorf("normalize current phone for deletion: %w", err)
+			}
+		}
+		for i := range input.PublicProfileURLs {
+			if err := appendDigest(namespace, personenrichment.SuppressionPublicProfileURL,
+				input.PublicProfileURLs[i].Value); err != nil {
+				return nil, 0, fmt.Errorf("normalize current public profile URL for deletion: %w", err)
+			}
+		}
+		for i := range input.Names {
+			for j := range input.CurrentCompanies {
+				if err := appendDigest(namespace, personenrichment.SuppressionNameCompany,
+					input.Names[i].Value, input.CurrentCompanies[j].Value); err != nil {
+					return nil, 0, fmt.Errorf("normalize current name-company identity for deletion: %w", err)
+				}
+			}
+		}
+		providerIDs, loadErr := a.store.LoadProviderPersonIDs(ctx, personID, namespace)
+		if loadErr != nil {
+			return nil, 0, loadErr
+		}
+		for i := range providerIDs {
+			if err := appendDigest(namespace, personenrichment.SuppressionProviderPersonID, providerIDs[i]); err != nil {
+				clearPersonEnrichmentStrings(providerIDs)
+				return nil, 0, fmt.Errorf("normalize stored provider identity for deletion: %w", err)
+			}
+		}
+		clearPersonEnrichmentStrings(providerIDs)
+	}
+	return digests, person.Revision, nil
+}
+
+func clearPersonEnrichmentCandidates(values []personenrichment.IdentityCandidate) {
+	for i := range values {
+		values[i].Value = ""
+	}
+}
+
+func clearPersonEnrichmentStrings(values []string) {
+	for i := range values {
+		values[i] = ""
+	}
 }
 
 func (a *storeAPIAdapter) PersonForParticipantsContext(
 	ctx context.Context, participantIDs []int64,
 ) (*store.Person, error) {
 	return a.store.PersonForParticipantsContext(ctx, participantIDs)
+}
+
+func (a *storeAPIAdapter) MergePersonsContext(
+	ctx context.Context, request store.PersonMergeRequest,
+) (*store.PersonMergeResult, error) {
+	return a.store.MergePersonsContext(ctx, request)
+}
+
+func (a *storeAPIAdapter) SplitPersonMergeContext(
+	ctx context.Context, request store.PersonSplitRequest,
+) (*store.PersonSplitResult, error) {
+	return a.store.SplitPersonMergeContext(ctx, request)
+}
+
+func (a *storeAPIAdapter) ListPersonMergesPageContext(
+	ctx context.Context, personID int64, limit, offset int,
+) ([]store.PersonMergeSummary, error) {
+	return a.store.ListPersonMergesPageContext(ctx, personID, limit, offset)
+}
+
+func (a *storeAPIAdapter) GetPersonMergeContext(
+	ctx context.Context, mergeID int64,
+) (*store.PersonMergeDetail, error) {
+	return a.store.GetPersonMergeContext(ctx, mergeID)
+}
+
+func (a *storeAPIAdapter) GetPersonMergeSnapshotContext(
+	ctx context.Context, mergeID int64,
+) (*store.PersonMergeSnapshotResponse, error) {
+	return a.store.GetPersonMergeSnapshotContext(ctx, mergeID)
+}
+
+func (a *storeAPIAdapter) DecidePersonMergeCandidateContext(
+	ctx context.Context, request store.PersonMergeCandidateDecisionRequest,
+) (*store.PersonMergeCandidateDecisionResult, error) {
+	return a.store.DecidePersonMergeCandidateContext(ctx, request)
+}
+
+func (a *storeAPIAdapter) CompletePersonProfilesContext(
+	ctx context.Context, request store.PersonCompletionQuery,
+) ([]store.PersonCompletion, error) {
+	return a.store.CompletePersonProfilesContext(ctx, request)
+}
+
+func (a *storeAPIAdapter) GetPersonProfileContext(
+	ctx context.Context, personID int64,
+) (*store.PersonProfile, error) {
+	return a.store.GetPersonProfileContext(ctx, personID)
+}
+
+func (a *storeAPIAdapter) ApplyPersonProfilePatchContext(
+	ctx context.Context,
+	personID, expectedRevision int64,
+	patch store.PersonProfilePatch,
+) (*store.PersonProfile, error) {
+	return a.store.ApplyPersonProfilePatchContext(ctx, personID, expectedRevision, patch)
+}
+
+func (a *storeAPIAdapter) GetPersonProfileHistoryContext(
+	ctx context.Context, personID int64,
+) (*store.PersonProfileHistory, error) {
+	return a.store.GetPersonProfileHistoryContext(ctx, personID)
+}
+
+func (a *storeAPIAdapter) ReadPersonMediaDataContext(
+	ctx context.Context, personID, mediaID int64,
+) ([]byte, string, error) {
+	return a.store.ReadPersonMediaDataContext(ctx, personID, mediaID)
+}
+
+func (a *storeAPIAdapter) ListCommunicationServicesContext(
+	ctx context.Context, includeInactive bool,
+) ([]store.CommunicationService, error) {
+	return a.store.ListCommunicationServicesContext(ctx, includeInactive)
+}
+
+func (a *storeAPIAdapter) EnsureCommunicationServiceContext(
+	ctx context.Context, input store.CommunicationServiceInput,
+) (*store.CommunicationService, bool, error) {
+	return a.store.EnsureCommunicationServiceContext(ctx, input)
 }
 
 func (a *storeAPIAdapter) ListAttributeDefinitionsContext(
@@ -1943,10 +4116,210 @@ func (a *storeAPIAdapter) SetPersonAttributeValueContext(
 	return a.store.SetPersonAttributeValueContext(ctx, input)
 }
 
+func (a *storeAPIAdapter) AppendPersonNoteContext(
+	ctx context.Context, input store.PersonNoteAppendInput,
+) (*store.PersonAttributeWrite, error) {
+	return a.store.AppendPersonNoteContext(ctx, input)
+}
+
 func (a *storeAPIAdapter) SupersedePersonAttributeValueContext(
 	ctx context.Context, input store.PersonAttributeSupersedeInput,
 ) (*store.PersonAttributeWrite, error) {
 	return a.store.SupersedePersonAttributeValueContext(ctx, input)
+}
+
+func (a *storeAPIAdapter) ListRelationshipTypesContext(
+	ctx context.Context,
+) ([]store.RelationshipType, error) {
+	return a.store.ListRelationshipTypesContext(ctx)
+}
+
+func (a *storeAPIAdapter) GetRelationshipTypeContext(
+	ctx context.Context, id int64,
+) (*store.RelationshipType, error) {
+	return a.store.GetRelationshipTypeContext(ctx, id)
+}
+
+func (a *storeAPIAdapter) CreateRelationshipTypeContext(
+	ctx context.Context, input store.RelationshipTypeInput,
+) (*store.RelationshipType, error) {
+	return a.store.CreateRelationshipTypeContext(ctx, input)
+}
+
+func (a *storeAPIAdapter) UpdateRelationshipTypeContext(
+	ctx context.Context, id, expectedRevision int64, update store.RelationshipTypeUpdate,
+) (*store.RelationshipType, error) {
+	return a.store.UpdateRelationshipTypeContext(ctx, id, expectedRevision, update)
+}
+
+func (a *storeAPIAdapter) DeleteRelationshipTypeContext(
+	ctx context.Context, id, expectedRevision int64,
+) error {
+	return a.store.DeleteRelationshipTypeContext(ctx, id, expectedRevision)
+}
+
+func (a *storeAPIAdapter) AddPersonRelationshipContext(
+	ctx context.Context, input store.PersonRelationshipInput,
+) (*store.PersonRelationship, error) {
+	return a.store.AddPersonRelationshipContext(ctx, input)
+}
+
+func (a *storeAPIAdapter) GetPersonRelationshipContext(
+	ctx context.Context, id int64,
+) (*store.PersonRelationship, error) {
+	return a.store.GetPersonRelationshipContext(ctx, id)
+}
+
+func (a *storeAPIAdapter) PatchPersonRelationshipContext(
+	ctx context.Context, id, expectedRevision int64, patch store.PersonRelationshipPatch, actor string,
+) (*store.PersonRelationship, error) {
+	return a.store.PatchPersonRelationshipContext(ctx, id, expectedRevision, patch, actor)
+}
+
+func (a *storeAPIAdapter) DeletePersonRelationshipContext(
+	ctx context.Context, id, expectedRevision int64,
+) error {
+	return a.store.DeletePersonRelationshipContext(ctx, id, expectedRevision)
+}
+
+func (a *storeAPIAdapter) ListPersonRelationshipsContext(
+	ctx context.Context, personID int64, opts store.PersonRelationshipListOptions,
+) ([]store.PersonRelationshipView, error) {
+	return a.store.ListPersonRelationshipsContext(ctx, personID, opts)
+}
+
+func (a *storeAPIAdapter) ListRelationshipReviewsContext(
+	ctx context.Context, opts store.RelationshipReviewListOptions,
+) ([]store.RelationshipReview, error) {
+	return a.store.ListRelationshipReviewsContext(ctx, opts)
+}
+
+func (a *storeAPIAdapter) CreateOrganizationContext(
+	ctx context.Context, input store.OrganizationInput,
+) (*store.Organization, error) {
+	return a.store.CreateOrganizationContext(ctx, input)
+}
+
+func (a *storeAPIAdapter) GetOrganizationContext(
+	ctx context.Context, id int64,
+) (*store.Organization, error) {
+	return a.store.GetOrganizationContext(ctx, id)
+}
+
+func (a *storeAPIAdapter) ListOrganizationsContext(
+	ctx context.Context, filter store.OrganizationFilter,
+) ([]store.Organization, error) {
+	return a.store.ListOrganizationsContext(ctx, filter)
+}
+
+func (a *storeAPIAdapter) CountOrganizationsContext(
+	ctx context.Context, filter store.OrganizationFilter,
+) (int64, error) {
+	return a.store.CountOrganizationsContext(ctx, filter)
+}
+
+func (a *storeAPIAdapter) ReplaceOrganizationContext(
+	ctx context.Context, id, expectedRevision int64, input store.OrganizationInput, retired bool,
+) (*store.Organization, error) {
+	return a.store.ReplaceOrganizationContext(ctx, id, expectedRevision, input, retired)
+}
+
+func (a *storeAPIAdapter) DeleteOrganizationContext(
+	ctx context.Context, id, expectedRevision int64,
+) error {
+	return a.store.DeleteOrganizationContext(ctx, id, expectedRevision)
+}
+
+func (a *storeAPIAdapter) MergeOrganizationsContext(
+	ctx context.Context, survivorID, survivorRevision, losingID, losingRevision int64,
+) (*store.Organization, error) {
+	return a.store.MergeOrganizationsContext(
+		ctx, survivorID, survivorRevision, losingID, losingRevision,
+	)
+}
+
+func (a *storeAPIAdapter) GetOrganizationProfileContext(
+	ctx context.Context, id int64, includeSuperseded bool,
+) (*store.OrganizationProfile, error) {
+	return a.store.GetOrganizationProfileContext(ctx, id, includeSuperseded)
+}
+
+func (a *storeAPIAdapter) ReplaceOrganizationProfileContext(
+	ctx context.Context, id, expectedRevision int64, input store.OrganizationProfileInput,
+) (*store.OrganizationProfile, error) {
+	return a.store.ReplaceOrganizationProfileContext(ctx, id, expectedRevision, input)
+}
+
+func (a *storeAPIAdapter) ListOrganizationAttributeValuesContext(
+	ctx context.Context, organizationID int64, query store.OrganizationAttributeQuery,
+) ([]store.OrganizationAttributeValue, error) {
+	return a.store.ListOrganizationAttributeValuesContext(ctx, organizationID, query)
+}
+
+func (a *storeAPIAdapter) SetOrganizationAttributeValueContext(
+	ctx context.Context, input store.OrganizationAttributeValueInput,
+) (*store.OrganizationAttributeWrite, error) {
+	return a.store.SetOrganizationAttributeValueContext(ctx, input)
+}
+
+func (a *storeAPIAdapter) SupersedeOrganizationAttributeValueContext(
+	ctx context.Context, input store.OrganizationAttributeSupersedeInput,
+) (*store.OrganizationAttributeWrite, error) {
+	return a.store.SupersedeOrganizationAttributeValueContext(ctx, input)
+}
+
+func (a *storeAPIAdapter) ReadOrganizationMediaDataContext(
+	ctx context.Context, organizationID, mediaID int64,
+) ([]byte, string, error) {
+	return a.store.ReadOrganizationMediaDataContext(ctx, organizationID, mediaID)
+}
+
+func (a *storeAPIAdapter) AddEmploymentContext(
+	ctx context.Context, input store.EmploymentInput,
+) (*store.Employment, error) {
+	return a.store.AddEmploymentContext(ctx, input)
+}
+
+func (a *storeAPIAdapter) GetEmploymentContext(
+	ctx context.Context, id int64,
+) (*store.Employment, error) {
+	return a.store.GetEmploymentContext(ctx, id)
+}
+
+func (a *storeAPIAdapter) UpdateEmploymentContext(
+	ctx context.Context, id, expectedRevision int64, input store.EmploymentInput,
+) (*store.Employment, error) {
+	return a.store.UpdateEmploymentContext(ctx, id, expectedRevision, input)
+}
+
+func (a *storeAPIAdapter) EndEmploymentContext(
+	ctx context.Context, id, expectedRevision int64, endDate store.PartialDate,
+) (*store.Employment, error) {
+	return a.store.EndEmploymentContext(ctx, id, expectedRevision, endDate)
+}
+
+func (a *storeAPIAdapter) SetPrimaryEmploymentContext(
+	ctx context.Context, id, expectedRevision int64,
+) (*store.Employment, error) {
+	return a.store.SetPrimaryEmploymentContext(ctx, id, expectedRevision)
+}
+
+func (a *storeAPIAdapter) DeleteEmploymentContext(
+	ctx context.Context, id, expectedRevision int64,
+) error {
+	return a.store.DeleteEmploymentContext(ctx, id, expectedRevision)
+}
+
+func (a *storeAPIAdapter) ListEmploymentsContext(
+	ctx context.Context, filter store.EmploymentFilter,
+) ([]store.Employment, error) {
+	return a.store.ListEmploymentsContext(ctx, filter)
+}
+
+func (a *storeAPIAdapter) PrimaryCurrentEmploymentContext(
+	ctx context.Context, personID int64,
+) (store.EmploymentProjection, bool, error) {
+	return a.store.PrimaryCurrentEmploymentContext(ctx, personID)
 }
 
 func (a *storeAPIAdapter) ClusterMembers(id int64) ([]int64, error) {
@@ -1957,53 +4330,343 @@ func (a *storeAPIAdapter) ClusterEdges(id int64) ([]store.LinkEdge, error) {
 	return a.store.ClusterEdges(id)
 }
 
+func (a *storeAPIAdapter) GetParticipantIdentityContext(
+	ctx context.Context, participantIDs []int64,
+) (*store.ParticipantIdentityContext, error) {
+	return a.store.GetParticipantIdentityContext(ctx, participantIDs)
+}
+
 // RefreshIdentityDatasets rebuilds identity-derived Parquet in a short-lived,
 // resource-bounded child. The child owns the cache lock and its DuckDB
 // allocator exits with the process; the long-lived daemon does neither.
 func (a *storeAPIAdapter) RefreshIdentityDatasets(ctx context.Context) (int64, error) {
+	ctx = a.invocationContext(ctx)
+	if a.store.IsPostgreSQL() {
+		return 0, api.ErrIdentityCacheUnsupported
+	}
 	if err := runDerivedCacheSubprocess(ctx, a.analyticsDir); err != nil {
+		if ctx.Err() == nil {
+			a.QueueCardDAVIdentityCacheRefresh(ctx)
+		}
 		return 0, err
 	}
 	state, err := query.ReadCacheSyncState(a.analyticsDir)
 	if err != nil {
+		if ctx.Err() == nil {
+			a.QueueCardDAVIdentityCacheRefresh(ctx)
+		}
 		return 0, fmt.Errorf("read refreshed cache revision: %w", err)
+	}
+	if a.activateAnalyticsCache != nil {
+		if err := a.activateAnalyticsCache(ctx); err != nil {
+			return 0, err
+		}
 	}
 	return state.IdentityRevision, nil
 }
 
-func (a *storeAPIAdapter) GetActiveSync(sourceID int64) (*store.SyncRun, error) {
-	return a.store.GetActiveSync(sourceID)
+func (a *storeAPIAdapter) QueueCardDAVIdentityCacheRefresh(ctx context.Context) {
+	if daemonCacheRefresher == nil {
+		return
+	}
+	// The identity write is durable even when the request or sync context ends.
+	if err := rebuildCacheAfterScheduledSync(context.WithoutCancel(a.invocationContext(ctx)), "carddav"); err != nil {
+		repairLogger(a.logger).Warn("failed to queue CardDAV identity cache recovery", "error", err)
+	}
 }
 
-func (a *storeAPIAdapter) GetLatestSync(sourceID int64) (*store.SyncRun, error) {
-	return a.store.GetLatestSync(sourceID)
+func (a *storeAPIAdapter) GetActiveSyncReadOnly(ctx context.Context, sourceID int64) (*store.SyncRun, error) {
+	return a.store.GetActiveSyncReadOnly(ctx, sourceID)
 }
 
-func (a *storeAPIAdapter) GetLastSuccessfulSync(sourceID int64) (*store.SyncRun, error) {
-	return a.store.GetLastSuccessfulSync(sourceID)
+func (a *storeAPIAdapter) GetLatestSyncExcludingTypeContext(ctx context.Context, sourceID int64, syncType string) (*store.SyncRun, error) {
+	return a.store.GetLatestSyncExcludingTypeContext(ctx, sourceID, syncType)
 }
 
-func (a *storeAPIAdapter) CountSyncRunItems(syncRunID int64, status string) (int64, error) {
-	return a.store.CountSyncRunItems(syncRunID, status)
+func (a *storeAPIAdapter) GetSyncOperation(operationID string) (*store.SyncOperation, error) {
+	return a.store.GetSyncOperation(operationID)
 }
 
-func (a *storeAPIAdapter) ListSyncRunItems(syncRunID int64, status string, limit int) ([]store.SyncRunItem, error) {
-	return a.store.ListSyncRunItems(syncRunID, status, limit)
+func (a *storeAPIAdapter) CreateSyncOperation(sourceID int64, operationID string) (*store.SyncOperation, error) {
+	return a.store.CreateSyncOperation(sourceID, operationID)
+}
+
+func (a *storeAPIAdapter) GetLastErrorFreeSyncExcludingTypeContext(ctx context.Context, sourceID int64, syncType string) (*store.SyncRun, error) {
+	return a.store.GetLastErrorFreeSyncExcludingTypeContext(ctx, sourceID, syncType)
+}
+
+func (a *storeAPIAdapter) GetLastSuccessfulSyncExcludingTypeContext(ctx context.Context, sourceID int64, syncType string) (*store.SyncRun, error) {
+	return a.store.GetLastSuccessfulSyncExcludingTypeContext(ctx, sourceID, syncType)
+}
+
+func (a *storeAPIAdapter) CountSyncRunItemsContext(ctx context.Context, syncRunID int64, status string) (int64, error) {
+	return a.store.CountSyncRunItemsContext(ctx, syncRunID, status)
+}
+
+func (a *storeAPIAdapter) ListSyncRunItemsContext(ctx context.Context, syncRunID int64, status string, limit int) ([]store.SyncRunItem, error) {
+	return a.store.ListSyncRunItemsContext(ctx, syncRunID, status, limit)
+}
+
+func (a *storeAPIAdapter) SummarizeUnresolved(ctx context.Context, sourceID int64) (store.UnresolvedSummary, error) {
+	return a.store.SummarizeUnresolved(ctx, sourceID)
+}
+
+func (a *storeAPIAdapter) HasMailImportsContext(ctx context.Context, sourceID int64) (bool, error) {
+	return a.store.HasMailImportsContext(ctx, sourceID)
+}
+
+const personEnrichmentJob = "person-enrichment"
+
+type personEnrichmentScheduleWorker interface {
+	RunOnce(ctx context.Context, runID int64) (bool, error)
+}
+
+// personEnrichmentSchedule owns only wake-up ordering. Runs, attempts, retry
+// times, provider jobs, and spend remain database-owned.
+type personEnrichmentSchedule struct {
+	Store                     *store.Store
+	Worker                    personEnrichmentScheduleWorker
+	CatchUpLimit              int
+	ActiveProfileFingerprints []string
+}
+
+func (r *personEnrichmentSchedule) Wake(ctx context.Context, occurrence time.Time) error {
+	if r == nil || r.Store == nil || r.Worker == nil || occurrence.IsZero() ||
+		r.CatchUpLimit < 1 || r.CatchUpLimit > 200 {
+		return errors.New("person enrichment schedule is invalid")
+	}
+	runs := make([]personenrichment.DurableRun, 0)
+	var afterID int64
+	var afterRequestedAt time.Time
+	for {
+		page, err := r.Store.ListRunningRuns(ctx, personenrichment.RunningRunFilter{
+			AfterRequestedAt: afterRequestedAt, AfterID: afterID, Limit: 200,
+		})
+		if err != nil {
+			return fmt.Errorf("list running person enrichment runs: %w", err)
+		}
+		runs = append(runs, page...)
+		if len(page) < 200 {
+			break
+		}
+		afterID = page[len(page)-1].ID
+		afterRequestedAt = page[len(page)-1].RequestedAt
+	}
+	for _, run := range runs {
+		if err := r.drainRun(ctx, run.ID); err != nil {
+			return err
+		}
+	}
+	for {
+		queued, err := r.Store.ListQueuedPersonEnrichmentRunsContext(ctx, 200)
+		if err != nil {
+			return fmt.Errorf("list queued person enrichment runs: %w", err)
+		}
+		if len(queued) == 0 {
+			break
+		}
+		for _, queuedRun := range queued {
+			claimed, ok, err := r.Store.ClaimQueuedPersonEnrichmentRunContext(ctx, queuedRun.ID)
+			if err != nil {
+				return fmt.Errorf("claim queued person enrichment run %d: %w", queuedRun.ID, err)
+			}
+			if !ok {
+				continue
+			}
+			if err := r.drainRun(ctx, claimed.ID); err != nil {
+				return err
+			}
+		}
+	}
+
+	requestedAt := occurrence.UTC().Truncate(time.Minute)
+	run, _, err := r.Store.StartRun(ctx, personenrichment.RunStart{
+		Kind: "scheduled", RequestedBy: canonicalPersonEnrichmentOccurrence(requestedAt),
+		RequestedAt: requestedAt,
+	})
+	if err != nil {
+		return fmt.Errorf("start scheduled person enrichment run: %w", err)
+	}
+	if run.State != "running" {
+		return nil
+	}
+	for {
+		count, err := r.Store.EnqueueDuePersonEnrichmentContext(
+			ctx, requestedAt, r.CatchUpLimit, r.ActiveProfileFingerprints)
+		if err != nil {
+			return fmt.Errorf("catch up person enrichment work: %w", err)
+		}
+		if count < r.CatchUpLimit {
+			break
+		}
+	}
+	return r.drainRun(ctx, run.ID)
+}
+
+func (r *personEnrichmentSchedule) drainRun(ctx context.Context, runID int64) error {
+	for {
+		processed, err := r.Worker.RunOnce(ctx, runID)
+		if err != nil {
+			return fmt.Errorf("run person enrichment work for run %d: %w", runID, err)
+		}
+		if !processed {
+			break
+		}
+	}
+	err := r.Store.CompleteRun(ctx, runID, personenrichment.RunCompletion{
+		State: "", CompletedAt: time.Now().UTC(),
+	})
+	if errors.Is(err, store.ErrRunNotTerminal) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("complete person enrichment run %d: %w", runID, err)
+	}
+	return nil
+}
+
+func canonicalPersonEnrichmentOccurrence(occurrence time.Time) string {
+	return occurrence.UTC().Truncate(time.Minute).Format(time.RFC3339)
+}
+
+type personEnrichmentRuntimeCredentials struct {
+	Suppression personenrichment.CredentialLookup
+	Provider    personenrichment.ProviderCredentialLookup
+}
+
+func personEnrichmentScheduleSuppressionHasher(lookup personenrichment.CredentialLookup, keyEnv string) (*personenrichment.SuppressionHasher, error) {
+	suppressionKey, ok := lookup(keyEnv)
+	if !ok || suppressionKey == "" {
+		return nil, fmt.Errorf("person enrichment suppression key environment %q is not set", keyEnv)
+	}
+	keyBytes := []byte(suppressionKey)
+	defer clear(keyBytes)
+	hasher, err := personenrichment.NewSuppressionHasher(keyBytes)
+	if err != nil {
+		return nil, fmt.Errorf("load person enrichment suppression key: %w", err)
+	}
+	return hasher, nil
+}
+
+func registerPersonEnrichmentJob(
+	ctx context.Context,
+	sched *scheduler.Scheduler,
+	st *store.Store,
+	enrichmentConfig personenrichment.Config,
+	credentials personEnrichmentRuntimeCredentials,
+) error {
+	if !enrichmentConfig.Enabled {
+		if st == nil {
+			return nil
+		}
+		if err := st.CancelPersonEnrichmentWorkOutsideProfilesContext(ctx, nil); err != nil {
+			return fmt.Errorf("cancel disabled person enrichment work: %w", err)
+		}
+		return nil
+	}
+	if sched == nil || st == nil {
+		return errors.New("person enrichment schedule requires scheduler and store")
+	}
+	if err := enrichmentConfig.Validate(); err != nil {
+		return err
+	}
+	if credentials.Suppression == nil || credentials.Provider == nil {
+		return errors.New("person enrichment schedule requires suppression and provider credential lookups")
+	}
+	hasher, err := personEnrichmentScheduleSuppressionHasher(credentials.Suppression, enrichmentConfig.SuppressionKeyEnv)
+	if err != nil {
+		return err
+	}
+	catalog, err := st.BuildPersonFactCatalogContext(ctx, true)
+	if err != nil {
+		return fmt.Errorf("build person enrichment target catalog: %w", err)
+	}
+	factories := make(map[string]personenrichment.ProviderFactory)
+	providerConfigs := make(map[string]personenrichment.ProviderConfig)
+	providerFingerprints := make(map[string]string)
+	activeFingerprints := make([]string, 0, len(enrichmentConfig.Providers))
+	for _, configured := range enrichmentConfig.Providers {
+		provider := configured
+		if !provider.Enabled {
+			continue
+		}
+		profile, err := provider.Profile(catalog)
+		if err != nil {
+			return fmt.Errorf("build person enrichment profile %q: %w", provider.Name, err)
+		}
+		if _, err := st.EnsurePersonEnrichmentProfile(ctx, profile); err != nil {
+			return fmt.Errorf("ensure person enrichment profile %q: %w", provider.Name, err)
+		}
+		activeFingerprints = append(activeFingerprints, profile.Fingerprint)
+		providerConfigs[provider.Name] = provider
+		providerFingerprints[provider.Name] = profile.Fingerprint
+		switch provider.Kind {
+		case personenrichment.ProviderExa:
+			factories[provider.Name] = func(config personenrichment.ProviderConfig, credential string) (personenrichment.Provider, error) {
+				return personenrichment.NewExaProvider(config, credential, http.DefaultClient)
+			}
+		case personenrichment.ProviderSixtyfour:
+			factories[provider.Name] = func(config personenrichment.ProviderConfig, credential string) (personenrichment.Provider, error) {
+				return personenrichment.NewSixtyfourProvider(config, credential, http.DefaultClient)
+			}
+		default:
+			return fmt.Errorf("unsupported person enrichment provider kind %q", provider.Kind)
+		}
+	}
+	if len(factories) == 0 {
+		return errors.New("person enrichment has no structurally valid enabled provider")
+	}
+	if err := st.CancelPersonEnrichmentWorkOutsideProfilesContext(ctx, activeFingerprints); err != nil {
+		return fmt.Errorf("cancel unavailable person enrichment work: %w", err)
+	}
+	gate, err := personenrichment.NewProviderBoundEgressGate(st, st, hasher, credentials.Provider)
+	if err != nil {
+		return fmt.Errorf("configure person enrichment egress: %w", err)
+	}
+	worker, err := personenrichment.NewWorker(st, st, *gate, factories, personenrichment.WorkerOptions{
+		Owner: "daemon-person-enrichment", LeaseDuration: enrichmentConfig.LeaseDuration,
+		RenewEvery: enrichmentConfig.LeaseDuration / 4, Clock: time.Now,
+		Jitter:               func(delay time.Duration) time.Duration { return delay },
+		ProviderConfigs:      providerConfigs,
+		ProviderFingerprints: providerFingerprints,
+	})
+	if err != nil {
+		return fmt.Errorf("configure person enrichment worker: %w", err)
+	}
+	runner := &personEnrichmentSchedule{
+		Store: st, Worker: worker, CatchUpLimit: min(enrichmentConfig.BatchSize, 200),
+		ActiveProfileFingerprints: activeFingerprints,
+	}
+	return sched.AddJob(scheduler.Job{
+		Name: personEnrichmentJob, Schedule: enrichmentConfig.Schedule,
+		Run: func(ctx context.Context) error {
+			return runner.Wake(ctx, time.Now())
+		},
+	})
 }
 
 // schedulerAdapter adapts scheduler.Scheduler to api.SyncScheduler.
 // Since api.AccountStatus is a type alias for scheduler.AccountStatus,
-// the adapter methods are simple pass-throughs.
+// the adapter methods are simple pass-throughs. Jobs on the media scheduler
+// join the same job status and trigger by name.
 type schedulerAdapter struct {
 	scheduler *scheduler.Scheduler
+	media     *scheduler.Scheduler
+}
+
+func (a *schedulerAdapter) jobScheduler(name string) *scheduler.Scheduler {
+	if a.media != nil && a.media.IsJobScheduled(name) {
+		return a.media
+	}
+	return a.scheduler
 }
 
 func (a *schedulerAdapter) IsScheduled(email string) bool {
 	return a.scheduler.IsScheduled(email)
 }
 
-func (a *schedulerAdapter) TriggerSync(email string) error {
-	return a.scheduler.TriggerSync(email)
+func (a *schedulerAdapter) TriggerSync(email string, manual bool) error {
+	return a.scheduler.TriggerSync(email, manual)
 }
 
 func (a *schedulerAdapter) AddAccount(email, schedule string) error {
@@ -2019,19 +4682,24 @@ func (a *schedulerAdapter) Status() []api.AccountStatus {
 }
 
 func (a *schedulerAdapter) JobStatus() []api.JobStatus {
-	return a.scheduler.JobStatus()
+	jobs := a.scheduler.JobStatus()
+	if a.media != nil {
+		jobs = append(jobs, a.media.JobStatus()...)
+		slices.SortFunc(jobs, func(x, y api.JobStatus) int { return strings.Compare(x.Name, y.Name) })
+	}
+	return jobs
 }
 
 func (a *schedulerAdapter) IsJobScheduled(name string) bool {
-	return a.scheduler.IsJobScheduled(name)
+	return a.jobScheduler(name).IsJobScheduled(name)
 }
 
 func (a *schedulerAdapter) TriggerJob(name string) error {
-	return a.scheduler.TriggerJob(name)
+	return a.jobScheduler(name).TriggerJob(name)
 }
 
-func (a *schedulerAdapter) StartJob(name string) error {
-	return a.scheduler.StartJob(name)
+func (a *schedulerAdapter) StartJob(name string, manual bool) (scheduler.JobDisposition, error) {
+	return a.jobScheduler(name).StartJob(name, manual)
 }
 
 // runScheduledSync performs a sync for a scheduled account. It resolves
@@ -2052,10 +4720,21 @@ func (a *schedulerAdapter) StartJob(name string) error {
 // this is the email address, for IMAP it's the full
 // `imaps://user@host:port` URL recorded by `add-imap`, for Teams it is
 // the UPN/email recorded by `add-o365`.
-func runScheduledSync(ctx context.Context, identifier string, s *store.Store, getOAuthMgr func(string) (*oauth.Manager, error)) error {
+func runScheduledSync(ctx context.Context, identifier string, s *store.Store, getOAuthMgr func(ctx context.Context, _ string) (*oauth.Manager, error), state *invocation) error {
+	if state == nil {
+		state = invocationFromContext(ctx)
+	}
+	if state == nil || state.cfg == nil || state.logger == nil {
+		return errors.New("configuration is unavailable")
+	}
+	logger := state.logger
+	ctx = withInvocation(ctx, state)
 	logger.Info("starting scheduled sync", "identifier", identifier)
 
-	srcs, srcErr := findScheduledSyncSources(s, identifier)
+	// The source lookup is a short local read. It ignores cancellation, as it
+	// did before, so a yielded run still reaches the importer, which reports
+	// the yield.
+	srcs, retiredMatch, srcErr := findScheduledSyncSources(context.WithoutCancel(ctx), s, identifier)
 	if srcErr != nil {
 		return fmt.Errorf("look up sources for %s: %w", identifier, srcErr)
 	}
@@ -2064,8 +4743,16 @@ func runScheduledSync(ctx context.Context, identifier string, s *store.Store, ge
 	// (preserves behaviour for tokens uploaded via API before the source
 	// row exists).
 	if len(srcs) == 0 {
+		if retiredMatch {
+			logger.Info("skipping scheduled sync for retired source", "identifier", identifier)
+			return scheduler.ErrDeferUntilNextTrigger
+		}
 		startTime := time.Now()
-		summary, syncErr := runScheduledGmailSync(ctx, identifier, nil, s, getOAuthMgr)
+		summary, syncErr := runScheduledGmailSync(ctx, identifier, nil, s, getOAuthMgr, state)
+		if scheduledSyncYielded(ctx) {
+			return scheduledSyncYieldResult(ctx, syncErr)
+		}
+		state.recordSyncOutcome(ctx, sourceTypeGmail, identifier, syncErr)
 		if syncErr == nil {
 			logger.Info("sync completed",
 				"identifier", identifier,
@@ -2091,20 +4778,29 @@ func runScheduledSync(ctx context.Context, identifier string, s *store.Store, ge
 		)
 		switch sourceType {
 		case sourceTypeGmail:
-			summary, err = runScheduledGmailSync(ctx, identifier, src, s, getOAuthMgr)
+			summary, err = runScheduledGmailSync(ctx, identifier, src, s, getOAuthMgr, state)
 		case sourceTypeIMAP:
-			summary, err = runScheduledIMAPSync(ctx, src, s)
+			summary, err = runScheduledIMAPSync(ctx, src, s, state)
 		case sourceTypeTeams:
-			err = runScheduledTeamsSync(ctx, src, s)
+			err = runScheduledTeamsSync(ctx, src, s, state)
+		case sourceTypeMSMail:
+			err = runScheduledMSMailSync(ctx, src, s, state)
 		case sourceTypeDiscord:
 			var discordSummary *discord.ImportSummary
 			discordSummary, err = importDiscordSourceForScheduledRun(
-				ctx, s, src, defaultDiscordCommandDeps(), false, time.Time{}, nil,
+				ctx, s, src, defaultDiscordCommandDeps().bind(ctx), false, time.Time{}, nil,
 			)
-			logScheduledDiscordIssues(identifier, discordSummary)
+			logScheduledDiscordIssues(identifier, discordSummary, logger)
 		default:
 			err = fmt.Errorf("source %q has type %q which is not supported by the daemon scheduler", identifier, sourceType)
 		}
+		if scheduledSyncYielded(ctx) {
+			if err != nil {
+				errs = append(errs, fmt.Errorf("%s (%s): %w", identifier, sourceType, err))
+			}
+			return scheduledSyncYieldResult(ctx, errs...)
+		}
+		state.recordSyncOutcome(ctx, sourceType, src.Identifier, err)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s (%s): %w", identifier, sourceType, err))
 			continue
@@ -2134,7 +4830,19 @@ func runScheduledSync(ctx context.Context, identifier string, s *store.Store, ge
 	return errors.Join(errs...)
 }
 
-func logScheduledDiscordIssues(identifier string, summary *discord.ImportSummary) {
+func scheduledSyncYielded(ctx context.Context) bool {
+	return jobctx.YieldedToWaiter(ctx) || jobctx.PreemptionRequested(ctx)
+}
+
+func scheduledSyncYieldResult(ctx context.Context, errs ...error) error {
+	if jobctx.YieldedToWaiter(ctx) {
+		errs = append(errs, scheduler.ErrYieldedToWaiter)
+	}
+	return errors.Join(errs...)
+}
+
+func logScheduledDiscordIssues(identifier string, summary *discord.ImportSummary, logger *slog.Logger) {
+	logger = repairLogger(logger)
 	if summary == nil {
 		return
 	}
@@ -2162,52 +4870,74 @@ func logScheduledDiscordIssues(identifier string, summary *discord.ImportSummary
 
 // findScheduledSyncSources resolves ALL syncable source rows for a
 // scheduler identifier. Returns at most one row per syncable type
-// (gmail, imap, teams, discord), in that stable order. Non-syncable types
+// (gmail, imap, msmail, teams, discord), in that stable order. Non-syncable types
 // (mbox, apple-mail, etc.) are skipped.
 //
-// Returns an empty slice (not nil) when no syncable source matches —
-// callers should fall back to the Gmail token-first workflow.
+// Returns an empty slice (not nil) when no active syncable source matches.
+// retiredMatch distinguishes a merged source from an identifier with no
+// registered row, which alone is eligible for the Gmail token-first fallback.
 //
 // Matches against both sources.identifier and sources.display_name.
-func findScheduledSyncSources(s *store.Store, identifier string) ([]*store.Source, error) {
-	rows, err := s.GetSourcesByIdentifierOrDisplayName(identifier)
+func findScheduledSyncSources(ctx context.Context, s *store.Store, identifier string) ([]*store.Source, bool, error) {
+	rows, err := s.GetSourcesByIdentifierOrDisplayNameContext(ctx, identifier)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	// Collect first occurrence of each syncable type.
-	seen := make(map[string]*store.Source, 4)
-	for _, src := range rows {
-		switch src.SourceType {
-		case sourceTypeGmail, sourceTypeIMAP, sourceTypeTeams:
-			if _, dup := seen[src.SourceType]; !dup {
-				seen[src.SourceType] = src
-			}
-		case sourceTypeDiscord:
-			// Guild display names are not stable or unique. Scheduled Discord
-			// jobs must use the exact guild snowflake as their key.
-			if src.Identifier == identifier {
-				seen[src.SourceType] = src
-			}
-		}
-	}
-
-	// Return in stable order: gmail, imap, teams, discord.
-	var result []*store.Source
-	for _, t := range []string{sourceTypeGmail, sourceTypeIMAP, sourceTypeTeams, sourceTypeDiscord} {
-		if src, ok := seen[t]; ok {
-			result = append(result, src)
-		}
-	}
-	return result, nil
+	selected, retired := scheduler.SelectSyncSources(rows, identifier)
+	return selected, retired, nil
 }
 
-// runScheduledGmailSync runs an incremental Gmail sync for the daemon.
-// Token-source lookup uses oauthMgr.TokenSource directly (not
-// getTokenSourceWithReauth) because serve runs as a daemon and cannot
-// open a browser for OAuth — the error path tells the user how to
-// re-authorize from a terminal.
-func runScheduledGmailSync(ctx context.Context, email string, src *store.Source, s *store.Store, getOAuthMgr func(string) (*oauth.Manager, error)) (*gmail.SyncSummary, error) {
+// scheduledSyncPreemptible disables scheduler-job preemption when an account
+// dispatch includes archive repair or a full IMAP pass, whose paging cannot resume
+// after the syncer stops. An unavailable source lookup also takes the safe
+// path and lets the current pass finish.
+func scheduledSyncPreemptible(ctx context.Context, s *store.Store, identifier string, logger *slog.Logger) bool {
+	sources, _, err := findScheduledSyncSources(ctx, s, identifier)
+	if err != nil {
+		logger.Warn("could not determine scheduled sync preemption safety; allowing current pass to finish",
+			"identifier", identifier,
+			"error", err,
+		)
+		return false
+	}
+	for _, source := range sources {
+		if source.SourceType == sourceTypeIMAP {
+			return false
+		}
+		switch source.SourceType {
+		case sourceTypeGmail, sourceTypeMSMail, sourceTypeDiscord:
+			// These scheduled sync paths execute re-derivation passes.
+		default:
+			continue
+		}
+		pending, err := rederive.Pending(context.Background(), s, source.SourceType, source.Identifier)
+		if err != nil {
+			logger.Warn("could not determine archive repair state; allowing current pass to finish", "source_id", source.ID, "error", err)
+			return false
+		}
+		if pending {
+			return false
+		}
+	}
+	return true
+}
+
+// newDaemonGmailClient reuses source-bound credentials without interactive reauth.
+// serviceAccount reports which credentials the returned client uses.
+func newDaemonGmailClient(
+	ctx context.Context, email string, src *store.Source,
+	getOAuthMgr func(ctx context.Context, _ string) (*oauth.Manager, error), state *invocation,
+	scopes []string,
+) (client gmail.API, serviceAccount bool, err error) {
+	if state == nil {
+		state = invocationFromContext(ctx)
+	}
+	if state == nil || state.cfg == nil || state.logger == nil {
+		return nil, false, errors.New("configuration is unavailable")
+	}
+	cfg := state.cfg
+	logger := state.logger
 	appName := ""
 	if src != nil {
 		appName = sourceOAuthApp(src)
@@ -2216,19 +4946,32 @@ func runScheduledGmailSync(ctx context.Context, email string, src *store.Source,
 	var tokenSource oauth2.TokenSource
 	var tsErr error
 
-	if saKeyPath := cfg.OAuth.ServiceAccountKeyFor(appName); saKeyPath != "" {
-		saMgr, saErr := oauth.NewServiceAccountManager(saKeyPath, oauth.Scopes)
+	saKeyPath := cfg.OAuth.ServiceAccountKeyFor(appName)
+	if saKeyPath != "" {
+		saMgr, saErr := oauth.NewServiceAccountManager(saKeyPath, scopes)
 		if saErr != nil {
-			return nil, fmt.Errorf("service account for %s: %w", email, saErr)
+			return nil, false, provideridentity.NewGmailCredentialError(
+				provideridentity.GmailServiceAccountConfiguration,
+				fmt.Errorf("service account for %s: %w", email, saErr),
+			)
 		}
 		tokenSource, tsErr = saMgr.TokenSource(ctx, email)
 		if tsErr != nil {
-			return nil, fmt.Errorf("service account token for %s: %w", email, tsErr)
+			return nil, false, provideridentity.NewGmailCredentialError(
+				provideridentity.GmailServiceAccountConfiguration,
+				fmt.Errorf("service account token for %s: %w", email, tsErr),
+			)
 		}
 	} else {
-		oauthMgr, oaErr := getOAuthMgr(appName)
+		oauthMgr, oaErr := getOAuthMgr(ctx, appName)
 		if oaErr != nil {
-			return nil, fmt.Errorf("resolve OAuth credentials for %s: %w", email, oaErr)
+			if !errors.Is(oaErr, oauth.ErrClientConfig) {
+				return nil, false, fmt.Errorf("resolve OAuth credentials for %s: %w", email, oaErr)
+			}
+			return nil, false, provideridentity.NewGmailCredentialError(
+				provideridentity.GmailOAuthConfiguration,
+				fmt.Errorf("resolve OAuth credentials for %s: %w", email, oaErr),
+			)
 		}
 		tokenSource, tsErr = oauthMgr.TokenSource(ctx, email)
 		if tsErr != nil {
@@ -2237,57 +4980,93 @@ func runScheduledGmailSync(ctx context.Context, email string, src *store.Source,
 			// auth errors. Suggesting reauth on every network blip sends
 			// the user down the wrong path.
 			if syncerr.IsTransientNetwork(tsErr) {
-				return nil, fmt.Errorf("get token source: %w (transient network error; will retry on next schedule)", tsErr)
+				return nil, false, fmt.Errorf(
+					"get token source: %w (transient network error; will retry on next schedule)", tsErr,
+				)
 			}
-			if oauthMgr.HasToken(email) {
-				return nil, fmt.Errorf("get token source: %w (token may be expired; run 'sync %s' or 'verify %s' from an interactive terminal to re-authorize)", tsErr, email, email)
+			if errors.Is(tsErr, os.ErrNotExist) {
+				return nil, false, provideridentity.NewGmailCredentialError(provideridentity.GmailTokenMissing,
+					fmt.Errorf("get token source: %w (run 'msgvault add-account %s' first)", tsErr, email))
 			}
-			return nil, fmt.Errorf("get token source: %w (run 'add-account %s' first)", tsErr, email)
+			if isAuthInvalidError(tsErr) || errors.Is(tsErr, oauth.ErrTokenUnrefreshable) || errors.Is(tsErr, oauth.ErrInvalidTokenJSON) {
+				return nil, false, provideridentity.NewGmailCredentialError(provideridentity.GmailAuthorizationRevoked, fmt.Errorf("get token source: %w (token may be expired; %s)", tsErr, gmailReauthHint(email, accountIsNarrowed(ctx, oauthMgr, email))))
+			}
+			return nil, false, fmt.Errorf("get token source: %w", tsErr)
 		}
 	}
 
 	rateLimiter := gmail.NewRateLimiter(float64(cfg.Sync.RateLimitQPS))
-	client := gmail.NewClient(tokenSource,
+	return gmail.NewClient(tokenSource,
 		gmail.WithLogger(logger),
 		gmail.WithRateLimiter(rateLimiter),
-	)
+	), saKeyPath != "", nil
+}
+
+// runScheduledGmailSync runs an incremental Gmail sync for the daemon.
+// Token-source lookup uses oauthMgr.TokenSource directly (not
+// getTokenSourceWithReauth) because serve runs as a daemon and cannot
+// open a browser for OAuth — the error path tells the user how to
+// re-authorize from a terminal.
+func runScheduledGmailSync(ctx context.Context, email string, src *store.Source, s *store.Store, getOAuthMgr func(ctx context.Context, _ string) (*oauth.Manager, error), state *invocation) (*gmail.SyncSummary, error) {
+	if state == nil {
+		state = invocationFromContext(ctx)
+	}
+	if state == nil || state.cfg == nil || state.logger == nil {
+		return nil, errors.New("configuration is unavailable")
+	}
+	cfg := state.cfg
+	logger := state.logger
+	accountEmail := scheduledGmailAccountIdentifier(email, src)
+	client, _, err := newDaemonGmailClient(ctx, accountEmail, src, getOAuthMgr, state, oauth.Scopes)
+	if err != nil {
+		return nil, err
+	}
 	defer func() { _ = client.Close() }()
 
-	opts := sync.DefaultOptions()
-	opts.AttachmentsDir = cfg.AttachmentsDir()
-
-	syncer := newMessageSyncer(client, s, opts).WithLogger(logger)
-
-	source, err := s.GetOrCreateSource(sourceTypeGmail, email)
+	source, err := s.GetOrCreateSource(sourceTypeGmail, accountEmail)
 	if err != nil {
 		return nil, fmt.Errorf("get source: %w", err)
 	}
+
+	opts := sync.DefaultOptions()
+	opts.GmailSkipSpamTrash, err = gmailSkipsSpamTrash(ctx, cfg, s, source)
+	if err != nil {
+		return nil, err
+	}
+	opts.AttachmentsDir = cfg.AttachmentsDir()
+
+	syncer := newMessageSyncer(client, s, opts, state).WithLogger(logger)
+
 	// Auto-default-identity must run BEFORE the legacy migration retry
 	// — see comment in account_identity.go. serve is a daemon, so the
 	// confirmation message has no terminal; discard it. Helper logs any
 	// failure path through its own logger.Warn.
-	confirmDefaultIdentity(io.Discard, s, source.ID, email, email, "account-identifier")
-	if err := runPostSourceCreateMigrations(s); err != nil {
+	confirmDefaultIdentity(ctx, io.Discard, s, source.ID, accountEmail, accountEmail, "account-identifier", logger)
+	if err := runPostSourceCreateMigrationsForInvocation(ctx, s, state); err != nil {
 		return nil, fmt.Errorf("post-source-create migrations: %w", err)
 	}
 
-	summary, err := syncer.Incremental(ctx, source)
-	if err != nil {
-		// Once the history baseline expires (Gmail keeps only ~7 days),
-		// every future incremental sync fails too; without a fallback the
-		// account stays stuck until someone runs sync-full by hand. The
-		// full sync is resumable and skips already-archived messages.
-		if errors.Is(err, sync.ErrHistoryExpired) {
-			logger.Warn("gmail history expired; falling back to full sync", keyEmail, email)
-			summary, err = syncer.Full(ctx, source.Identifier)
-			if err != nil {
-				return nil, fmt.Errorf("full sync fallback failed: %w", err)
-			}
-			return summary, nil
+	summary, err := syncer.IncrementalWithHistoryRecovery(ctx, source, func(resumed bool) {
+		if resumed {
+			logger.Warn("resuming interrupted Gmail history recovery", keyEmail, email)
+		} else {
+			logger.Warn("gmail history expired; reconciling complete mailbox", keyEmail, email)
 		}
-		return nil, fmt.Errorf("incremental sync failed: %w", err)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("gmail sync failed: %w", err)
 	}
 	return summary, nil
+}
+
+// scheduledGmailAccountIdentifier resolves archive selectors to the provider
+// identifier used for credentials and source creation. With no source, the
+// selector remains the token-first account key.
+func scheduledGmailAccountIdentifier(selector string, src *store.Source) string {
+	if src != nil && src.Identifier != "" {
+		return src.Identifier
+	}
+	return selector
 }
 
 // runScheduledIMAPSync runs a full IMAP sync for the daemon. IMAP has
@@ -2296,9 +5075,19 @@ func runScheduledGmailSync(ctx context.Context, email string, src *store.Source,
 // and relying on the store to dedupe by message-id. NoResume is forced
 // on because IMAP page tokens are numeric offsets that don't survive
 // across processes (see syncfull.go).
-func runScheduledIMAPSync(ctx context.Context, src *store.Source, s *store.Store) (*gmail.SyncSummary, error) {
-	imapOpts := imapFolderStateOptions(s, src, false)
-	imapOpts = append(imapOpts, imapFolderStateSaveOption(s, src))
+func runScheduledIMAPSync(ctx context.Context, src *store.Source, s *store.Store, state *invocation) (*gmail.SyncSummary, error) {
+	if state == nil {
+		state = invocationFromContext(ctx)
+	}
+	if state == nil || state.cfg == nil || state.logger == nil {
+		return nil, errors.New("configuration is unavailable")
+	}
+	state = liveMailInvocation(state)
+	ctx = withInvocation(ctx, state)
+	cfg := state.cfg
+	logger := state.logger
+	imapOpts := imapFolderStateOptions(s, src, false, cfg, logger)
+	imapOpts = append(imapOpts, imapSyncFolderFilter(ctx, s, src.Identifier, state, nil, nil))
 	apiClient, err := buildAPIClient(ctx, src, nil, nil, imapOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("build IMAP client: %w", err)
@@ -2310,7 +5099,7 @@ func runScheduledIMAPSync(ctx context.Context, src *store.Source, s *store.Store
 	opts.AttachmentsDir = cfg.AttachmentsDir()
 	opts.NoResume = true
 
-	syncer := newMessageSyncer(apiClient, s, opts).WithLogger(logger)
+	syncer := newMessageSyncer(apiClient, s, opts, state).WithLogger(logger)
 
 	// runPostSourceCreateMigrations is keyed off Gmail-only legacy
 	// state, so it's a no-op for fresh IMAP installs; we still call it
@@ -2325,21 +5114,37 @@ func runScheduledIMAPSync(ctx context.Context, src *store.Source, s *store.Store
 	// row with NULL display_name skips the write rather than re-injecting
 	// the URL.
 	displayName := src.DisplayName.String
-	confirmDefaultIdentity(io.Discard, s, src.ID, displayName, displayName, "account-identifier")
-	if err := runPostSourceCreateMigrations(s); err != nil {
+	confirmDefaultIdentity(ctx, io.Discard, s, src.ID, displayName, displayName, "account-identifier", logger)
+	if err := runPostSourceCreateMigrationsForInvocation(ctx, s, state); err != nil {
 		return nil, fmt.Errorf("post-source-create migrations: %w", err)
 	}
 
-	summary, err := syncer.Full(ctx, src.Identifier)
+	summary, err := syncer.FullWithFinalizer(
+		ctx,
+		src,
+		func(summary *gmail.SyncSummary) error {
+			if err := saveIMAPFolderStates(ctx, s, src, apiClient, summary, 0); err != nil {
+				return fmt.Errorf("save IMAP incremental state: %w", err)
+			}
+			return nil
+		},
+	)
 	if err != nil {
 		return nil, fmt.Errorf("IMAP sync failed: %w", err)
 	}
-	saveIMAPFolderStates(s, src, apiClient, summary, 0)
 	return summary, nil
 }
 
 // runScheduledTeamsSync runs a Teams sync for the daemon.
-func runScheduledTeamsSync(ctx context.Context, src *store.Source, s *store.Store) error {
+func runScheduledTeamsSync(ctx context.Context, src *store.Source, s *store.Store, state *invocation) error {
+	if state == nil {
+		state = invocationFromContext(ctx)
+	}
+	if state == nil || state.cfg == nil || state.logger == nil {
+		return errors.New("configuration is unavailable")
+	}
+	cfg := state.cfg
+	logger := state.logger
 	email := src.Identifier
 
 	// Seed the default identity and converge legacy migrations before
@@ -2349,26 +5154,40 @@ func runScheduledTeamsSync(ctx context.Context, src *store.Source, s *store.Stor
 	// "me" identity. Auto-default-identity must run BEFORE the legacy
 	// migration retry (see account_identity.go); serve is a daemon, so
 	// the confirmation message has no terminal and is discarded.
-	confirmDefaultIdentity(io.Discard, s, src.ID, email, email, "account-identifier")
-	if err := runPostSourceCreateMigrations(s); err != nil {
+	confirmDefaultIdentity(ctx, io.Discard, s, src.ID, email, email, "account-identifier", logger)
+	if err := runPostSourceCreateMigrationsForInvocation(ctx, s, state); err != nil {
 		return fmt.Errorf("post-source-create migrations: %w", err)
 	}
 
-	mgr := microsoft.NewGraphManager(cfg.Microsoft.ClientID, cfg.Microsoft.EffectiveTenantID(), cfg.Microsoft.EffectiveRedirectURI(), cfg.TokensDir(), logger)
-	tokenFn, err := mgr.TokenSource(ctx, email)
+	if err := refreshConversationPolicyForSync(ctx, s, currentConversationPolicySettingsSource(state), time.Now()); err != nil {
+		return err
+	}
+	client, err := newTeamsClient(ctx, cfg, logger, email)
 	if err != nil {
 		return err
 	}
-	qps := float64(cfg.Sync.RateLimitQPS)
-	if qps <= 0 {
-		qps = 5
-	}
-	client := teams.NewClient("https://graph.microsoft.com/v1.0", teams.TokenFunc(tokenFn), qps)
-	opts := teams.ImportOptions{
-		Email:           email,
-		AttachmentsDir:  cfg.AttachmentsDir(),
-		IncludeChannels: true,
-	}
+	opts := scheduledTeamsImportOptions(email, cfg)
 	_, err = teams.NewImporter(s, client).Import(ctx, opts)
 	return err
+}
+
+func scheduledTeamsImportOptions(email string, cfg *config.Config) teams.ImportOptions {
+	return teams.ImportOptions{
+		Email:           email,
+		AttachmentsDir:  cfg.AttachmentsDir(),
+		MediaPolicy:     cfg.Teams.MediaPolicy(email),
+		IncludeChannels: true,
+	}
+}
+
+func (a *storeAPIAdapter) GetSearchMetadata(ctx context.Context, ids []int64, q *search.Query, includeSnippet bool) (map[int64]store.SearchMetadata, error) {
+	return a.store.GetSearchMetadata(ctx, ids, q, includeSnippet)
+}
+
+func (a *storeAPIAdapter) BeginChangedMessagesReadSnapshotContext(ctx context.Context) (context.Context, func(), error) {
+	return a.store.BeginChangedMessagesReadSnapshotContext(ctx)
+}
+
+func (a *storeAPIAdapter) PersonInSources(ctx context.Context, participants, sources []int64) (bool, error) {
+	return a.store.PersonInSources(ctx, participants, sources)
 }

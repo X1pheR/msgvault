@@ -1,7 +1,6 @@
 package query
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -14,17 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCacheRevisionIncludesPublicationTime(t *testing.T) {
-	state := CacheSyncState{
-		SchemaVersion: 15,
-		PublishedAt:   time.Date(2026, 7, 27, 12, 0, 0, 0, time.UTC),
-	}
-	changed := state
-	changed.PublishedAt = changed.PublishedAt.Add(time.Second)
-	assert.NotEqual(t, state.Revision(), changed.Revision())
-}
-
 func TestCacheSyncStateEncodesStatsAsNestedObject(t *testing.T) {
+	t.Parallel()
 	requirementsForTest := require.New(t)
 	minYear := int64(2004)
 	maxYear := int64(2026)
@@ -51,7 +41,8 @@ func TestCacheSyncStateEncodesStatsAsNestedObject(t *testing.T) {
 }
 
 func TestAcquireReadyCacheReadLockRejectsAbsentCache(t *testing.T) {
-	_, err := AcquireReadyCacheReadLock(context.Background(), t.TempDir())
+	t.Parallel()
+	_, err := AcquireReadyCacheReadLock(t.Context(), t.TempDir())
 	require.ErrorIs(t, err, ErrCacheUnavailable)
 	var unavailable *CacheUnavailableError
 	require.ErrorAs(t, err, &unavailable)
@@ -59,6 +50,7 @@ func TestAcquireReadyCacheReadLockRejectsAbsentCache(t *testing.T) {
 }
 
 func TestInspectCacheReadiness(t *testing.T) {
+	t.Parallel()
 	validState := CacheSyncState{
 		LastMessageID: 1,
 		LastSyncAt:    time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC),
@@ -152,7 +144,30 @@ func TestInspectCacheReadiness(t *testing.T) {
 	}
 }
 
+func TestInspectCacheMarkerReadinessSkipsDatasetFingerprint(t *testing.T) {
+	// serial: swaps the package global inspectDatasetFingerprint.
+	requirements := require.New(t)
+	assertions := assert.New(t)
+	dir := completeReadinessCache(t)
+	original := inspectDatasetFingerprint
+	inspectDatasetFingerprint = func(string) (string, error) {
+		requirements.FailNow("serving marker inspection walked the dataset")
+		return "", nil
+	}
+	t.Cleanup(func() { inspectDatasetFingerprint = original })
+
+	readiness, err := InspectCacheMarkerReadiness(dir)
+	requirements.NoError(err)
+	assertions.Equal(CacheReady, readiness)
+
+	requirements.NoError(os.Remove(CacheStatePath(dir)))
+	readiness, err = InspectCacheMarkerReadiness(dir)
+	requirements.NoError(err)
+	assertions.Equal(CacheInterrupted, readiness)
+}
+
 func TestInspectCacheReadinessNamesStaleSchemaAndDrift(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	dir := completeReadinessCache(t)
@@ -174,6 +189,7 @@ func TestInspectCacheReadinessNamesStaleSchemaAndDrift(t *testing.T) {
 }
 
 func TestInspectCacheReadinessPrefersStaleSchemaWhenNewDatasetIsMissing(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	dir := completeReadinessCache(t)
 	state, err := ReadCacheSyncState(dir)
@@ -188,17 +204,18 @@ func TestInspectCacheReadinessPrefersStaleSchemaWhenNewDatasetIsMissing(t *testi
 }
 
 func TestCacheRevisionUsesOnlyCommittedStateWatermarks(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	state := CacheSyncState{
-		SchemaVersion:          CacheSchemaVersion,
-		LastMessageID:          41,
-		LastCompletedSyncRunID: 5,
-		LastCacheAdditionCount: 37,
-		LastCacheUpdateCount:   3,
-		LastFailedSyncRunCount: 2,
-		LastFailedSyncRunIDSum: 19,
-		IdentityRevision:       7,
-		PublishedAt:            time.Date(2026, 7, 18, 12, 0, 0, 0, time.UTC),
+		SchemaVersion:                  CacheSchemaVersion,
+		LastMessageID:                  41,
+		LastCompletedSyncRunID:         5,
+		LastCacheAdditionCount:         37,
+		LastCacheUpdateCount:           3,
+		IdentityRevision:               7,
+		ParticipantIdentifierRevision:  11,
+		ParticipantDisplayNameRevision: 13,
+		PublishedAt:                    time.Date(2026, 7, 18, 12, 0, 0, 0, time.UTC),
 	}
 	revision := state.Revision()
 	require.NotEmpty(t, revision)
@@ -207,10 +224,22 @@ func TestCacheRevisionUsesOnlyCommittedStateWatermarks(t *testing.T) {
 	changed.LastCacheUpdateCount++
 	assert.NotEqual(revision, changed.Revision())
 	changed = state
-	changed.LastFailedSyncRunIDSum++
+	changed.LastRelatedChangeSeq++
 	assert.NotEqual(revision, changed.Revision())
 	changed = state
 	changed.IdentityRevision++
+	assert.NotEqual(revision, changed.Revision())
+	changed = state
+	changed.DerivedDataRevision++
+	assert.NotEqual(revision, changed.Revision())
+	changed = state
+	changed.ParticipantIdentifierRevision++
+	assert.NotEqual(revision, changed.Revision())
+	changed = state
+	changed.ParticipantDisplayNameRevision++
+	assert.NotEqual(revision, changed.Revision())
+	changed = state
+	changed.PersonDisplayNameRevision++
 	assert.NotEqual(revision, changed.Revision())
 	changed = state
 	changed.PublishedAt = changed.PublishedAt.Add(time.Second)
@@ -221,6 +250,7 @@ func TestCacheRevisionUsesOnlyCommittedStateWatermarks(t *testing.T) {
 }
 
 func TestInspectCacheReadinessReturnsFilesystemErrors(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	analyticsPath := filepath.Join(dir, "analytics")
 	require.NoError(t, os.WriteFile(analyticsPath, []byte("not-a-directory"), 0o600))

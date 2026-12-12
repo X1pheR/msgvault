@@ -1,13 +1,14 @@
 package collectionops
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 
-	"go.kenn.io/msgvault/internal/gcal"
 	"go.kenn.io/msgvault/internal/opserr"
+	"go.kenn.io/msgvault/internal/sourceops"
 	"go.kenn.io/msgvault/internal/store"
 )
 
@@ -23,8 +24,7 @@ var (
 // AccountResolverStore is the source/collection lookup surface needed to
 // resolve user-supplied account tokens.
 type AccountResolverStore interface {
-	GetSourcesByIdentifierOrDisplayName(query string) ([]*store.Source, error)
-	GetSourcesByTypeAndAccount(sourceType, accountEmail string) ([]*store.Source, error)
+	sourceops.Store
 	GetCollectionByName(name string) (*store.CollectionWithSources, error)
 }
 
@@ -52,7 +52,7 @@ type SourcesRequest struct {
 // MutationResult is the CLI-facing result for collection mutations.
 type MutationResult struct {
 	Name        string `json:"name"`
-	SourceCount int    `json:"source_count,omitempty"`
+	SourceCount int    `json:"source_count,omitzero"`
 }
 
 // ParseAccountsFlag parses a comma-separated --accounts flag value.
@@ -75,11 +75,11 @@ func ParseAccountsFlag(raw string) ([]string, error) {
 }
 
 // Create creates a collection after resolving account identifiers to sources.
-func Create(st Store, req CreateRequest) (MutationResult, error) {
+func Create(ctx context.Context, st Store, req CreateRequest) (MutationResult, error) {
 	if strings.TrimSpace(req.Name) == "" {
 		return MutationResult{}, opserr.Invalid(ErrNameRequired)
 	}
-	sourceIDs, err := ResolveAccountList(st, req.Accounts)
+	sourceIDs, err := ResolveAccountList(ctx, st, req.Accounts)
 	if err != nil {
 		return MutationResult{}, err
 	}
@@ -91,11 +91,11 @@ func Create(st Store, req CreateRequest) (MutationResult, error) {
 }
 
 // AddSources adds resolved account sources to a collection.
-func AddSources(st Store, name string, req SourcesRequest) (MutationResult, error) {
+func AddSources(ctx context.Context, st Store, name string, req SourcesRequest) (MutationResult, error) {
 	if strings.TrimSpace(name) == "" {
 		return MutationResult{}, opserr.Invalid(ErrNameRequired)
 	}
-	sourceIDs, err := ResolveAccountList(st, req.Accounts)
+	sourceIDs, err := ResolveAccountList(ctx, st, req.Accounts)
 	if err != nil {
 		return MutationResult{}, err
 	}
@@ -106,11 +106,11 @@ func AddSources(st Store, name string, req SourcesRequest) (MutationResult, erro
 }
 
 // RemoveSources removes resolved account sources from a collection.
-func RemoveSources(st Store, name string, req SourcesRequest) (MutationResult, error) {
+func RemoveSources(ctx context.Context, st Store, name string, req SourcesRequest) (MutationResult, error) {
 	if strings.TrimSpace(name) == "" {
 		return MutationResult{}, opserr.Invalid(ErrNameRequired)
 	}
-	sourceIDs, err := ResolveAccountList(st, req.Accounts)
+	sourceIDs, err := ResolveAccountList(ctx, st, req.Accounts)
 	if err != nil {
 		return MutationResult{}, err
 	}
@@ -132,7 +132,7 @@ func Delete(st Store, name string) (MutationResult, error) {
 }
 
 // ResolveAccountList resolves account tokens or source IDs to source IDs.
-func ResolveAccountList(st Store, accounts []string) ([]int64, error) {
+func ResolveAccountList(ctx context.Context, st Store, accounts []string) ([]int64, error) {
 	var ids []int64
 	for _, raw := range accounts {
 		p := strings.TrimSpace(raw)
@@ -152,7 +152,7 @@ func ResolveAccountList(st Store, accounts []string) ([]int64, error) {
 				}
 			}
 		}
-		scope, err := ResolveAccount(st, p)
+		scope, err := ResolveAccountContext(ctx, st, p)
 		if err != nil {
 			return nil, err
 		}
@@ -191,58 +191,39 @@ func (s Scope) SourceIDs() []int64 {
 
 // ResolveAccount resolves an account token to its primary and related sources.
 func ResolveAccount(st AccountResolverStore, input string) (Scope, error) {
+	return ResolveAccountContext(context.Background(), st, input)
+}
+
+// ResolveAccountContext resolves an account using context-aware catalog reads
+// when the supplied store provides them.
+func ResolveAccountContext(ctx context.Context, st AccountResolverStore, input string) (Scope, error) {
 	scope := Scope{Input: input}
 	if input == "" {
 		return scope, nil
 	}
 
-	sources, err := st.GetSourcesByIdentifierOrDisplayName(input)
-	if err != nil {
-		return scope, opserr.Internal(fmt.Errorf("look up source for %q: %w", input, err))
-	}
-	calendarSources, err := st.GetSourcesByTypeAndAccount(gcal.SourceType, input)
-	if err != nil {
-		return scope, opserr.Internal(fmt.Errorf("look up calendar sources for %q: %w", input, err))
-	}
-	if len(sources) > 1 {
-		names := make([]string, 0, len(sources))
-		for _, src := range sources {
-			names = append(names, fmt.Sprintf(
-				"%s (%s, id=%d)",
-				src.Identifier, src.SourceType, src.ID,
-			))
-		}
-		return scope, opserr.Invalid(fmt.Errorf(
-			"ambiguous account %q matches multiple sources: %v",
-			input, names,
-		))
-	}
-	if len(sources) == 1 {
-		scope.Source = sources[0]
-		if sources[0].SourceType != gcal.SourceType &&
-			!store.EqualIdentifier(sources[0].Identifier, input) {
-			resolvedCalendarSources, err := st.GetSourcesByTypeAndAccount(
-				gcal.SourceType,
-				sources[0].Identifier,
-			)
-			if err != nil {
-				return scope, opserr.Internal(fmt.Errorf(
-					"look up calendar sources for %q: %w",
-					sources[0].Identifier,
-					err,
-				))
+	selection, err := sourceops.ResolveAccountFamilyContext(ctx, st, sourceops.Selector{Account: input})
+	if err == nil {
+		scope.Source = selection.Primary
+		for _, source := range selection.Sources {
+			if scope.Source == nil || source.ID != scope.Source.ID {
+				scope.AdditionalSourceIDs = append(scope.AdditionalSourceIDs, source.ID)
 			}
-			calendarSources = appendUniqueSources(calendarSources, resolvedCalendarSources)
 		}
-		scope.AdditionalSourceIDs = sourceIDsExcept(calendarSources, sources[0].ID)
 		return scope, nil
 	}
-	if len(calendarSources) > 0 {
-		scope.AdditionalSourceIDs = sourceIDsExcept(calendarSources, 0)
-		return scope, nil
+	if opserr.KindOf(err) != opserr.KindNotFound {
+		return scope, err
 	}
 
-	_, collErr := st.GetCollectionByName(input)
+	var collErr error
+	if contextStore, ok := st.(interface {
+		GetCollectionByNameContext(ctx context.Context, name string) (*store.CollectionWithSources, error)
+	}); ok {
+		_, collErr = contextStore.GetCollectionByNameContext(ctx, input)
+	} else {
+		_, collErr = st.GetCollectionByName(input)
+	}
 	switch {
 	case collErr == nil:
 		return scope, opserr.Invalid(fmt.Errorf(
@@ -306,46 +287,6 @@ func ResolveCollection(st AccountResolverStore, input string) (CollectionScope, 
 	return scope, opserr.NotFound(fmt.Errorf(
 		"no collection named %q (try 'msgvault collection list')", input),
 	)
-}
-
-func appendUniqueSources(dst []*store.Source, srcs []*store.Source) []*store.Source {
-	seen := make(map[int64]struct{}, len(dst)+len(srcs))
-	for _, src := range dst {
-		if src == nil {
-			continue
-		}
-		seen[src.ID] = struct{}{}
-	}
-	for _, src := range srcs {
-		if src == nil {
-			continue
-		}
-		if _, ok := seen[src.ID]; ok {
-			continue
-		}
-		seen[src.ID] = struct{}{}
-		dst = append(dst, src)
-	}
-	return dst
-}
-
-func sourceIDsExcept(sources []*store.Source, exclude int64) []int64 {
-	ids := make([]int64, 0, len(sources))
-	seen := map[int64]struct{}{}
-	if exclude != 0 {
-		seen[exclude] = struct{}{}
-	}
-	for _, src := range sources {
-		if src == nil {
-			continue
-		}
-		if _, ok := seen[src.ID]; ok {
-			continue
-		}
-		seen[src.ID] = struct{}{}
-		ids = append(ids, src.ID)
-	}
-	return ids
 }
 
 func storeMutationError(err error) error {

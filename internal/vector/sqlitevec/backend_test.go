@@ -5,19 +5,25 @@ package sqlitevec
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/mattn/go-sqlite3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go.kenn.io/msgvault/internal/testutil"
+	"go.kenn.io/msgvault/internal/testutil/sqlobserve"
+	"go.kenn.io/msgvault/internal/testutil/vectorcheckpoints"
 	"go.kenn.io/msgvault/internal/vector"
 )
 
 func newBackendForTest(t *testing.T) (*Backend, context.Context) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "vectors.db")
 	main := openMainDBWithOneMessage(t)
 	b, err := Open(ctx, Options{
@@ -56,12 +62,117 @@ func TestBackend_CreateActivateRetire(t *testing.T) {
 	require.Error(err, "ActiveGeneration should error after retire")
 }
 
+func TestBackend_ActivateGenerationIfConvergedRejectsStaleJournal(t *testing.T) {
+	testutil.SkipIfPostgres(t, "SQLite fixtures require SQLite")
+	dir := t.TempDir()
+	mainPath := filepath.Join(dir, "main.db")
+	mainDB, err := sql.Open("sqlite3", mainPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = mainDB.Close() })
+	_, err = mainDB.ExecContext(t.Context(), `
+		CREATE TABLE messages (
+			id INTEGER PRIMARY KEY,
+			deleted_at DATETIME,
+			deleted_from_source_at DATETIME,
+			embed_gen INTEGER
+		);
+		CREATE TABLE embedding_change_clock (
+			singleton INTEGER PRIMARY KEY,
+			sequence INTEGER NOT NULL
+		);
+		INSERT INTO embedding_change_clock (singleton, sequence) VALUES (1, 4);
+		INSERT INTO messages (id) VALUES (1);`)
+	require.NoError(t, err)
+
+	b, err := Open(t.Context(), Options{
+		Path: filepath.Join(dir, "vectors.db"), MainPath: mainPath,
+		Dimension: 4, MainDB: mainDB,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = b.Close() })
+	gen, err := b.CreateGeneration(t.Context(), "m", 4, "")
+	require.NoError(t, err)
+	_, err = mainDB.ExecContext(t.Context(), `UPDATE messages SET embed_gen = ? WHERE id = 1`, int64(gen))
+	require.NoError(t, err)
+	require.NoError(t, b.AdvanceDocumentChangeWatermark(t.Context(), gen, 4))
+	require.NoError(t, b.SetDocumentReconcileCursor(t.Context(), gen, "done:4"))
+
+	_, err = mainDB.ExecContext(t.Context(), `UPDATE embedding_change_clock SET sequence = 5 WHERE singleton = 1`)
+	require.NoError(t, err)
+	err = b.ActivateGenerationIfConverged(t.Context(), gen, 4)
+	require.ErrorIs(t, err, vector.ErrGenerationNotConverged)
+	assert.Equal(t, vector.GenerationBuilding, genStateSV(t, b, gen))
+
+	require.NoError(t, b.AdvanceDocumentChangeWatermark(t.Context(), gen, 5))
+	require.NoError(t, b.SetDocumentReconcileCursor(t.Context(), gen, "done:5"))
+	require.NoError(t, b.SetDocumentJournalCursor(t.Context(), gen, "5|chat:1:2026-08-08"))
+	err = b.ActivateGenerationIfConverged(t.Context(), gen, 5)
+	require.ErrorIs(t, err, vector.ErrGenerationNotConverged)
+	require.NoError(t, b.SetDocumentJournalCursor(t.Context(), gen, ""))
+	require.NoError(t, b.ActivateGenerationIfConverged(t.Context(), gen, 5))
+	assert.Equal(t, vector.GenerationActive, genStateSV(t, b, gen))
+}
+
+// TestBackend_ActivateGenerationIfConvergedRefusesEmptySourceScope pins the
+// contextual counterpart of the ordinary empty-scope activation guard: a
+// source scope matching no live messages satisfies both the convergence and
+// the no-missing gates trivially, and the sequence-bound activation must
+// refuse rather than demote the serving generation for an empty index.
+func TestBackend_ActivateGenerationIfConvergedRefusesEmptySourceScope(t *testing.T) {
+	testutil.SkipIfPostgres(t, "SQLite fixtures require SQLite")
+	dir := t.TempDir()
+	mainPath := filepath.Join(dir, "main.db")
+	mainDB, err := sql.Open("sqlite3", mainPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = mainDB.Close() })
+	_, err = mainDB.ExecContext(t.Context(), `
+		CREATE TABLE messages (
+			id INTEGER PRIMARY KEY,
+			source_id INTEGER NOT NULL DEFAULT 0,
+			message_type TEXT,
+			deleted_at DATETIME,
+			deleted_from_source_at DATETIME,
+			embed_gen INTEGER
+		);
+		CREATE TABLE embedding_change_clock (
+			singleton INTEGER PRIMARY KEY,
+			sequence INTEGER NOT NULL
+		);
+		INSERT INTO embedding_change_clock (singleton, sequence) VALUES (1, 0);
+		INSERT INTO messages (id, source_id, message_type) VALUES (1, 1, 'beeper');`)
+	require.NoError(t, err)
+
+	b, err := Open(t.Context(), Options{
+		Path: filepath.Join(dir, "vectors.db"), MainPath: mainPath,
+		Dimension: 4, MainDB: mainDB,
+		BuildScope: vector.NewBuildScope(nil, []int64{99}),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = b.Close() })
+	gen, err := b.CreateGeneration(t.Context(), "m", 4, "")
+	require.NoError(t, err)
+	require.NoError(t, b.AdvanceDocumentChangeWatermark(t.Context(), gen, 0))
+	require.NoError(t, b.SetDocumentReconcileCursor(t.Context(), gen, "done:0"))
+
+	err = b.ActivateGenerationIfConverged(t.Context(), gen, 0)
+	require.ErrorIs(t, err, vector.ErrRefuseActivateEmptyScope,
+		"an empty source scope must be refused, not activated as an empty index")
+	assert.Equal(t, vector.GenerationBuilding, genStateSV(t, b, gen))
+
+	// A live in-scope message (stamped, so coverage stays complete) lifts
+	// the guard and the converged activation proceeds.
+	_, err = mainDB.ExecContext(t.Context(), `INSERT INTO messages (id, source_id, message_type, embed_gen) VALUES (2, 99, 'beeper', ?)`, int64(gen))
+	require.NoError(t, err)
+	require.NoError(t, b.ActivateGenerationIfConverged(t.Context(), gen, 0))
+	assert.Equal(t, vector.GenerationActive, genStateSV(t, b, gen))
+}
+
 // missingCountSV returns the number of live messages still needing
 // embedding for gen (embed_gen <> gen) in the backend's main DB. This is
 // the scan-and-fill coverage count that replaced pending_embeddings.
 func missingCountSV(t *testing.T, b *Backend, gen vector.GenerationID) int {
 	t.Helper()
-	missing, err := b.hasMissingForGen(context.Background(), gen)
+	missing, err := b.hasMissingForGen(t.Context(), gen)
 	require.NoError(t, err, "hasMissingForGen")
 	if missing {
 		return 1
@@ -73,7 +184,8 @@ func missingCountSV(t *testing.T, b *Backend, gen vector.GenerationID) int {
 func genStateSV(t *testing.T, b *Backend, gen vector.GenerationID) vector.GenerationState {
 	t.Helper()
 	var s vector.GenerationState
-	require.NoError(t, b.db.QueryRowContext(context.Background(),
+	require.NoError(t, b.db.QueryRowContext(
+		t.Context(),
 		`SELECT state FROM index_generations WHERE id = ?`, int64(gen)).Scan(&s),
 		"read state for generation %d", gen)
 	return s
@@ -304,7 +416,8 @@ func TestBackend_SingleTargetRebuild(t *testing.T) {
 func singleRetiredGenSV(t *testing.T, b *Backend) vector.GenerationID {
 	t.Helper()
 	var id int64
-	require.NoError(t, b.db.QueryRowContext(context.Background(),
+	require.NoError(t, b.db.QueryRowContext(
+		t.Context(),
 		`SELECT id FROM index_generations WHERE state = 'retired'`).Scan(&id),
 		"expected exactly one retired generation")
 	return vector.GenerationID(id)
@@ -363,17 +476,18 @@ func TestBackend_ActivateGeneration_NullSeededAtActivatesWithCoverage(t *testing
 }
 
 func TestBackend_CreateGeneration_ScopeLimitsCoverage(t *testing.T) {
+	testutil.SkipIfPostgres(t, "SQLite fixtures require SQLite")
 	assert := assert.New(t)
 	require := require.
 		New(t)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	main, err := sql.Open("sqlite3", ":memory:")
 	require.NoError(
 		err, "open main")
 
 	t.Cleanup(func() { _ = main.Close() })
-	_, err = main.Exec(`CREATE TABLE messages (
+	_, err = main.ExecContext(t.Context(), `CREATE TABLE messages (
 		id INTEGER PRIMARY KEY,
 		message_type TEXT NOT NULL,
 		embed_gen INTEGER,
@@ -383,7 +497,7 @@ func TestBackend_CreateGeneration_ScopeLimitsCoverage(t *testing.T) {
 	require.NoError(
 		err, "create messages")
 
-	_, err = main.Exec(`
+	_, err = main.ExecContext(t.Context(), `
 		INSERT INTO messages (id, message_type, deleted_from_source_at) VALUES
 		(1, 'email', NULL),
 		(2, 'sms', NULL),
@@ -396,7 +510,7 @@ func TestBackend_CreateGeneration_ScopeLimitsCoverage(t *testing.T) {
 		Path:       filepath.Join(t.TempDir(), "vectors.db"),
 		Dimension:  768,
 		MainDB:     main,
-		BuildScope: vector.NewBuildScope([]string{"sms", "mms"}),
+		BuildScope: vector.NewBuildScope([]string{"sms", "mms"}, nil),
 	})
 	require.NoError(
 		err, "Open")
@@ -419,7 +533,7 @@ func TestBackend_CreateGeneration_ScopeLimitsCoverage(t *testing.T) {
 
 	assert.True(missing, "scoped messages still need embeddings")
 
-	_, err = main.Exec(`UPDATE messages SET embed_gen = ? WHERE id IN (2, 3)`, int64(gid))
+	_, err = main.ExecContext(t.Context(), `UPDATE messages SET embed_gen = ? WHERE id IN (2, 3)`, int64(gid))
 	require.NoError(
 		err, "stamp scoped messages")
 
@@ -511,7 +625,7 @@ func TestBackend_CoverageGate_SkipsDeletedMessages(t *testing.T) {
 
 	b := openBackendWithOneDeletedMessage(t)
 	t.Cleanup(func() { _ = b.Close() })
-	ctx := context.Background()
+	ctx := t.Context()
 	gid, err := b.CreateGeneration(ctx, "m", 768, "")
 	require.NoError(
 		err, "Create")
@@ -529,22 +643,23 @@ func TestBackend_CoverageGate_SkipsDeletedMessages(t *testing.T) {
 // excludes dedup-hidden messages (deleted_at IS NOT NULL): only the live
 // message counts toward "missing".
 func TestBackend_CoverageGate_SkipsDedupHidden(t *testing.T) {
+	testutil.SkipIfPostgres(t, "SQLite fixtures require SQLite")
 	require := require.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	db, err := sql.Open("sqlite3", ":memory:")
 	require.NoError(err, "open main")
 	t.Cleanup(func() { _ = db.Close() })
-	_, err = db.Exec(`CREATE TABLE messages (
+	_, err = db.ExecContext(t.Context(), `CREATE TABLE messages (
 		id INTEGER PRIMARY KEY,
 		deleted_at DATETIME,
 		deleted_from_source_at DATETIME,
 		embed_gen INTEGER
 	)`)
 	require.NoError(err, "create messages")
-	_, err = db.Exec(`INSERT INTO messages (id) VALUES (1)`)
+	_, err = db.ExecContext(t.Context(), `INSERT INTO messages (id) VALUES (1)`)
 	require.NoError(err, "insert live")
-	_, err = db.Exec(`INSERT INTO messages (id, deleted_at) VALUES (2, CURRENT_TIMESTAMP)`)
+	_, err = db.ExecContext(t.Context(), `INSERT INTO messages (id, deleted_at) VALUES (2, CURRENT_TIMESTAMP)`)
 	require.NoError(err, "insert dedup-hidden")
 
 	b, err := Open(ctx, Options{
@@ -850,35 +965,30 @@ func TestBackend_Search_DimensionMismatch(t *testing.T) {
 
 // TestBackend_Search_FilterIDsExceedSQLiteParamCap exercises the
 // json_each path in resolveFilter with a filter that resolves to more
-// messages than SQLite's ~999 practical bound-parameter cap. The old
-// implementation expanded the id set into one `IN (?,?,...)` list per
-// id and failed with `too many SQL variables` once it crossed the cap.
+// messages than SQLite's bound-parameter cap. The old implementation
+// expanded the id set into one `IN (?,?,...)` list per id and failed with
+// `too many SQL variables` once it crossed the cap. The test lowers the
+// cap on the vector database's only connection so a small fixture crosses it.
 func TestBackend_Search_FilterIDsExceedSQLiteParamCap(t *testing.T) {
 	require := require.New(t)
 	b, ctx := newFusedBackendForTest(t)
 
-	const total = 1200 // well past SQLite's 999-variable ceiling
-	// The helper seeds 3 FTS rows; insert `total` more messages each
-	// with a `from` recipient row pointing at the same participant so
-	// a single sender filter matches all of them.
+	const (
+		paramCap = 32
+		total    = 40 // more matching messages than paramCap
+	)
+	// The helper seeds 3 FTS rows; replace them with `total` messages, each
+	// with a `from` recipient row pointing at the same participant so a
+	// single sender filter matches all of them.
 	_, err := b.mainDB.ExecContext(ctx,
 		`DELETE FROM messages; DELETE FROM messages_fts; DELETE FROM message_recipients`)
 	require.NoError(err, "reset main")
-	insertMsg, err := b.mainDB.PrepareContext(ctx,
-		`INSERT INTO messages (id) VALUES (?)`)
-	require.NoError(err, "prepare msg")
-	defer func() { _ = insertMsg.Close() }()
-	insertMR, err := b.mainDB.PrepareContext(ctx,
-		`INSERT INTO message_recipients (message_id, recipient_type, participant_id) VALUES (?, 'from', 42)`)
-	require.NoError(err, "prepare mr")
-	defer func() { _ = insertMR.Close() }()
-	vecs := make(map[int64][]float32, total)
 	for i := int64(1); i <= total; i++ {
-		_, err := insertMsg.ExecContext(ctx, i)
+		_, err := b.mainDB.ExecContext(ctx, `INSERT INTO messages (id) VALUES (?)`, i)
 		require.NoErrorf(err, "insert %d", i)
-		_, err = insertMR.ExecContext(ctx, i)
+		_, err = b.mainDB.ExecContext(ctx,
+			`INSERT INTO message_recipients (message_id, recipient_type, participant_id) VALUES (?, 'from', 42)`, i)
 		require.NoErrorf(err, "insert mr %d", i)
-		vecs[i] = unitVec(768, 0)
 	}
 
 	gid, err := b.CreateGeneration(ctx, "m", 768, "")
@@ -887,9 +997,28 @@ func TestBackend_Search_FilterIDsExceedSQLiteParamCap(t *testing.T) {
 	// need all `total` embedded — the filter is what we're stressing.
 	chunks := make([]vector.Chunk, 0, 5)
 	for i := int64(1); i <= 5; i++ {
-		chunks = append(chunks, vector.Chunk{MessageID: i, Vector: vecs[i]})
+		chunks = append(chunks, vector.Chunk{MessageID: i, Vector: unitVec(768, 0)})
 	}
 	require.NoError(b.Upsert(ctx, gid, chunks), "Upsert")
+
+	// Pin the vector database to one connection and lower its cap, then
+	// prove one parameter per matching message would exceed it.
+	b.db.SetMaxOpenConns(1)
+	conn, err := b.db.Conn(ctx)
+	require.NoError(err, "pin vector connection")
+	require.NoError(conn.Raw(func(driverConn any) error {
+		sqliteConn, ok := driverConn.(*sqlite3.SQLiteConn)
+		if !ok {
+			return fmt.Errorf("vector connection is %T, want *sqlite3.SQLiteConn", driverConn)
+		}
+		sqliteConn.SetLimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, paramCap)
+		return nil
+	}), "lower parameter cap")
+	perIDArgs := make([]any, total)
+	perIDList := "SELECT 1 WHERE 1 IN (?" + strings.Repeat(",?", total-1) + ")"
+	_, err = conn.ExecContext(ctx, perIDList, perIDArgs...)
+	require.ErrorContains(err, "too many SQL variables", "one parameter per matching message must exceed the lowered cap")
+	require.NoError(conn.Close(), "return pinned connection")
 
 	hits, err := b.Search(ctx, gid, unitVec(768, 0), 3, vector.Filter{SenderGroups: [][]int64{{42}}})
 	require.NoErrorf(err, "Search with broad filter (%d ids)", total)
@@ -939,6 +1068,11 @@ func TestBackend_Search_NewFilterFields(t *testing.T) {
 			require.NoError(err, "insert cc")
 		}
 	}
+	_, err = b.mainDB.ExecContext(ctx, `UPDATE messages SET sender_id = 99 WHERE id = 1`)
+	require.NoError(err, "seed direct sender")
+	_, err = b.mainDB.ExecContext(ctx,
+		`INSERT INTO message_recipients (message_id, recipient_type, participant_id) VALUES (2, 'from', 99)`)
+	require.NoError(err, "seed from sender")
 
 	gid, err := b.CreateGeneration(ctx, "m", 768, "")
 	require.NoError(err, "CreateGeneration")
@@ -966,6 +1100,16 @@ func TestBackend_Search_NewFilterFields(t *testing.T) {
 	t.Run("CcGroups_singleGroup", func(t *testing.T) {
 		got := matched(t, vector.Filter{CcGroups: [][]int64{{10}}})
 		assert.Truef(t, got[2] && !got[1] && !got[3] && !got[4], "CcGroups=[[10]]: got %v, want {2}", got)
+	})
+	t.Run("RecipientAnyGroups_crosses_to_cc_bcc", func(t *testing.T) {
+		got := matched(t, vector.Filter{RecipientAnyGroups: [][]int64{{10}}})
+		assert.Truef(t, got[1] && got[2] && !got[3] && !got[4],
+			"RecipientAnyGroups=[[10]]: got %v, want {1,2}", got)
+	})
+	t.Run("SenderExactGroups_uses_direct_and_from", func(t *testing.T) {
+		got := matched(t, vector.Filter{SenderExactGroups: [][]int64{{99}}})
+		assert.Truef(t, got[1] && got[2] && !got[3] && !got[4],
+			"SenderExactGroups=[[99]]: got %v, want {1,2}", got)
 	})
 	t.Run("LargerThan", func(t *testing.T) {
 		size := int64(1_000_000)
@@ -1428,22 +1572,67 @@ func TestBackend_Search_ExhaustedCorpusReturnsWhatsAvailable(t *testing.T) {
 	require.Len(hits, 2, "only 2 live messages exist")
 }
 
+func TestBackend_Delete_UsesPointLookup(t *testing.T) {
+	b, ctx := newBackendForTest(t)
+	db, observer := sqlobserve.Open(t, nil)
+	require.NoError(t, Migrate(ctx, db, 768))
+	require.NoError(t, b.db.Close())
+	b.db = db
+	gid := seedAndEmbed(t, b, map[int64][]float32{1: unitVec(768, 0)})
+	observer.Reset()
+	require.NoError(t, b.Delete(ctx, gid, []int64{1}))
+
+	vecPlan := func(statement string) string {
+		rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+statement, 1, 1, "[1]")
+		require.NoError(t, err)
+		defer func() { require.NoError(t, rows.Close()) }()
+		var vecDetail string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			require.NoError(t, rows.Scan(&id, &parent, &unused, &detail))
+			if strings.Contains(detail, "vectors_vec_d768") {
+				vecDetail = detail
+			}
+		}
+		require.NoError(t, rows.Err())
+		require.NotEmpty(t, vecDetail)
+		return vecDetail
+	}
+	fullScan := vecPlan(`DELETE FROM vectors_vec_d768 WHERE generation_id = ?`)
+	var deletes int
+	for _, statement := range observer.Statements() {
+		if strings.HasPrefix(strings.TrimSpace(statement), "DELETE FROM vectors_vec_d768") {
+			deletes++
+			assert.NotEqual(t, fullScan, vecPlan(statement), statement)
+		}
+	}
+	require.Positive(t, deletes, "Delete must execute a vector delete")
+}
+
 func TestBackend_Delete_RemovesFromAllTables(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
 	b, ctx := newBackendForTest(t)
 	gid := seedAndEmbed(t, b, map[int64][]float32{1: unitVec(768, 0)})
+	require.NoError(b.ActivateGeneration(ctx, gid, true))
+	otherGen := seedAndEmbed(t, b, map[int64][]float32{1: unitVec(768, 1)})
 
 	require.NoError(b.Delete(ctx, gid, []int64{1}), "Delete")
 	var n int
 	err := b.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM embeddings WHERE message_id = 1`).Scan(&n)
+		`SELECT COUNT(*) FROM embeddings WHERE generation_id = ? AND message_id = 1`, gid).Scan(&n)
 	require.NoError(err, "count embeddings")
 	assert.Equal(0, n, "embeddings remaining")
 	err = b.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM vectors_vec_d768`).Scan(&n)
+		`SELECT COUNT(*) FROM vectors_vec_d768 WHERE generation_id = ?`, gid).Scan(&n)
 	require.NoError(err, "count vectors")
 	assert.Equal(0, n, "vectors remaining")
+	err = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM embeddings e
+		JOIN vectors_vec_d768 v ON v.embedding_id = e.embedding_id
+		WHERE e.generation_id = ? AND e.message_id = 1`, otherGen).Scan(&n)
+	require.NoError(err)
+	assert.Equal(1, n, "another generation's metadata and vector survive")
 }
 
 func TestBackend_Delete_EmptyIDsIsNoop(t *testing.T) {
@@ -1641,21 +1830,23 @@ func TestBackend_LoadVector_NoActive(t *testing.T) {
 // messages hidden by dedup (deleted_at IS NOT NULL), not just those
 // deleted from source. Uses a minimal main DB without FTS5.
 func TestBackend_Search_ExcludesDedupHidden(t *testing.T) {
+	testutil.SkipIfPostgres(t, "SQLite fixtures require SQLite")
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Minimal main DB: two messages, one dedup-hidden. No FTS5 required.
 	db, err := sql.Open("sqlite3", ":memory:")
 	require.NoError(err, "open main")
 	t.Cleanup(func() { _ = db.Close() })
-	_, err = db.Exec(`CREATE TABLE messages (
+	_, err = db.ExecContext(t.Context(), `CREATE TABLE messages (
 		id INTEGER PRIMARY KEY,
 		deleted_at DATETIME,
 		deleted_from_source_at DATETIME
 	)`)
 	require.NoError(err, "create messages")
-	_, err = db.Exec(
+	_, err = db.ExecContext(
+		t.Context(),
 		`INSERT INTO messages (id, deleted_at) VALUES (1, NULL), (2, '2026-01-01 00:00:00')`)
 	require.NoError(err, "insert messages")
 
@@ -1689,15 +1880,16 @@ func TestBackend_Search_ExcludesDedupHidden(t *testing.T) {
 // filteredMessageIDs excludes messages with deleted_at set.
 // Uses a minimal main DB without FTS5.
 func TestBackend_FilteredMessageIDs_ExcludesDedupHidden(t *testing.T) {
+	testutil.SkipIfPostgres(t, "SQLite fixtures require SQLite")
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Minimal main DB with source_id for SourceIDs filter.
 	db, err := sql.Open("sqlite3", ":memory:")
 	require.NoError(err, "open main")
 	t.Cleanup(func() { _ = db.Close() })
-	_, err = db.Exec(`CREATE TABLE messages (
+	_, err = db.ExecContext(t.Context(), `CREATE TABLE messages (
 		id INTEGER PRIMARY KEY,
 		source_id INTEGER,
 		deleted_at DATETIME,
@@ -1705,7 +1897,7 @@ func TestBackend_FilteredMessageIDs_ExcludesDedupHidden(t *testing.T) {
 	)`)
 	require.NoError(err, "create messages")
 	// Three messages: 1 live, 2 dedup-hidden, 3 source-deleted.
-	_, err = db.Exec(`
+	_, err = db.ExecContext(t.Context(), `
 		INSERT INTO messages (id, source_id, deleted_at, deleted_from_source_at) VALUES
 		(1, 1, NULL, NULL),
 		(2, 1, '2026-01-01 00:00:00', NULL),
@@ -1739,4 +1931,28 @@ func TestBackend_FilteredMessageIDs_ExcludesDedupHidden(t *testing.T) {
 	}
 	assert.False(got[2], "msg 2 (deleted_at, must be excluded)")
 	assert.False(got[3], "msg 3 (deleted_from_source_at, must be excluded)")
+}
+
+func TestFilteredMessageIDsRejectsLegacyListIDSchemaWithUpgradeGuidance(t *testing.T) {
+	testutil.SkipIfPostgres(t, "SQLite fixtures require SQLite")
+	ctx := t.Context()
+	db, err := sql.Open("sqlite3", ":memory:")
+	require.NoError(t, err, "open legacy main db")
+	t.Cleanup(func() { _ = db.Close() })
+	_, err = db.ExecContext(t.Context(), `CREATE TABLE messages (
+		id INTEGER PRIMARY KEY,
+		deleted_at DATETIME,
+		deleted_from_source_at DATETIME
+	)`)
+	require.NoError(t, err, "create legacy messages table")
+
+	b := &Backend{mainDB: db}
+	_, err = b.filteredMessageIDs(ctx, vector.Filter{ListIDSubstrings: []string{"dev"}})
+	require.EqualError(t, err,
+		"List-Id filter requires messages.list_id; open the archive with a writable msgvault version first")
+}
+
+func TestBackendEmbeddingCheckpointLifecycle(t *testing.T) {
+	b, ctx := newBackendForTest(t)
+	vectorcheckpoints.Lifecycle(ctx, t, b)
 }

@@ -16,21 +16,104 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kit/daemon"
+	"go.kenn.io/msgvault/internal/agentgrant"
 	"go.kenn.io/msgvault/internal/apiprotocol"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/daemonauth"
 	"go.kenn.io/msgvault/internal/deletion"
 	"go.kenn.io/msgvault/internal/query"
+	"go.kenn.io/msgvault/internal/query/querytest"
+	"go.kenn.io/msgvault/internal/scheduler"
 	"go.kenn.io/msgvault/internal/search"
 	"go.kenn.io/msgvault/internal/store"
 )
 
 const cliTimeoutTestAPIKey = "cli-timeout-test-key"
+
+type participantFilterTextEngine struct {
+	*querytest.MockEngine
+
+	filter query.TextFilter
+}
+
+func (e *participantFilterTextEngine) ListConversations(_ context.Context, filter query.TextFilter) ([]query.ConversationRow, error) {
+	e.filter = filter
+	return []query.ConversationRow{{ConversationID: 1}}, nil
+}
+
+func (e *participantFilterTextEngine) ListConversationsSnapshot(_ context.Context, filter query.TextFilter) ([]query.ConversationRow, string, error) {
+	e.filter = filter
+	return []query.ConversationRow{{ConversationID: 1}}, "text-test-fixed", nil
+}
+
+func (e *participantFilterTextEngine) ListConversationMessagesSnapshot(_ context.Context, _ int64, filter query.TextFilter) ([]query.MessageSummary, string, error) {
+	e.filter = filter
+	return nil, "text-test-fixed", nil
+}
+
+func (*participantFilterTextEngine) TextAggregate(context.Context, query.TextViewType, query.TextAggregateOptions) ([]query.AggregateRow, error) {
+	return nil, nil
+}
+
+func (e *participantFilterTextEngine) ListConversationMessages(_ context.Context, _ int64, filter query.TextFilter) ([]query.MessageSummary, error) {
+	e.filter = filter
+	return nil, nil
+}
+
+func (*participantFilterTextEngine) TextSearch(context.Context, string, *int64, int, int) ([]query.MessageSummary, error) {
+	return nil, nil
+}
+
+func (*participantFilterTextEngine) GetTextStats(context.Context, query.TextStatsOptions) (*query.TotalStats, error) {
+	return &query.TotalStats{}, nil
+}
+
+// TestTextConversationsParticipantIDs verifies repeated participant IDs reach
+// the text engine and malformed or non-positive IDs are rejected at the HTTP
+// boundary rather than widening the conversation scope.
+func TestTextConversationsParticipantIDs(t *testing.T) {
+	t.Parallel()
+	engine := &participantFilterTextEngine{MockEngine: &querytest.MockEngine{}}
+	srv := newTestServerWithEngine(t, engine)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/text/conversations?participant_id=11&participant_id=14", nil)
+	response := httptest.NewRecorder()
+	srv.Router().ServeHTTP(response, req)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	assert.Equal(t, []int64{11, 14}, engine.filter.ParticipantIDs)
+
+	for _, target := range []string{
+		"/api/v1/text/conversations?participant_id=0",
+		"/api/v1/text/conversations?participant_id=invalid",
+	} {
+		response = httptest.NewRecorder()
+		srv.Router().ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, nil))
+		assert.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	}
+}
+
+func TestTextConversationMessagesPassesScopedSearchQuery(t *testing.T) {
+	t.Parallel()
+	engine := &participantFilterTextEngine{MockEngine: &querytest.MockEngine{}}
+	srv := newTestServerWithEngine(t, engine)
+
+	response := httptest.NewRecorder()
+	srv.Router().ServeHTTP(response, httptest.NewRequestWithContext(
+		t.Context(),
+		http.MethodGet,
+		"/api/v1/text/conversations/701/messages?search_query=hiddenneedle",
+		nil,
+	))
+
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	assert.Equal(t, "hiddenneedle", engine.filter.SearchQuery)
+}
 
 // syncBuffer is a concurrency-safe buffer for capturing slog output written
 // from the logger goroutine while the test goroutine reads it.
@@ -59,48 +142,57 @@ func (b *syncBuffer) String() string {
 // overruns the in-progress threshold emits a repeating WARN carrying the
 // request id, and that the watcher goroutine does not fire for fast requests.
 func TestLoggerMiddlewareLogsInProgressRequest(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
-	buf := &syncBuffer{}
-	logger := slog.New(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
+		assert := assert.New(t)
+		buf := &syncBuffer{}
+		logger := slog.New(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
-	release := make(chan struct{})
-	srv := NewServerWithOptions(ServerOptions{
-		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
-		Logger: logger,
-		SQLQueryRunner: func(_ context.Context, _ string) (*query.QueryResult, error) {
-			<-release // hold the request open past the in-progress threshold
-			return &query.QueryResult{}, nil
-		},
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseRequest := func() { releaseOnce.Do(func() { close(release) }) }
+		srv := NewServerWithOptions(ServerOptions{
+			Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+			Logger: logger,
+			SQLQueryRunner: func(_ context.Context, _ string, _ bool) (*query.QueryResult, *CacheBuildAccepted, error) {
+				<-release // hold the request open past the in-progress threshold
+				return &query.QueryResult{}, nil, nil
+			},
+		})
+		defer func() {
+			releaseRequest()
+			synctest.Wait()
+			require.NoError(srv.Shutdown(t.Context()), "shutdown")
+		}()
+		srv.inProgressThreshold = 20 * time.Millisecond
+		srv.inProgressInterval = 20 * time.Millisecond
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, queryEndpointPath,
+			bytes.NewReader([]byte(`{"sql":"SELECT 1"}`)))
+		req.Header.Set("Content-Type", "application/json")
+		resp := httptest.NewRecorder()
+
+		done := make(chan struct{})
+		go func() {
+			srv.Router().ServeHTTP(resp, req)
+			close(done)
+		}()
+
+		synctest.Sleep(srv.inProgressThreshold)
+		inProgress := findJSONLogLine(t, buf.String(), "http request in progress")
+		assert.Equal("WARN", inProgress["level"])
+		assert.NotEmpty(inProgress["request_id"], "in-progress line must carry request_id")
+		assert.Equal(queryEndpointPath, inProgress["path"])
+
+		releaseRequest()
+		synctest.Wait()
+		<-done
 	})
-	srv.inProgressThreshold = 20 * time.Millisecond
-	srv.inProgressInterval = 20 * time.Millisecond
-
-	req := httptest.NewRequest(http.MethodPost, queryEndpointPath,
-		bytes.NewReader([]byte(`{"sql":"SELECT 1"}`)))
-	req.Header.Set("Content-Type", "application/json")
-	resp := httptest.NewRecorder()
-
-	done := make(chan struct{})
-	go func() {
-		srv.Router().ServeHTTP(resp, req)
-		close(done)
-	}()
-
-	require.Eventually(func() bool {
-		return strings.Contains(buf.String(), "http request in progress")
-	}, 2*time.Second, 10*time.Millisecond, "no in-progress WARN emitted")
-
-	close(release)
-	<-done
-
-	inProgress := findJSONLogLine(t, buf.String(), "http request in progress")
-	assert.Equal("WARN", inProgress["level"])
-	assert.NotEmpty(inProgress["request_id"], "in-progress line must carry request_id")
-	assert.Equal(queryEndpointPath, inProgress["path"])
 }
 
 func TestPprofEndpointLoopbackOnly(t *testing.T) {
+	t.Parallel()
 	srv, _ := newTestServerWithMockStore(t)
 
 	cases := []struct {
@@ -114,7 +206,7 @@ func TestPprofEndpointLoopbackOnly(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/debug/pprof/", nil)
 			req.RemoteAddr = tc.remoteAddr
 			resp := httptest.NewRecorder()
 			srv.Router().ServeHTTP(resp, req)
@@ -128,6 +220,7 @@ func TestPprofEndpointLoopbackOnly(t *testing.T) {
 // arrives as loopback (e.g. forwarded by a local TLS terminator) must not read
 // profiles; only a request carrying the valid key is served.
 func TestPprofEndpointRequiresAuthWhenKeyConfigured(t *testing.T) {
+	t.Parallel()
 	const key = "secret-key"
 	srv := NewServer(
 		&config.Config{Server: config.ServerConfig{APIKey: key}},
@@ -147,7 +240,7 @@ func TestPprofEndpointRequiresAuthWhenKeyConfigured(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/debug/pprof/", nil)
 			req.RemoteAddr = tc.remoteAddr
 			if tc.reqKey != "" {
 				req.Header.Set("X-Api-Key", tc.reqKey)
@@ -193,8 +286,8 @@ type mockScheduler struct {
 	triggeredJobs []string        // generic job names passed to TriggerJob
 	triggerJobFn  func(name string) error
 	startedJobs   []string // generic job names passed to StartJob
-	startJobFn    func(name string) error
-	triggerFn     func(email string) error
+	startJobFn    func(name string, manual bool) (scheduler.JobDisposition, error)
+	triggerFn     func(email string, manual bool) error
 	addedAccts    []string // emails added via AddAccount
 }
 
@@ -209,9 +302,9 @@ func (m *mockScheduler) IsScheduled(email string) bool {
 	return m.scheduled[email]
 }
 
-func (m *mockScheduler) TriggerSync(email string) error {
+func (m *mockScheduler) TriggerSync(email string, manual bool) error {
 	if m.triggerFn != nil {
-		return m.triggerFn(email)
+		return m.triggerFn(email, manual)
 	}
 	return nil
 }
@@ -246,12 +339,12 @@ func (m *mockScheduler) TriggerJob(name string) error {
 	return nil
 }
 
-func (m *mockScheduler) StartJob(name string) error {
+func (m *mockScheduler) StartJob(name string, manual bool) (scheduler.JobDisposition, error) {
 	m.startedJobs = append(m.startedJobs, name)
 	if m.startJobFn != nil {
-		return m.startJobFn(name)
+		return m.startJobFn(name, manual)
 	}
-	return nil
+	return scheduler.JobStarted, nil
 }
 
 // mockStore implements MessageStore for tests.
@@ -273,11 +366,13 @@ type mockStore struct {
 	verifyFunc           func(context.Context, CLIVerifyRequest, func(CLIVerifyEvent) error) error
 	repairFunc           func(context.Context, func(CLIRepairEncodingEvent) error) error
 	runFunc              func(context.Context, CLIRunRequest, func(CLIRunEvent) error) error
+	repairMessageFunc    func(context.Context, CLIRepairMessageRequest, func(CLIRepairMessageEvent) error) error
 	planCalendarFunc     func(context.Context, CLIAddCalendarPlanRequest) (CLIAddCalendarPlanResponse, error)
 	planEmbedsFunc       func(context.Context, CLIEmbeddingsPlanRequest) (CLIEmbeddingsPlanResponse, error)
 	planDeleteFunc       func(context.Context, CLIDeleteStagedPlanRequest) (CLIDeleteStagedPlanResponse, error)
 	planDedupFunc        func(context.Context, CLIDeduplicatePlanRequest) (CLIDeduplicatePlanResponse, error)
 	saveManifestFunc     func(context.Context, *deletion.Manifest) error
+	personContextFunc    func(context.Context, int64) (*store.Person, error)
 
 	// Error injection for the context-aware read paths, used to verify
 	// handlers map context deadline/cancellation to a structured 503.
@@ -305,6 +400,13 @@ type mockStore struct {
 	sourcesByLookup    map[string][]*store.Source
 	sourcesByLookupErr error
 	collections        map[string]*store.CollectionWithSources
+}
+
+func (m *mockStore) GetPersonContext(ctx context.Context, id int64) (*store.Person, error) {
+	if m.personContextFunc == nil {
+		return nil, store.ErrPersonNotFound
+	}
+	return m.personContextFunc(ctx, id)
 }
 
 func (m *mockStore) GetStats() (*StoreStats, error) {
@@ -360,7 +462,7 @@ func (m *mockStore) GetStatsContext(ctx context.Context) (*StoreStats, error) {
 	return m.GetStats()
 }
 
-func (m *mockStore) ListMessagesContext(_ context.Context, offset, limit int) ([]APIMessage, int64, error) {
+func (m *mockStore) ListMessagesContext(_ context.Context, offset, limit int, _ []int64) ([]APIMessage, int64, error) {
 	return m.ListMessages(offset, limit)
 }
 
@@ -386,6 +488,15 @@ func (m *mockStore) SearchMessagesContext(_ context.Context, query string, offse
 
 func (m *mockStore) SearchMessagesQueryContext(ctx context.Context, q *search.Query, offset, limit int) ([]APIMessage, int64, error) {
 	return m.SearchMessagesQuery(q, offset, limit)
+}
+
+func (m *mockStore) SearchMessageIDsQueryContext(_ context.Context, q *search.Query, limit int) ([]int64, int64, error) {
+	messages, total, err := m.SearchMessagesQuery(q, 0, limit)
+	ids := make([]int64, 0, min(len(messages), limit))
+	for _, message := range messages[:min(len(messages), limit)] {
+		ids = append(ids, message.ID)
+	}
+	return ids, total, err
 }
 
 func (m *mockStore) SearchMessagesQuery(q *search.Query, offset, limit int) ([]APIMessage, int64, error) {
@@ -441,6 +552,14 @@ func (m *mockStore) GetSourcesByIdentifierOrDisplayName(input string) ([]*store.
 
 func (m *mockStore) GetSourcesByTypeAndAccount(string, string) ([]*store.Source, error) {
 	return nil, nil
+}
+
+func (m *mockStore) GetCollectionSourceIDs(name string) ([]int64, error) {
+	c, err := m.GetCollectionByName(name)
+	if err != nil {
+		return nil, err
+	}
+	return c.SourceIDs, nil
 }
 
 func (m *mockStore) GetCollectionByName(name string) (*store.CollectionWithSources, error) {
@@ -500,12 +619,8 @@ func (m *mockStore) RemoveAccountIdentity(int64, string) (int64, error) {
 	return 0, nil
 }
 
-func (m *mockStore) CountMessagesForSource(int64) (int64, error) {
-	return 0, nil
-}
-
-func (m *mockStore) CountSourceDeletedMessages(...int64) (int64, error) {
-	return 0, nil
+func (m *mockStore) SourceMessageCountsContext(context.Context) (map[int64]store.SourceMessageCounts, error) {
+	return map[int64]store.SourceMessageCounts{}, nil
 }
 
 func (m *mockStore) NeedsFTSBackfill() bool {
@@ -588,6 +703,17 @@ func (m *mockStore) RunCLICommand(
 	return nil
 }
 
+func (m *mockStore) RunCLIRepairMessage(
+	ctx context.Context,
+	req CLIRepairMessageRequest,
+	emit func(CLIRepairMessageEvent) error,
+) error {
+	if m.repairMessageFunc != nil {
+		return m.repairMessageFunc(ctx, req, emit)
+	}
+	return nil
+}
+
 func (m *mockStore) PlanCLIAddCalendar(
 	ctx context.Context,
 	req CLIAddCalendarPlanRequest,
@@ -636,13 +762,14 @@ func (m *mockStore) SaveCLIDeletionManifest(ctx context.Context, manifest *delet
 }
 
 func TestHealthEndpoint(t *testing.T) {
+	t.Parallel()
 	cfg := &config.Config{
 		Server: config.ServerConfig{APIPort: 8080},
 	}
 	sched := newMockScheduler()
 	srv := NewServer(cfg, nil, sched, testLogger())
 
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -655,14 +782,29 @@ func TestHealthEndpoint(t *testing.T) {
 	assert.Equal(t, "ok", resp["status"], "health status")
 }
 
+func TestArchiveUpgradeHeader(t *testing.T) {
+	srv := NewServer(&config.Config{}, nil, newMockScheduler(), testLogger())
+	for _, tc := range []struct {
+		pending bool
+		want    string
+	}{{true, "pending"}, {false, ""}} {
+		srv.archiveUpgradePendingFunc = func() bool { return tc.pending }
+		w := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil)
+		srv.Router().ServeHTTP(w, req)
+		assert.Equal(t, tc.want, w.Header().Get("X-Msgvault-Archive-Upgrade"))
+	}
+}
+
 func TestHealthEndpoint_HEAD(t *testing.T) {
+	t.Parallel()
 	cfg := &config.Config{
 		Server: config.ServerConfig{APIPort: 8080},
 	}
 	sched := newMockScheduler()
 	srv := NewServer(cfg, nil, sched, testLogger())
 
-	req := httptest.NewRequest(http.MethodHead, "/health", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodHead, "/health", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -671,6 +813,7 @@ func TestHealthEndpoint_HEAD(t *testing.T) {
 }
 
 func TestDaemonPingEndpoint(t *testing.T) {
+	t.Parallel()
 	assert := assert.
 		New(t)
 
@@ -684,7 +827,7 @@ func TestDaemonPingEndpoint(t *testing.T) {
 		DaemonVersion: "v-test",
 	})
 
-	req := httptest.NewRequest(http.MethodGet, daemon.DefaultPingPath, nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, daemon.DefaultPingPath, nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -699,42 +842,86 @@ func TestDaemonPingEndpoint(t *testing.T) {
 }
 
 func TestDaemonShutdownEndpointRequiresRuntimeToken(t *testing.T) {
-	assert := assert.
-		New(t)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		assert := assert.New(t)
+		require := require.New(t)
 
-	called := make(chan struct{}, 1)
-	srv := NewServerWithOptions(ServerOptions{
-		Config:        &config.Config{Server: config.ServerConfig{APIPort: 8080}},
-		Scheduler:     newMockScheduler(),
-		Logger:        testLogger(),
-		ShutdownToken: "runtime-token",
-		ShutdownFunc: func() {
-			called <- struct{}{}
-		},
-	})
+		called := make(chan struct{}, 1)
+		srv := NewServerWithOptions(ServerOptions{
+			Config:        &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+			Scheduler:     newMockScheduler(),
+			Logger:        testLogger(),
+			ShutdownToken: "runtime-token",
+			ShutdownFunc: func() {
+				called <- struct{}{}
+			},
+		})
+		defer func() { require.NoError(srv.Shutdown(t.Context()), "shutdown") }()
 
-	missing := httptest.NewRequest(http.MethodPost, DaemonShutdownPath, nil)
-	missingResp := httptest.NewRecorder()
-	srv.Router().ServeHTTP(missingResp, missing)
-	assert.Equal(http.StatusUnauthorized, missingResp.Code, "missing token status")
-	assert.Empty(called, "shutdown must not run without token")
+		missing := httptest.NewRequestWithContext(t.Context(), http.MethodPost, DaemonShutdownPath, nil)
+		missingResp := httptest.NewRecorder()
+		srv.Router().ServeHTTP(missingResp, missing)
+		assert.Equal(http.StatusUnauthorized, missingResp.Code, "missing token status")
+		synctest.Wait()
+		assert.Empty(called, "shutdown must not run without token")
 
-	req := httptest.NewRequest(http.MethodPost, DaemonShutdownPath, nil)
-	req.Header.Set(DaemonShutdownTokenHeader, "runtime-token")
-	w := httptest.NewRecorder()
-	srv.Router().ServeHTTP(w, req)
-	assert.Equal(http.StatusAccepted, w.Code, "valid token status")
-	require.Eventually(t, func() bool {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, DaemonShutdownPath, nil)
+		req.Header.Set(DaemonShutdownTokenHeader, "runtime-token")
+		w := httptest.NewRecorder()
+		srv.Router().ServeHTTP(w, req)
+		assert.Equal(http.StatusAccepted, w.Code, "valid token status")
+		synctest.Wait()
 		select {
 		case <-called:
-			return true
 		default:
-			return false
+			require.FailNow("shutdown callback")
 		}
-	}, time.Second, 10*time.Millisecond, "shutdown callback")
+	})
+}
+
+func TestLoopbackDiscoveryBypassesRateLimitWithAPIKey(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	challenge, err := daemonauth.NewChallenge()
+	require.NoError(err, "create challenge")
+	srv := NewServerWithOptions(ServerOptions{
+		Config:        &config.Config{Server: config.ServerConfig{APIKey: "secret-key"}},
+		Logger:        testLogger(),
+		ShutdownToken: "runtime-secret",
+	})
+	// Cleanup runs after t.Context() is canceled.
+	t.Cleanup(func() { require.NoError(srv.Shutdown(context.WithoutCancel(t.Context()))) })
+	// One request exhausts the budget; disable refills for slow runners.
+	srv.rateLimiter.rate = 0
+	srv.rateLimiter.burst = 1
+	handler := srv.Router()
+	for _, tt := range []struct {
+		path string
+		key  string
+		want int
+	}{
+		{"/api/v1/stats", "", http.StatusUnauthorized},
+		{"/api/v1/stats", "", http.StatusTooManyRequests},
+		{daemon.DefaultPingPath, "", http.StatusOK},
+		{DaemonIdentityPath, "", http.StatusNoContent},
+		{daemon.DefaultPingPath, "wrong", http.StatusTooManyRequests},
+	} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tt.path, nil)
+		req.RemoteAddr = "127.0.0.1:1234"
+		req.Header.Set(DaemonIdentityChallengeHeader, challenge)
+		if tt.key != "" {
+			req.Header.Set("X-Api-Key", tt.key)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		assert.Equal(tt.want, w.Code, "path %s, key %q", tt.path, tt.key)
+	}
 }
 
 func TestDaemonIdentityEndpointProvesRuntimeSecretWithoutReceivingIt(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 	challenge, err := daemonauth.NewChallenge()
@@ -746,7 +933,7 @@ func TestDaemonIdentityEndpointProvesRuntimeSecretWithoutReceivingIt(t *testing.
 		Logger:        testLogger(),
 		ShutdownToken: "runtime-secret",
 	})
-	req := httptest.NewRequest(http.MethodGet, DaemonIdentityPath, nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, DaemonIdentityPath, nil)
 	req.Header.Set(DaemonIdentityChallengeHeader, challenge)
 	w := httptest.NewRecorder()
 
@@ -758,7 +945,7 @@ func TestDaemonIdentityEndpointProvesRuntimeSecretWithoutReceivingIt(t *testing.
 		"proof authenticates this daemon PID")
 	assert.NotContains(proof, "runtime-secret", "response does not disclose the runtime secret")
 
-	invalid := httptest.NewRequest(http.MethodGet, DaemonIdentityPath, nil)
+	invalid := httptest.NewRequestWithContext(t.Context(), http.MethodGet, DaemonIdentityPath, nil)
 	invalid.Header.Set(DaemonIdentityChallengeHeader, "invalid")
 	invalidResp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(invalidResp, invalid)
@@ -766,6 +953,7 @@ func TestDaemonIdentityEndpointProvesRuntimeSecretWithoutReceivingIt(t *testing.
 }
 
 func TestAuthMiddleware(t *testing.T) {
+	t.Parallel()
 	cfg := &config.Config{
 		Server: config.ServerConfig{
 			APIPort: 8080,
@@ -789,7 +977,7 @@ func TestAuthMiddleware(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/stats", nil)
 			if tt.authHeader != "" {
 				if tt.name == "x-api-key header" {
 					req.Header.Set("X-Api-Key", tt.authHeader)
@@ -807,6 +995,7 @@ func TestAuthMiddleware(t *testing.T) {
 }
 
 func TestAuthMiddlewareNoKeyConfigured(t *testing.T) {
+	t.Parallel()
 	cfg := &config.Config{
 		Server: config.ServerConfig{
 			APIPort: 8080,
@@ -817,7 +1006,7 @@ func TestAuthMiddlewareNoKeyConfigured(t *testing.T) {
 	srv := NewServer(cfg, nil, sched, testLogger())
 
 	// Should allow access without auth when no key is configured
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/accounts", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/accounts", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -826,6 +1015,7 @@ func TestAuthMiddlewareNoKeyConfigured(t *testing.T) {
 }
 
 func TestSchedulerStatusEndpoint(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	cfg := &config.Config{
 		Server: config.ServerConfig{APIPort: 8080},
@@ -843,7 +1033,7 @@ func TestSchedulerStatusEndpoint(t *testing.T) {
 
 	srv := NewServer(cfg, nil, sched, testLogger())
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/scheduler/status", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/scheduler/status", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -858,6 +1048,7 @@ func TestSchedulerStatusEndpoint(t *testing.T) {
 }
 
 func TestSchedulerStatusNotRunning(t *testing.T) {
+	t.Parallel()
 	cfg := &config.Config{
 		Server: config.ServerConfig{APIPort: 8080},
 	}
@@ -866,7 +1057,7 @@ func TestSchedulerStatusNotRunning(t *testing.T) {
 
 	srv := NewServer(cfg, nil, sched, testLogger())
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/scheduler/status", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/scheduler/status", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -878,6 +1069,7 @@ func TestSchedulerStatusNotRunning(t *testing.T) {
 }
 
 func TestListAccountsEndpoint(t *testing.T) {
+	t.Parallel()
 	cfg := &config.Config{
 		Server: config.ServerConfig{APIPort: 8080},
 		Accounts: []config.AccountSchedule{
@@ -888,7 +1080,7 @@ func TestListAccountsEndpoint(t *testing.T) {
 	sched := newMockScheduler()
 	srv := NewServer(cfg, nil, sched, testLogger())
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/accounts", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/accounts", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -903,6 +1095,7 @@ func TestListAccountsEndpoint(t *testing.T) {
 }
 
 func TestNilStoreReturns503(t *testing.T) {
+	t.Parallel()
 	cfg := &config.Config{
 		Server: config.ServerConfig{APIPort: 8080},
 	}
@@ -919,7 +1112,7 @@ func TestNilStoreReturns503(t *testing.T) {
 
 	for _, path := range endpoints {
 		t.Run(path, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
 			w := httptest.NewRecorder()
 			srv.Router().ServeHTTP(w, req)
 
@@ -929,6 +1122,7 @@ func TestNilStoreReturns503(t *testing.T) {
 }
 
 func TestNilSchedulerReturns503(t *testing.T) {
+	t.Parallel()
 	cfg := &config.Config{
 		Server: config.ServerConfig{APIPort: 8080},
 	}
@@ -945,7 +1139,7 @@ func TestNilSchedulerReturns503(t *testing.T) {
 
 	for _, ep := range endpoints {
 		t.Run(ep.method+" "+ep.path, func(t *testing.T) {
-			req := httptest.NewRequest(ep.method, ep.path, nil)
+			req := httptest.NewRequestWithContext(t.Context(), ep.method, ep.path, nil)
 			w := httptest.NewRecorder()
 			srv.Router().ServeHTTP(w, req)
 
@@ -955,6 +1149,7 @@ func TestNilSchedulerReturns503(t *testing.T) {
 }
 
 func TestSecurityValidation(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name      string
 		cfg       config.ServerConfig
@@ -985,6 +1180,7 @@ func TestSecurityValidation(t *testing.T) {
 }
 
 func TestCORSFromConfig(t *testing.T) {
+	t.Parallel()
 	assert := assert.
 		New(t)
 
@@ -998,7 +1194,7 @@ func TestCORSFromConfig(t *testing.T) {
 	srv := NewServer(cfg, nil, sched, testLogger())
 
 	// Request from allowed origin
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil)
 	req.Header.Set("Origin", "http://localhost:3000")
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
@@ -1006,7 +1202,7 @@ func TestCORSFromConfig(t *testing.T) {
 		"expected CORS header for allowed origin")
 
 	// Request from disallowed origin
-	req2 := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req2 := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil)
 	req2.Header.Set("Origin", "http://evil.com")
 	w2 := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w2, req2)
@@ -1014,7 +1210,7 @@ func TestCORSFromConfig(t *testing.T) {
 		"expected no CORS header for disallowed origin")
 
 	// Preflight requests from allowed origins should advertise every API method.
-	req3 := httptest.NewRequest(http.MethodOptions, "/api/v1/cli/collections/Team/sources", nil)
+	req3 := httptest.NewRequestWithContext(t.Context(), http.MethodOptions, "/api/v1/cli/collections/Team/sources", nil)
 	req3.Header.Set("Origin", "http://localhost:3000")
 	w3 := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w3, req3)
@@ -1024,13 +1220,14 @@ func TestCORSFromConfig(t *testing.T) {
 }
 
 func TestCORSDisabledByDefault(t *testing.T) {
+	t.Parallel()
 	cfg := &config.Config{
 		Server: config.ServerConfig{APIPort: 8080},
 	}
 	sched := newMockScheduler()
 	srv := NewServer(cfg, nil, sched, testLogger())
 
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil)
 	req.Header.Set("Origin", "http://localhost:3000")
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
@@ -1059,25 +1256,40 @@ func (w *deadlineClearingRecorder) SetWriteDeadline(deadline time.Time) error {
 }
 
 func TestTimeoutMiddlewareDeadlinePolicy(t *testing.T) {
+	t.Parallel()
 	const apiKey = "deadline-policy-test-key"
 	srv := NewServerWithOptions(ServerOptions{
 		Config: &config.Config{Server: config.ServerConfig{
-			APIPort: 8080,
-			APIKey:  apiKey,
+			APIPort:     8080,
+			APIKey:      apiKey,
+			AgentAccess: true,
 		}},
 		Logger: testLogger(),
 	})
 
-	handler := srv.timeoutMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	t.Cleanup(srv.agentGrants.Close)
+	_, token, _, err := srv.agentGrants.Issue("reader", []agentgrant.Permission{agentgrant.PermissionSearchRead}, []agentgrant.SourceRef{{ID: 1, Type: "test", Identifier: "reader@example.test"}}, time.Time{})
+	require.NoError(t, err)
+	delegated := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/search?q=needle", nil)
+	delegated.Header.Set(apiprotocol.AgentTokenHeader, token)
+	markedDelegated := delegated.Clone(t.Context())
+	markedDelegated.Header.Set(apiprotocol.ClientClassHeader, apiprotocol.ClientClassCLI)
+	var deadline time.Time
+	var hasDeadline bool
+	handler := srv.timeoutMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		deadline, hasDeadline = r.Context().Deadline()
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	longPath := httptest.NewRequest(http.MethodPost, "/api/v1/cli/sync-full", nil)
-	marked := httptest.NewRequest(http.MethodGet, "/api/v1/cli/stats", nil)
+	longPath := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/sync-full", nil)
+	messageExport := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/messages/export", nil)
+	messageExport.Header.Set("X-Api-Key", apiKey)
+	marked := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/stats", nil)
 	marked.RemoteAddr = "127.0.0.1:4242"
 	marked.Header.Set(apiprotocol.ClientClassHeader, apiprotocol.ClientClassCLI)
 	marked.Header.Set("X-Api-Key", apiKey)
-	markedDeleteDeduped := httptest.NewRequest(
+	markedDeleteDeduped := httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodPost,
 		"/api/v1/cli/delete-deduped",
 		nil,
@@ -1085,20 +1297,22 @@ func TestTimeoutMiddlewareDeadlinePolicy(t *testing.T) {
 	markedDeleteDeduped.RemoteAddr = "127.0.0.1:4242"
 	markedDeleteDeduped.Header.Set(apiprotocol.ClientClassHeader, apiprotocol.ClientClassCLI)
 	markedDeleteDeduped.Header.Set("X-Api-Key", apiKey)
-	meetingImport := httptest.NewRequest(http.MethodPost, "/api/v1/import/meeting", nil)
+	meetingImport := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/import/meeting", nil)
 	meetingImport.Header.Set("X-Api-Key", apiKey)
-	unauthorizedMeetingImport := httptest.NewRequest(http.MethodPost, "/api/v1/import/meeting", nil)
+	unauthorizedMeetingImport := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/import/meeting", nil)
 	unauthorizedMeetingImport.Header.Set("X-Api-Key", "invalid")
-	bounded := httptest.NewRequest(http.MethodGet, "/api/v1/cli/stats", nil)
+	bounded := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/stats", nil)
 
 	tests := []struct {
-		name             string
-		request          *http.Request
-		wantReadClear    bool
-		wantReadDeadline bool
-		wantWriteClear   bool
+		name                string
+		request             *http.Request
+		wantReadClear       bool
+		wantReadDeadline    bool
+		wantWriteClear      bool
+		wantContextDeadline bool
 	}{
 		{name: "unmarked long path", request: longPath, wantWriteClear: true},
+		{name: "unmarked message export", request: messageExport, wantWriteClear: true},
 		{name: "marked request", request: marked, wantReadClear: true, wantWriteClear: true},
 		{
 			name:           "marked atomic dedup deletion",
@@ -1117,22 +1331,38 @@ func TestTimeoutMiddlewareDeadlinePolicy(t *testing.T) {
 			request:        unauthorizedMeetingImport,
 			wantWriteClear: true,
 		},
-		{name: "bounded request", request: bounded},
+		{name: "bounded request", request: bounded, wantContextDeadline: true},
+		{name: "delegated search", request: delegated, wantContextDeadline: true},
+		{name: "marked delegated search", request: markedDelegated, wantContextDeadline: true},
+		{name: "POST /api/v1/carddav/account/test", request: httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/carddav/account/test", nil), wantReadDeadline: true, wantContextDeadline: true},
+		{name: "PUT /api/v1/carddav/account", request: httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/carddav/account", nil), wantReadDeadline: true, wantContextDeadline: true},
+		{name: "POST /api/v1/carddav/publications/7", request: httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/carddav/publications/7", nil), wantReadDeadline: true, wantContextDeadline: true},
+		{name: "DELETE /api/v1/carddav/publications/7", request: httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/api/v1/carddav/publications/7", nil), wantReadDeadline: true, wantContextDeadline: true},
+		{name: "POST /api/v1/carddav/conflicts/7/resolve", request: httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/carddav/conflicts/7/resolve", nil), wantReadDeadline: true, wantContextDeadline: true},
+		{name: "POST /api/v1/carddav/sync", request: httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/carddav/sync", nil), wantReadDeadline: true, wantContextDeadline: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert := assert.New(t)
 			require := require.New(t)
+			deadline = time.Time{}
+			hasDeadline = false
 			recorder := &deadlineClearingRecorder{ResponseRecorder: httptest.NewRecorder()}
+			started := time.Now()
 			handler.ServeHTTP(recorder, tt.request)
+			if tt.wantContextDeadline {
+				assert.True(hasDeadline)
+			}
+			finished := time.Now()
+			if tt.wantReadDeadline && tt.wantContextDeadline {
+				assertDeadlineWithin(t, deadline, started, finished)
+			}
 			if tt.wantReadClear {
 				require.Len(recorder.readDeadlines, 1, "read deadline changes")
 				assert.True(recorder.readDeadlines[0].IsZero(), "read deadline cleared, not extended")
 			} else if tt.wantReadDeadline {
 				require.Len(recorder.readDeadlines, 1, "read deadline changes")
-				remaining := time.Until(recorder.readDeadlines[0])
-				assert.Greater(remaining, DaemonLongRequestTimeout-time.Second)
-				assert.LessOrEqual(remaining, DaemonLongRequestTimeout)
+				assertDeadlineWithin(t, recorder.readDeadlines[0], started, finished)
 			} else {
 				assert.Empty(recorder.readDeadlines, "request keeps the server read deadline")
 			}
@@ -1146,7 +1376,16 @@ func TestTimeoutMiddlewareDeadlinePolicy(t *testing.T) {
 	}
 }
 
+// assertDeadlineWithin checks a DaemonLongRequestTimeout deadline against clock readings taken around the request, so a scheduler pause cannot fail it.
+func assertDeadlineWithin(t *testing.T, deadline, started, finished time.Time) {
+	t.Helper()
+	const timeout = DaemonLongRequestTimeout
+	assert.False(t, deadline.Before(started.Add(timeout)), "deadline %v is earlier than %v after the request started at %v", deadline, timeout, started)
+	assert.False(t, deadline.After(finished.Add(timeout)), "deadline %v is later than %v after the request finished at %v", deadline, timeout, finished)
+}
+
 func TestCLIRequestDurationPolicy(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name        string
 		apiKey      string
@@ -1220,95 +1459,282 @@ func TestCLIRequestDurationPolicy(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := NewServerWithOptions(ServerOptions{
-				Config: &config.Config{Server: config.ServerConfig{
-					APIPort:       8080,
-					APIKey:        tt.apiKey,
-					BindAddr:      tt.bindAddr,
-					AllowInsecure: tt.allowUnsafe,
-				}},
-				Logger:         testLogger(),
-				RequestTimeout: 5 * time.Millisecond,
-			})
-			t.Cleanup(func() {
-				require.NoError(t, srv.Shutdown(context.Background()))
-			})
+			synctest.Test(t, func(t *testing.T) {
+				srv := NewServerWithOptions(ServerOptions{
+					Config: &config.Config{Server: config.ServerConfig{
+						APIPort:       8080,
+						APIKey:        tt.apiKey,
+						BindAddr:      tt.bindAddr,
+						AllowInsecure: tt.allowUnsafe,
+					}},
+					Logger:         testLogger(),
+					RequestTimeout: 5 * time.Millisecond,
+				})
+				// Cleanup runs after t.Context() is canceled.
+				t.Cleanup(func() {
+					require.NoError(t, srv.Shutdown(context.WithoutCancel(t.Context())))
+				})
 
-			handlerResult := make(chan error, 1)
-			handler := srv.timeoutMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-				select {
-				case <-time.After(40 * time.Millisecond):
-					handlerResult <- nil
-				case <-r.Context().Done():
-					handlerResult <- r.Context().Err()
+				handlerResult := make(chan error, 1)
+				handler := srv.timeoutMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+					select {
+					case <-time.After(40 * time.Millisecond):
+						handlerResult <- r.Context().Err()
+					case <-r.Context().Done():
+						handlerResult <- r.Context().Err()
+					}
+				}))
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/stats", nil)
+				if tt.configure != nil {
+					tt.configure(srv, req)
 				}
-			}))
-			req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/stats", nil)
-			if tt.configure != nil {
-				tt.configure(srv, req)
-			}
 
-			handler.ServeHTTP(httptest.NewRecorder(), req)
-			err := <-handlerResult
-			if tt.wantTimeout {
-				assert.ErrorIs(t, err, context.DeadlineExceeded)
-			} else {
-				assert.NoError(t, err)
+				handler.ServeHTTP(httptest.NewRecorder(), req)
+				err := <-handlerResult
+				if tt.wantTimeout {
+					assert.ErrorIs(t, err, context.DeadlineExceeded)
+				} else {
+					assert.NoError(t, err)
+				}
+			})
+		})
+	}
+}
+
+func TestCLIRepairMessageRouteParsesDedicatedRequestAndStreamsNDJSON(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	var got CLIRepairMessageRequest
+	store := &mockStore{repairMessageFunc: func(
+		_ context.Context,
+		req CLIRepairMessageRequest,
+		emit func(CLIRepairMessageEvent) error,
+	) error {
+		got = req
+		return emit(CLIRepairMessageEvent{Type: "stdout", Data: "repaired\n"})
+	}}
+	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, store, newMockScheduler(), testLogger())
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/repair-message",
+		strings.NewReader(`{"reference":"gmail-42","source_id":7}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+
+	srv.Router().ServeHTTP(w, req)
+
+	assert.Equal(http.StatusOK, w.Code)
+	assert.Equal("application/x-ndjson", w.Header().Get("Content-Type"))
+	assert.Equal(CLIRepairMessageRequest{Reference: "gmail-42", SourceID: 7}, got)
+	body, terminated := strings.CutSuffix(w.Body.String(), "\n")
+	if assert.True(terminated, "NDJSON response must end with a newline") {
+		lines := strings.Split(body, "\n")
+		if assert.Len(lines, 2) {
+			assert.JSONEq(`{"type":"stdout","data":"repaired\n"}`, lines[0])
+			assert.JSONEq(`{"type":"complete"}`, lines[1])
+		}
+	}
+}
+
+func TestCLIRepairMessageRouteRejectsInvalidModeBeforeRunning(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{name: "missing reference", body: `{}`, want: "reference is required unless audit is true"},
+		{name: "audit with reference", body: `{"audit":true,"reference":"gmail-42"}`, want: "audit does not accept a reference"},
+		{name: "negative source", body: `{"audit":true,"source_id":-1}`, want: "source_id must be positive"},
+		{name: "repair json", body: `{"reference":"gmail-42","json":true}`, want: "json requires audit"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			called := false
+			store := &mockStore{repairMessageFunc: func(
+				context.Context, CLIRepairMessageRequest, func(CLIRepairMessageEvent) error,
+			) error {
+				called = true
+				return nil
+			}}
+			srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, store, newMockScheduler(), testLogger())
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/repair-message", strings.NewReader(test.body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+
+			srv.Router().ServeHTTP(w, req)
+
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.Contains(t, w.Body.String(), test.want)
+			assert.False(t, called)
+		})
+	}
+}
+
+func TestCLIRepairMessageRoutePropagatesCancellation(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{})
+	stopped := make(chan error, 1)
+	store := &mockStore{repairMessageFunc: func(
+		ctx context.Context, _ CLIRepairMessageRequest, _ func(CLIRepairMessageEvent) error,
+	) error {
+		close(started)
+		<-ctx.Done()
+		stopped <- ctx.Err()
+		return ctx.Err()
+	}}
+	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, store, newMockScheduler(), testLogger())
+	ctx, cancel := context.WithCancel(t.Context())
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/repair-message",
+		strings.NewReader(`{"audit":true}`)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	done := make(chan struct{})
+	go func() {
+		srv.Router().ServeHTTP(httptest.NewRecorder(), req)
+		close(done)
+	}()
+	<-started
+	cancel()
+
+	assert.ErrorIs(t, <-stopped, context.Canceled)
+	<-done
+}
+
+func TestCLIRepairMessageTakesOperationGateUnlessValidAudit(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		body        string
+		wantStatus  int
+		wantGated   bool
+		wantRequest *CLIRepairMessageRequest
+	}{
+		{
+			name: "repair reference", body: `{"reference":"gmail-42"}`,
+			wantStatus: http.StatusOK, wantGated: true,
+			wantRequest: &CLIRepairMessageRequest{Reference: "gmail-42"},
+		},
+		{
+			name: "valid audit", body: `{"audit":true,"source_id":7,"json":true}`,
+			wantStatus:  http.StatusOK,
+			wantRequest: &CLIRepairMessageRequest{Audit: true, SourceID: 7, JSON: true},
+		},
+		{name: "audit with repair reference", body: `{"audit":true,"reference":"gmail-42"}`, wantStatus: http.StatusBadRequest, wantGated: true},
+		{name: "audit with negative source", body: `{"audit":true,"source_id":-1}`, wantStatus: http.StatusBadRequest, wantGated: true},
+		{name: "malformed JSON", body: `{"audit":true`, wantStatus: http.StatusBadRequest, wantGated: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert := assert.New(t)
+			gate := &recordingOperationGate{allow: true}
+			got := make(chan CLIRepairMessageRequest, 1)
+			store := &mockStore{repairMessageFunc: func(
+				_ context.Context, req CLIRepairMessageRequest, _ func(CLIRepairMessageEvent) error,
+			) error {
+				got <- req
+				return nil
+			}}
+			srv := NewServerWithOptions(ServerOptions{
+				Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+				Store:  store, Scheduler: newMockScheduler(), Logger: testLogger(), OperationGate: gate,
+			})
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/repair-message", strings.NewReader(test.body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, req)
+
+			assert.Equal(test.wantStatus, w.Code)
+			begin, done := gate.counts()
+			wantCalls := 0
+			if test.wantGated {
+				wantCalls = 1
+			}
+			assert.Equal(wantCalls, begin, "operation gate calls")
+			assert.Equal(wantCalls, done, "gate must be released after the handler returns")
+			select {
+			case request := <-got:
+				if assert.NotNil(test.wantRequest, "request reached the repair runner") {
+					assert.Equal(*test.wantRequest, request)
+				}
+			default:
+				assert.Nil(test.wantRequest, "request did not reach the repair runner")
 			}
 		})
 	}
 }
 
-func TestTimeoutMiddlewareMarkedRequestPreservesCallerCancellation(t *testing.T) {
-	require := require.New(t)
+func TestCLIRepairMessageWholeArchiveAuditHasNoOrdinaryRequestDeadline(t *testing.T) {
+	t.Parallel()
+	deadline := make(chan bool, 1)
+	store := &mockStore{repairMessageFunc: func(
+		ctx context.Context, req CLIRepairMessageRequest, _ func(CLIRepairMessageEvent) error,
+	) error {
+		assert.True(t, req.Audit)
+		assert.Zero(t, req.SourceID)
+		_, ok := ctx.Deadline()
+		deadline <- ok
+		return nil
+	}}
 	srv := NewServerWithOptions(ServerOptions{
-		Config:         &config.Config{Server: config.ServerConfig{APIPort: 8080, APIKey: cliTimeoutTestAPIKey}},
-		Logger:         testLogger(),
-		RequestTimeout: 5 * time.Millisecond,
+		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+		Store:  store, Scheduler: newMockScheduler(), Logger: testLogger(), RequestTimeout: time.Second,
 	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/repair-message", strings.NewReader(`{"audit":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
 
-	started := make(chan struct{})
-	handlerResult := make(chan error, 1)
-	handler := srv.timeoutMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		close(started)
-		<-r.Context().Done()
-		handlerResult <- r.Context().Err()
-	}))
+	srv.Router().ServeHTTP(w, req)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/stats", nil).WithContext(ctx)
-	req.Header.Set(apiprotocol.ClientClassHeader, apiprotocol.ClientClassCLI)
-	req.Header.Set("Authorization", "Bearer "+cliTimeoutTestAPIKey)
-	requestDone := make(chan struct{})
-	go func() {
-		handler.ServeHTTP(httptest.NewRecorder(), req)
-		close(requestDone)
-	}()
+	assert.False(t, <-deadline)
+	assert.Equal(t, http.StatusOK, w.Code)
+}
 
-	require.Eventually(func() bool {
+func TestTimeoutMiddlewareMarkedRequestPreservesCallerCancellation(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
+		// The timeout must be far beyond the test's cancel latency: this test
+		// proves caller CANCELLATION reaches a marked request, and a 5ms budget
+		// let slow CI runners hit the deadline before cancel() ran.
+		srv := NewServerWithOptions(ServerOptions{
+			Config:         &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+			Logger:         testLogger(),
+			RequestTimeout: 5 * time.Second,
+		})
+		defer func() { require.NoError(srv.Shutdown(t.Context()), "shutdown") }()
+
+		started := make(chan struct{})
+		handlerResult := make(chan error, 1)
+		handler := srv.timeoutMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-r.Context().Done()
+			handlerResult <- r.Context().Err()
+		}))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/stats", nil).WithContext(ctx)
+		req.RemoteAddr = "127.0.0.1:4242"
+		req.Header.Set(apiprotocol.ClientClassHeader, apiprotocol.ClientClassCLI)
+		requestDone := make(chan struct{})
+		go func() {
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+			close(requestDone)
+		}()
+
+		synctest.Wait()
 		select {
 		case <-started:
-			return true
 		default:
-			return false
+			require.FailNow("handler starts")
 		}
-	}, time.Second, time.Millisecond, "handler starts")
-	cancel()
-
-	select {
-	case err := <-handlerResult:
-		require.ErrorIs(err, context.Canceled)
-	case <-time.After(time.Second):
-		require.FailNow("handler did not observe caller cancellation")
-	}
-	select {
-	case <-requestDone:
-	case <-time.After(time.Second):
-		require.FailNow("marked request did not return after caller cancellation")
-	}
+		cancel()
+		synctest.Wait()
+		require.ErrorIs(<-handlerResult, context.Canceled)
+		<-requestDone
+	})
 }
 
 func TestMarkedCLIProtectiveCeilingInventory(t *testing.T) {
+	t.Parallel()
 	srv := NewServerWithOptions(ServerOptions{
 		Config: &config.Config{Server: config.ServerConfig{
 			APIPort: 8080,
@@ -1329,6 +1755,8 @@ func TestMarkedCLIProtectiveCeilingInventory(t *testing.T) {
 		{method: http.MethodPost, path: "/api/v1/cli/embeddings/plan"},
 		{method: http.MethodGet, path: "/api/v1/cli/message"},
 		{method: http.MethodGet, path: "/api/v1/cli/message/raw"},
+		{method: http.MethodGet, path: "/api/v1/cli/message/original"},
+		{method: http.MethodGet, path: "/api/v1/cli/message/thread"},
 		{method: http.MethodGet, path: "/api/v1/cli/attachment"},
 		{method: http.MethodGet, path: "/api/v1/cli/search"},
 		{method: http.MethodPost, path: "/api/v1/cli/deduplicate/plan"},
@@ -1347,134 +1775,117 @@ func TestMarkedCLIProtectiveCeilingInventory(t *testing.T) {
 			handler := srv.timeoutMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 				deadline, hasDeadline = r.Context().Deadline()
 			}))
-			req := httptest.NewRequest(route.method, route.path, nil)
+			req := httptest.NewRequestWithContext(t.Context(), route.method, route.path, nil)
 			req.Header.Set("X-Api-Key", cliTimeoutTestAPIKey)
 			req.Header.Set(apiprotocol.ClientClassHeader, apiprotocol.ClientClassCLI)
 			recorder := &deadlineClearingRecorder{ResponseRecorder: httptest.NewRecorder()}
 
 			started := time.Now()
 			handler.ServeHTTP(recorder, req)
+			finished := time.Now()
 
 			require.True(hasDeadline, "protective route receives a context deadline")
-			remaining := time.Until(deadline)
-			assert.Greater(remaining, DaemonLongRequestTimeout-time.Second)
-			assert.LessOrEqual(remaining, DaemonLongRequestTimeout)
+			assertDeadlineWithin(t, deadline, started, finished)
 			assert.False(deadline.Before(started), "protective deadline is in the future")
 			require.Len(recorder.readDeadlines, 1, "protective route extends the server read deadline")
-			readRemaining := time.Until(recorder.readDeadlines[0])
-			assert.Greater(readRemaining, DaemonLongRequestTimeout-time.Second)
-			assert.LessOrEqual(readRemaining, DaemonLongRequestTimeout)
+			assertDeadlineWithin(t, recorder.readDeadlines[0], started, finished)
 			assert.Empty(recorder.writeDeadlines, "protective route keeps the server write deadline")
 		})
 	}
 }
 
 func TestMarkedCLIProtectiveRouteCanReadBodyPastOrdinaryServerTimeout(t *testing.T) {
-	const ordinaryReadTimeout = 100 * time.Millisecond
+	t.Parallel()
+	for _, tt := range []struct {
+		name       string
+		path       string
+		marked     bool
+		wantStatus int
+	}{
+		{
+			name:       "protective route extends read deadline",
+			path:       "/api/v1/cli/build-cache",
+			marked:     true,
+			wantStatus: http.StatusNoContent,
+		},
+		{
+			name:       "unmarked route keeps ordinary read deadline",
+			path:       "/api/v1/cli/stats",
+			wantStatus: http.StatusRequestTimeout,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const ordinaryReadTimeout = 100 * time.Millisecond
+				srv := NewServerWithOptions(ServerOptions{
+					Config: &config.Config{Server: config.ServerConfig{
+						APIPort: 8080,
+						APIKey:  cliTimeoutTestAPIKey,
+					}},
+					Logger: testLogger(),
+				})
+				t.Cleanup(func() { require.NoError(t, srv.Shutdown(context.WithoutCancel(t.Context())), "shutdown") })
+				handlerEntered := make(chan struct{})
+				handler := srv.timeoutMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					close(handlerEntered)
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						http.Error(w, err.Error(), http.StatusRequestTimeout)
+						return
+					}
+					if string(body) != "ab" {
+						http.Error(w, "unexpected body", http.StatusBadRequest)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				}))
+				// Keep real HTTP parsing and connection deadlines, with an
+				// in-memory network so runner scheduling cannot consume the budget.
+				server := httptest.NewTestServer(t, handler)
+				server.Config.ReadTimeout = ordinaryReadTimeout
+				transport, ok := server.Client().Transport.(*http.Transport)
+				require.True(t, ok, "test server uses an HTTP transport")
+				conn, err := transport.DialContext(t.Context(), "tcp", "example.com:80")
+				require.NoError(t, err, "dial server")
+				defer func() { _ = conn.Close() }()
+				require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)), "bound test connection")
 
-	srv := NewServerWithOptions(ServerOptions{
-		Config: &config.Config{Server: config.ServerConfig{
-			APIPort: 8080,
-			APIKey:  cliTimeoutTestAPIKey,
-		}},
-		Logger: testLogger(),
-	})
-	srv.readTimeout = ordinaryReadTimeout
-	handlerEntered := make(chan struct{}, 1)
-	srv.router = srv.timeoutMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handlerEntered <- struct{}{}
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusRequestTimeout)
-			return
-		}
-		if string(body) != "ab" {
-			http.Error(w, "unexpected body", http.StatusBadRequest)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err, "listen")
-	serveErr := make(chan error, 1)
-	go func() {
-		serveErr <- srv.StartOnListener(listener)
-	}()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		require.NoError(t, srv.Shutdown(ctx), "shutdown")
-		require.ErrorIs(t, <-serveErr, http.ErrServerClosed, "serve result")
-	})
-
-	slowBodyStatus := func(t *testing.T, path string, marked bool) (int, error) {
-		t.Helper()
-		conn, err := net.Dial("tcp", listener.Addr().String())
-		require.NoError(t, err, "dial server")
-		defer func() { _ = conn.Close() }()
-		require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)), "bound test connection")
-
-		marker := ""
-		if marked {
-			marker = fmt.Sprintf("%s: %s\r\n",
-				apiprotocol.ClientClassHeader, apiprotocol.ClientClassCLI)
-		}
-		_, err = fmt.Fprintf(conn,
-			"POST %s HTTP/1.1\r\n"+
-				"Host: %s\r\n"+
-				"X-Api-Key: %s\r\n"+
-				"%s"+
-				"Content-Length: 2\r\n\r\n"+
-				"a",
-			path,
-			listener.Addr().String(),
-			cliTimeoutTestAPIKey,
-			marker,
-		)
-		require.NoError(t, err, "write headers and first body byte")
-
-		select {
-		case <-handlerEntered:
-		case <-time.After(2 * time.Second):
-			require.FailNow(t, "inner handler did not start")
-		}
-		time.Sleep(2 * ordinaryReadTimeout)
-		if marked {
-			_, err = conn.Write([]byte("b"))
-			require.NoError(t, err, "write delayed body byte")
-		} else {
-			// The server may close the connection as soon as the ordinary
-			// read deadline expires, so a late control write can return
-			// EPIPE/closed socket before the 408 response is read.
-			_, _ = conn.Write([]byte("b"))
-		}
-
-		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
-		if err != nil {
-			return 0, err
-		}
-		defer func() { _ = resp.Body.Close() }()
-		return resp.StatusCode, nil
+				marker := ""
+				if tt.marked {
+					marker = fmt.Sprintf("%s: %s\r\n",
+						apiprotocol.ClientClassHeader, apiprotocol.ClientClassCLI)
+				}
+				_, err = fmt.Fprintf(conn,
+					"POST %s HTTP/1.1\r\n"+
+						"Host: example.com\r\n"+
+						"X-Api-Key: %s\r\n"+
+						"%s"+
+						"Content-Length: 2\r\n\r\n"+
+						"a",
+					tt.path,
+					cliTimeoutTestAPIKey,
+					marker,
+				)
+				require.NoError(t, err, "write headers and first body byte")
+				synctest.Wait()
+				select {
+				case <-handlerEntered:
+				default:
+					require.FailNow(t, "inner handler did not start")
+				}
+				if tt.marked {
+					time.Sleep(2 * ordinaryReadTimeout)
+					_, err = conn.Write([]byte("b"))
+					require.NoError(t, err, "write delayed body byte")
+				}
+				// The unmarked body stays incomplete until its read deadline fires.
+				resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
+				require.NoError(t, err, "read response")
+				defer func() { _ = resp.Body.Close() }()
+				assert.Equal(t, tt.wantStatus, resp.StatusCode)
+			})
+		})
 	}
-
-	t.Run("protective route extends read deadline", func(t *testing.T) {
-		status, err := slowBodyStatus(t, "/api/v1/cli/build-cache", true)
-		require.NoError(t, err, "read marked response")
-		assert.Equal(t, http.StatusNoContent, status)
-	})
-	t.Run("unmarked route keeps ordinary read deadline", func(t *testing.T) {
-		status, err := slowBodyStatus(t, "/api/v1/cli/stats", false)
-		if err != nil {
-			// net/http may write a 408 before closing the connection, or the
-			// platform may abort the connection as soon as the read deadline
-			// expires. Either outcome proves the delayed body was bounded.
-			var netErr *net.OpError
-			require.ErrorAs(t, err, &netErr, "read deadline closes the connection")
-			return
-		}
-		assert.Equal(t, http.StatusRequestTimeout, status)
-	})
 }
 
 type blockingAddrListener struct {
@@ -1492,9 +1903,10 @@ func (l *blockingAddrListener) Addr() net.Addr {
 }
 
 func TestServerWaitStartedHonorsCancellationAndReportsReadiness(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
-	base, err := net.Listen("tcp", "127.0.0.1:0")
+	base, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(err, "listen")
 	listener := &blockingAddrListener{
 		Listener:    base,
@@ -1522,12 +1934,12 @@ func TestServerWaitStartedHonorsCancellationAndReportsReadiness(t *testing.T) {
 		require.FailNow("server did not reach listener-start setup")
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	require.ErrorIs(srv.WaitStarted(ctx), context.Canceled)
 
 	close(listener.release)
-	require.NoError(srv.WaitStarted(context.Background()), "listener startup")
+	require.NoError(srv.WaitStarted(t.Context()), "listener startup")
 	srv.serverMu.RLock()
 	server := srv.server
 	bound := srv.listenerBound
@@ -1535,15 +1947,16 @@ func TestServerWaitStartedHonorsCancellationAndReportsReadiness(t *testing.T) {
 	assert.NotNil(server)
 	assert.True(bound)
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Second)
+	shutdownCtx, shutdownCancel := context.WithTimeout(t.Context(), time.Second)
 	defer shutdownCancel()
 	require.NoError(srv.Shutdown(shutdownCtx), "shutdown")
 	require.ErrorIs(<-serveErr, http.ErrServerClosed, "serve result")
 }
 
 func TestServerWaitStartedReportsListenError(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(err, "reserve listener")
 	defer func() { _ = listener.Close() }()
 	addr, ok := listener.Addr().(*net.TCPAddr)
@@ -1553,9 +1966,9 @@ func TestServerWaitStartedReportsListenError(t *testing.T) {
 	c.Server.BindAddr = "127.0.0.1"
 	c.Server.APIPort = addr.Port
 	srv := NewServerWithOptions(ServerOptions{Config: c, Logger: testLogger()})
-	startErr := srv.Start()
+	startErr := srv.Start(t.Context())
 	require.Error(startErr)
-	waitErr := srv.WaitStarted(context.Background())
+	waitErr := srv.WaitStarted(t.Context())
 	require.Error(waitErr)
 	assert.EqualError(t, waitErr, startErr.Error())
 }

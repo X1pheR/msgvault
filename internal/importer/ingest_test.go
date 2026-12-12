@@ -2,7 +2,6 @@ package importer
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
 	"log/slog"
 	"path/filepath"
@@ -12,7 +11,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/mime"
+	"go.kenn.io/msgvault/internal/testutil"
 	"go.kenn.io/msgvault/internal/testutil/email"
 )
 
@@ -48,16 +48,19 @@ func TestNormalizeMessageID_PreservesValidContent(t *testing.T) {
 	assert.Equal(t, "valid@example.com", normalizeMessageID("<valid@example.com>"))
 }
 
+func TestThreadKeyPreservesLegacyMalformedMessageIDBehavior(t *testing.T) {
+	assert.Equal(t, "raw-empty", threadKey(&mime.Message{MessageID: "<>"}, "raw-empty"))
+	assert.Equal(t, "legacy@example.test",
+		threadKey(&mime.Message{MessageID: "<<legacy@example.test>>"}, "raw-nested"))
+}
+
 func TestIngestRawMessage_SanitizesAddressFields(t *testing.T) {
+	testutil.SkipIfPostgres(t, "SQLite fixtures require SQLite")
 	require := require.New(t)
 	assert := assert.New(t)
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "test.db")
-	st, err := store.Open(dbPath)
-	require.NoError(err, "open store")
-	t.Cleanup(func() { _ = st.Close() })
-
-	require.NoError(st.InitSchema(), "init schema")
+	st := testutil.NewSQLiteTestStoreAt(t, dbPath)
 
 	src, err := st.GetOrCreateSource("test", "test@example.com")
 	require.NoError(err, "get/create source")
@@ -78,16 +81,17 @@ func TestIngestRawMessage_SanitizesAddressFields(t *testing.T) {
 	log := slog.Default()
 
 	err = IngestRawMessage(
-		context.Background(), st,
+		t.Context(), st,
 		src.ID, "test@example.com", "",
 		nil, "source-msg-1", "fakehash",
 		raw, time.Time{}, log,
-	)
+		nil)
 	require.NoError(err, "IngestRawMessage")
 
 	// Verify all participant fields are valid UTF-8
 	db := st.DB()
-	rows, err := db.Query(
+	rows, err := db.QueryContext(
+		t.Context(),
 		"SELECT email_address, display_name, domain FROM participants",
 	)
 	require.NoError(err, "query participants")
@@ -110,7 +114,8 @@ func TestIngestRawMessage_SanitizesAddressFields(t *testing.T) {
 	require.NoError(rows.Err(), "participants rows")
 
 	// Verify conversation source_conversation_id is valid UTF-8
-	rows2, err := db.Query(
+	rows2, err := db.QueryContext(
+		t.Context(),
 		"SELECT source_conversation_id FROM conversations",
 	)
 	require.NoError(err, "query conversations")
@@ -125,16 +130,69 @@ func TestIngestRawMessage_SanitizesAddressFields(t *testing.T) {
 	require.NoError(rows2.Err(), "conversations rows")
 }
 
+func TestIngestRawMessage_SalvagesHeadersAfterFatalMIMEParse(t *testing.T) {
+	testutil.SkipIfPostgres(t, "SQLite fixtures require SQLite")
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+
+	src, err := st.GetOrCreateSource("test", "owner@example.test")
+	require.NoError(err, "get/create source")
+	raw := []byte("From: Sender Example <sender@example.test>\r\n" +
+		"To: Owner Example <owner@example.test>\r\n" +
+		"Subject: Recovered import\r\n" +
+		"Date: Tue, 02 Jan 2024 15:04:05 +0000\r\n" +
+		"Message-ID: <recovered-import@example.test>\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart mixed; boundary=outer\r\n\r\n" +
+		"--outer\r\nContent-Type: text/plain\r\n\r\nbody\r\n" +
+		"--outer--\r\n")
+
+	err = IngestRawMessage(
+		t.Context(), st,
+		src.ID, "owner@example.test", "",
+		nil, "source-msg-recovery", "fakehash",
+		raw, time.Time{}, slog.Default(),
+		nil)
+	require.NoError(err, "IngestRawMessage")
+
+	var subject, body, sender string
+	var sentAt time.Time
+	err = st.DB().QueryRowContext(
+		t.Context(),
+		`SELECT m.subject, mb.body_text, m.sent_at, p.email_address
+		 FROM messages m
+		 JOIN message_bodies mb ON mb.message_id = m.id
+		 JOIN participants p ON p.id = m.sender_id
+		 WHERE m.source_message_id = ?`,
+		"source-msg-recovery",
+	).Scan(&subject, &body, &sentAt, &sender)
+	require.NoError(err, "query recovered message")
+	assert.Equal("Recovered import", subject)
+	assert.Contains(body, "MIME parsing failed")
+	assert.Equal(time.Date(2024, 1, 2, 15, 4, 5, 0, time.UTC), sentAt.UTC())
+	assert.Equal("sender@example.test", sender)
+
+	var recipients int
+	err = st.DB().QueryRowContext(
+		t.Context(),
+		`SELECT COUNT(*)
+		 FROM message_recipients mr
+		 JOIN messages m ON m.id = mr.message_id
+		 WHERE m.source_message_id = ? AND mr.recipient_type = 'to'`,
+		"source-msg-recovery",
+	).Scan(&recipients)
+	require.NoError(err, "query recovered recipients")
+	assert.Equal(1, recipients)
+}
+
 func TestIngestRawMessage_InvalidUTF8_RecipientLinkage(t *testing.T) {
+	testutil.SkipIfPostgres(t, "SQLite fixtures require SQLite")
 	require := require.New(t)
 	assert := assert.New(t)
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "test.db")
-	st, err := store.Open(dbPath)
-	require.NoError(err, "open store")
-	t.Cleanup(func() { _ = st.Close() })
-
-	require.NoError(st.InitSchema(), "init schema")
+	st := testutil.NewSQLiteTestStoreAt(t, dbPath)
 
 	src, err := st.GetOrCreateSource("test", "test@example.com")
 	require.NoError(err, "get/create source")
@@ -150,18 +208,19 @@ func TestIngestRawMessage_InvalidUTF8_RecipientLinkage(t *testing.T) {
 		"test body\r\n")
 
 	err = IngestRawMessage(
-		context.Background(), st,
+		t.Context(), st,
 		src.ID, "test@example.com", "",
 		nil, "source-msg-linkage", "fakehash",
 		raw, time.Time{}, slog.Default(),
-	)
+		nil)
 	require.NoError(err, "IngestRawMessage")
 
 	db := st.DB()
 
 	// Verify sender_id is set on the message.
 	var senderID sql.NullInt64
-	err = db.QueryRow(
+	err = db.QueryRowContext(
+		t.Context(),
 		`SELECT sender_id FROM messages
 		 WHERE source_message_id = ?`, "source-msg-linkage",
 	).Scan(&senderID)
@@ -171,7 +230,8 @@ func TestIngestRawMessage_InvalidUTF8_RecipientLinkage(t *testing.T) {
 	// Verify message_recipients rows exist for from, to.
 	for _, rtype := range []string{"from", "to"} {
 		var count int
-		err = db.QueryRow(
+		err = db.QueryRowContext(
+			t.Context(),
 			`SELECT COUNT(*) FROM message_recipients mr
 			 JOIN messages m ON m.id = mr.message_id
 			 WHERE m.source_message_id = ?
@@ -183,7 +243,8 @@ func TestIngestRawMessage_InvalidUTF8_RecipientLinkage(t *testing.T) {
 	}
 
 	// Verify display names are valid UTF-8 (sanitized).
-	rows, err := db.Query(
+	rows, err := db.QueryContext(
+		t.Context(),
 		`SELECT display_name FROM participants
 		 WHERE display_name IS NOT NULL`,
 	)
@@ -199,12 +260,10 @@ func TestIngestRawMessage_InvalidUTF8_RecipientLinkage(t *testing.T) {
 }
 
 func TestIngestRawMessage_ResolvesImplausibleDateFromReceivedChain(t *testing.T) {
+	testutil.SkipIfPostgres(t, "SQLite fixtures require SQLite")
 	require := require.New(t)
 	assert := assert.New(t)
-	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
-	require.NoError(err, "open store")
-	t.Cleanup(func() { _ = st.Close() })
-	require.NoError(st.InitSchema(), "init schema")
+	st := testutil.NewSQLiteTestStore(t)
 
 	src, err := st.GetOrCreateSource("test", "owner@example.com")
 	require.NoError(err, "get/create source")
@@ -218,15 +277,16 @@ func TestIngestRawMessage_ResolvesImplausibleDateFromReceivedChain(t *testing.T)
 	fallback := time.Date(2015, 5, 5, 12, 0, 0, 0, time.UTC)
 
 	err = IngestRawMessage(
-		context.Background(), st,
+		t.Context(), st,
 		src.ID, "owner@example.com", "",
 		nil, "source-msg-date", "fakehash",
 		raw, fallback, slog.Default(),
-	)
+		nil)
 	require.NoError(err, "IngestRawMessage")
 
 	var sentAt, internalDate time.Time
-	err = st.DB().QueryRow(
+	err = st.DB().QueryRowContext(
+		t.Context(),
 		`SELECT sent_at, internal_date FROM messages
 		 WHERE source_message_id = ?`,
 		"source-msg-date",
@@ -237,12 +297,10 @@ func TestIngestRawMessage_ResolvesImplausibleDateFromReceivedChain(t *testing.T)
 }
 
 func TestIngestRawMessage_LeavesCanonicalDateUnsetWhenNoDateIsPlausible(t *testing.T) {
+	testutil.SkipIfPostgres(t, "SQLite fixtures require SQLite")
 	require := require.New(t)
 	assert := assert.New(t)
-	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
-	require.NoError(err, "open store")
-	t.Cleanup(func() { _ = st.Close() })
-	require.NoError(st.InitSchema(), "init schema")
+	st := testutil.NewSQLiteTestStore(t)
 
 	src, err := st.GetOrCreateSource("test", "owner@example.com")
 	require.NoError(err, "get/create source")
@@ -255,15 +313,16 @@ func TestIngestRawMessage_LeavesCanonicalDateUnsetWhenNoDateIsPlausible(t *testi
 	log := slog.New(slog.NewTextHandler(&logs, nil))
 
 	err = IngestRawMessage(
-		context.Background(), st,
+		t.Context(), st,
 		src.ID, "owner@example.com", "",
 		nil, "source-msg-no-date", "fakehash",
 		raw, fallback, log,
-	)
+		nil)
 	require.NoError(err, "IngestRawMessage")
 
 	var sentAt, internalDate sql.NullTime
-	err = st.DB().QueryRow(
+	err = st.DB().QueryRowContext(
+		t.Context(),
 		`SELECT sent_at, internal_date FROM messages
 		 WHERE source_message_id = ?`,
 		"source-msg-no-date",

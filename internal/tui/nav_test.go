@@ -90,14 +90,6 @@ func TestWindowSizeClampNegative(t *testing.T) {
 	assert.GreaterOrEqual(t, m.pageSize, 1)
 }
 
-func TestDefaultLoadingWithNoData(t *testing.T) {
-	// Build with no rows/messages and no explicit loading override.
-	// The builder should preserve New()'s default loading=true.
-	model := NewBuilder().WithPageSize(10).WithSize(100, 20).Build()
-
-	assert.True(t, model.loading, "expected loading=true (New default) when no data provided")
-}
-
 func TestPageSizeRawZeroAndNegative(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -125,19 +117,6 @@ func TestPageSizeRawZeroAndNegative(t *testing.T) {
 	}
 }
 
-func TestWithPageSizeClearsRawFlag(t *testing.T) {
-	// WithPageSizeRaw followed by WithPageSize should clear the raw flag,
-	// so the normal clamping logic applies.
-	model := NewBuilder().
-		WithPageSizeRaw(0).
-		WithPageSize(10).
-		WithRows(testAggregateRows...).
-		WithSize(100, 20).
-		Build()
-
-	assert.Equal(t, 10, model.pageSize, "expected pageSize after WithPageSize cleared raw flag")
-}
-
 // =============================================================================
 // List Navigation Helper Tests
 // =============================================================================
@@ -158,9 +137,9 @@ func TestNavigateList(t *testing.T) {
 		{"unhandled key", "x", 5, 0, 0, false},
 		{"empty list down", "j", 0, 0, 0, true},
 		{"empty list up", "k", 0, 0, 0, true},
-		{"home", "home", 5, 3, 0, true},
-		{"end", "end", 5, 0, 4, true},
-		{"end empty list", "end", 0, 0, 0, true},
+		{keyNameHome, keyNameHome, 5, 3, 0, true},
+		{keyNameEnd, keyNameEnd, 5, 0, 4, true},
+		{"end empty list", keyNameEnd, 0, 0, 0, true},
 	}
 
 	for _, tt := range tests {
@@ -244,7 +223,7 @@ func TestNavigateListPageDown(t *testing.T) {
 			m.cursor = tt.initCursor
 			m.scrollOffset = tt.initScrollOffset
 
-			handled := m.navigateList("pgdown", tt.itemCount)
+			handled := m.navigateList(keyNamePageDown, tt.itemCount)
 			require.True(t, handled, "expected pgdown to be handled")
 			assert.Equal(t, tt.wantCursor, m.cursor)
 			assert.Equal(t, tt.wantScrollOffset, m.scrollOffset)
@@ -306,7 +285,7 @@ func TestNavigateListPageUp(t *testing.T) {
 			m.cursor = tt.initCursor
 			m.scrollOffset = tt.initScrollOffset
 
-			handled := m.navigateList("pgup", tt.itemCount)
+			handled := m.navigateList(keyNamePageUp, tt.itemCount)
 			require.True(t, handled, "expected pgup to be handled")
 			assert.Equal(t, tt.wantCursor, m.cursor)
 			assert.Equal(t, tt.wantScrollOffset, m.scrollOffset)

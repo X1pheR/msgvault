@@ -2,15 +2,20 @@
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-toolchain="golang:1.26.6-bookworm@sha256:116d58cbd88c1297624acc6e967a060012422bacf9930927e23fb719189c6f36"
+toolchain="golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea"
 
-mod_cache="msgvault-downstream-go-mod-cache"
-build_cache="msgvault-downstream-go-build-cache"
+mod_cache="msgvault-v027-downstream-go-mod-cache"
+build_cache="msgvault-v027-downstream-go-build-cache"
+available_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+if [[ ${available_kib:-0} -lt 10485760 ]]; then
+  echo "Use a validation host with at least 10 GiB available memory (not Home)." >&2; exit 1
+fi
+
 docker volume create "$mod_cache" >/dev/null
 docker volume create "$build_cache" >/dev/null
 
 docker run --rm \
-  --cpus=2 --memory=2g --memory-swap=2g --pids-limit=128 --env GOMAXPROCS=2 \
+  --cpus=3 --memory=8g --memory-swap=8g --pids-limit=256 --env GOMAXPROCS=2 --env GOGC=35 --env GOMEMLIMIT=6GiB --env GOFLAGS="-p=1 -trimpath -buildvcs=false" \
   --mount "type=bind,src=$root,dst=/src,readonly" \
   --mount "type=volume,src=$mod_cache,dst=/go/pkg/mod" \
   --mount "type=volume,src=$build_cache,dst=/root/.cache/go-build" \
@@ -76,10 +81,10 @@ docker run --rm \
     go test -count=1 -tags "fts5 sqlite_vec" ./internal/discord -run "^(TestSDDDLE001LocalObservationSourceTypeAndMessageType|TestSDDDLE002003SourceIdentifierAndScopeValidation|TestImportObservationsArchivesLocalDiscordFactsWithoutProviderAPI|TestSDDDLE005AccountScopedDMAndGroupDMConversationTypes|TestImportObservationsInterruptedReplayConverges|TestImportObservationsRejectsMalformedInput|TestSDDDLE003004RejectsMissingOrMismatchedEmbeddedSourceIdentity)$"
     go test -count=1 -tags "fts5 sqlite_vec" ./cmd/msgvault/cmd -run "^(TestImportDiscordObservationsRoutesThroughDaemonCLIRunner|TestSDDDLE001NativeDiscordResolverExcludesLocalObservationSources|TestSDDDLE009ApplyMCPReadOnlyDropsStatefulCapability|TestSDDDLE009MCPCommandExposesReadOnlyFlag)$"
     go test -count=1 -tags "fts5 sqlite_vec" ./internal/sourceprovenance
-    go test -count=1 -tags "fts5 sqlite_vec" ./internal/api -run "^(TestHandleCLIRunBackupSubcommandAdmission|TestMessageDetailPublishesSafeSourceProvenance|TestOpenAPIDocumentUsesAPISchemaVersion)$"
+    go test -count=1 -tags "fts5 sqlite_vec" ./internal/api -run "^(TestHandleCLIRunBackupSubcommandAdmission|TestDelegatedCLIRunAdmission|TestAgentVerificationDetailAlternatives|TestOpenAPIDocumentUsesAPISchemaVersion)$"
     go test -count=1 -tags "fts5 sqlite_vec" ./internal/daemonclient -run "^TestEngineGetMessage"
     go test -count=1 -tags "fts5 sqlite_vec" ./internal/mcp -run "^TestSDDDLE009ReadOnlyServeOptionsOmitStatefulTools$"
-    go test -count=1 -tags "fts5 sqlite_vec" ./internal/store -run "^TestSDDDLE013DiscordLocalExportKeepsDiscordParentAndAuthorSemantics$"
+    go test -count=1 -tags "fts5 sqlite_vec" ./internal/store -run "^(TestSDDDLE013DiscordLocalExportKeepsDiscordParentAndAuthorSemantics|TestSchemaVersionContract|TestSchemaVersionSQLiteFutureArchive|TestSchemaVersionMalformedAndFuture)$"
 
     go test -count=1 -tags "fts5 sqlite_vec" ./internal/discord -run "^TestSDDDLE(017019|019|020|022)"
     go test -count=1 -tags "fts5 sqlite_vec" ./cmd/msgvault/cmd -run "^TestSDDDLE019"

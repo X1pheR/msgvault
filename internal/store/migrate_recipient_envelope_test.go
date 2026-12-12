@@ -1,8 +1,8 @@
 package store
 
 import (
-	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -40,7 +40,7 @@ func TestEnsureRecipientEnvelopeUniqueIndex_LegacyTableRebuild(t *testing.T) {
 	// Seed rows the rebuilt table's foreign keys will point at.
 	source, err := st.GetOrCreateSource("gmail", "owner@example.test")
 	require.NoError(err, "GetOrCreateSource")
-	convID, err := st.EnsureConversation(source.ID, "thread-envelope", "")
+	convID, err := st.EnsureConversation(t.Context(), source.ID, "thread-envelope", "")
 	require.NoError(err, "EnsureConversation")
 	msgID, err := st.UpsertMessage(&Message{
 		ConversationID:  convID,
@@ -68,6 +68,7 @@ func TestEnsureRecipientEnvelopeUniqueIndex_LegacyTableRebuild(t *testing.T) {
 			recipient_type TEXT NOT NULL,
 			display_name TEXT,
 			email_address TEXT,
+			is_relayed BOOLEAN NOT NULL DEFAULT FALSE,
 			UNIQUE(message_id, participant_id, recipient_type)
 		)`,
 		`INSERT INTO message_recipients (id, message_id, participant_id, recipient_type, display_name, email_address)
@@ -95,7 +96,7 @@ func TestEnsureRecipientEnvelopeUniqueIndex_LegacyTableRebuild(t *testing.T) {
 	require.Error(err, "legacy table-level UNIQUE must reject an alias row")
 
 	// Run the migration we are testing.
-	require.NoError(st.ensureRecipientEnvelopeUniqueIndex(context.Background()),
+	require.NoError(st.ensureRecipientEnvelopeUniqueIndex(t.Context()),
 		"ensureRecipientEnvelopeUniqueIndex")
 
 	// 1) The table-level UNIQUE (its autoindex) is gone and the expected
@@ -128,11 +129,23 @@ func TestEnsureRecipientEnvelopeUniqueIndex_LegacyTableRebuild(t *testing.T) {
 
 	// 3) An alias snapshot for the same participant now inserts, while a
 	//    case variant of an existing snapshot is still rejected.
+	var journalBaseline int
+	require.NoError(st.db.QueryRow(`
+		SELECT COUNT(*) FROM cache_related_change_journal
+		WHERE dataset = 'message_recipients' AND message_id = ?
+	`, msgID).Scan(&journalBaseline), "count recipient cache events before alias")
 	_, err = st.db.Exec(`
 		INSERT INTO message_recipients (message_id, participant_id, recipient_type, display_name, email_address)
 		VALUES (?, ?, 'to', 'Primary', 'alias@example.test')
 	`, msgID, participantID)
 	require.NoError(err, "alias envelope row must insert after the migration")
+	var journalCount int
+	require.NoError(st.db.QueryRow(`
+		SELECT COUNT(*) FROM cache_related_change_journal
+		WHERE dataset = 'message_recipients' AND message_id = ?
+	`, msgID).Scan(&journalCount), "count recipient cache events after migration")
+	assert.Equal(journalBaseline+1, journalCount,
+		"recipient cache triggers must survive the legacy table swap")
 	_, err = st.db.Exec(`
 		INSERT INTO message_recipients (message_id, participant_id, recipient_type, display_name, email_address)
 		VALUES (?, ?, 'to', 'Primary', 'ALIAS@example.test')
@@ -143,13 +156,24 @@ func TestEnsureRecipientEnvelopeUniqueIndex_LegacyTableRebuild(t *testing.T) {
 	applied, err := st.IsMigrationApplied(migrationRecipientEnvelopeUnique)
 	require.NoError(err, "read migration ledger")
 	assert.True(applied, "migration must be marked applied")
-	require.NoError(st.ensureRecipientEnvelopeUniqueIndex(context.Background()),
+	require.NoError(st.ensureRecipientEnvelopeUniqueIndex(t.Context()),
 		"second run must be a no-op")
 	var rowCount int
 	require.NoError(st.db.QueryRow(
 		`SELECT COUNT(*) FROM message_recipients WHERE message_id = ?`, msgID,
 	).Scan(&rowCount), "count recipient rows")
 	assert.Equal(2, rowCount, "no-op rerun must not change row count")
+	var factsBaseline int
+	require.NoError(st.db.QueryRow(`SELECT COUNT(*) FROM cache_related_change_journal
+		WHERE dataset = 'message_facts' AND message_id = ?`, msgID).Scan(&factsBaseline))
+	_, err = st.db.Exec(`INSERT INTO message_recipients
+		(message_id, participant_id, recipient_type, email_address)
+		VALUES (?, ?, 'from', 'primary@example.test')`, msgID, participantID)
+	require.NoError(err, "insert From row after legacy recipient table rebuild")
+	var factsCount int
+	require.NoError(st.db.QueryRow(`SELECT COUNT(*) FROM cache_related_change_journal
+		WHERE dataset = 'message_facts' AND message_id = ?`, msgID).Scan(&factsCount))
+	assert.Equal(factsBaseline+1, factsCount, "From-facts trigger must survive legacy table swap")
 }
 
 func TestInitSchema_RepairsDanglingLegacyRecipients(t *testing.T) {
@@ -162,7 +186,7 @@ func TestInitSchema_RepairsDanglingLegacyRecipients(t *testing.T) {
 	require.NoError(seed.InitSchema(), "initialize seed archive")
 	source, err := seed.GetOrCreateSource("gmail", "owner@example.test")
 	require.NoError(err, "create source")
-	conversationID, err := seed.EnsureConversation(source.ID, "thread-dangling-recipients", "")
+	conversationID, err := seed.EnsureConversation(t.Context(), source.ID, "thread-dangling-recipients", "")
 	require.NoError(err, "create conversation")
 	messageID, err := seed.UpsertMessage(&Message{
 		ConversationID:  conversationID,
@@ -210,7 +234,7 @@ func TestInitSchema_RepairsDanglingLegacyRecipients(t *testing.T) {
 		 FROM message_recipients_current`,
 		`DROP TABLE message_recipients_current`,
 	} {
-		_, err = legacy.Exec(stmt)
+		_, err = legacy.ExecContext(t.Context(), stmt)
 		require.NoError(err, "restore legacy recipient schema: %q", stmt)
 	}
 
@@ -225,7 +249,7 @@ func TestInitSchema_RepairsDanglingLegacyRecipients(t *testing.T) {
 		{id: 9102, messageID: messageID, participantID: missingParticipantID},
 		{id: 9103, messageID: missingMessageID + 1, participantID: missingParticipantID + 1},
 	} {
-		_, err = legacy.Exec(`
+		_, err = legacy.ExecContext(t.Context(), `
 			INSERT INTO message_recipients
 				(id, message_id, participant_id, recipient_type, display_name, email_address)
 			VALUES (?, ?, ?, 'to', 'Dangling', NULL)
@@ -303,6 +327,109 @@ func TestInitSchema_RepairsDanglingLegacyRecipients(t *testing.T) {
 	), "cleanup warning must be emitted only for the repairing run")
 }
 
+func TestInitSchema_LegacyRecipientRebuildRestoresActivityTriggers(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	dbPath := filepath.Join(t.TempDir(), "legacy_recipient_activity.db")
+
+	seed, err := Open(dbPath)
+	require.NoError(err, "open seed archive")
+	require.NoError(seed.InitSchema(), "initialize seed archive")
+	source, err := seed.GetOrCreateSource("gmail", "owner@example.test")
+	require.NoError(err, "create source")
+	conversationID, err := seed.EnsureConversation(
+		t.Context(),
+		source.ID, "thread-legacy-recipient-activity", "",
+	)
+	require.NoError(err, "create conversation")
+	firstMessageID, err := seed.UpsertMessage(&Message{
+		ConversationID:  conversationID,
+		SourceID:        source.ID,
+		SourceMessageID: "msg-legacy-recipient-activity-first",
+		MessageType:     "email",
+	})
+	require.NoError(err, "create first message")
+	secondMessageID, err := seed.UpsertMessage(&Message{
+		ConversationID:  conversationID,
+		SourceID:        source.ID,
+		SourceMessageID: "msg-legacy-recipient-activity-second",
+		MessageType:     "email",
+	})
+	require.NoError(err, "create second message")
+	participantID, err := seed.EnsureParticipant(
+		"recipient@example.test", "Recipient", "example.test",
+	)
+	require.NoError(err, "create participant")
+	require.NoError(seed.Close(), "close seed archive")
+
+	legacy, err := sql.Open(
+		sqliteutil.DriverName(), dbPath+"?_foreign_keys=OFF",
+	)
+	require.NoError(err, "open legacy archive")
+	for _, stmt := range []string{
+		`DELETE FROM applied_migrations
+		 WHERE name = 'message_recipients_envelope_unique_index'`,
+		`DROP INDEX IF EXISTS idx_message_recipients_envelope`,
+		`ALTER TABLE message_recipients RENAME TO message_recipients_current`,
+		`CREATE TABLE message_recipients (
+			id INTEGER PRIMARY KEY,
+			message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+			participant_id INTEGER NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+			recipient_type TEXT NOT NULL,
+			display_name TEXT,
+			email_address TEXT,
+			UNIQUE(message_id, participant_id, recipient_type)
+		)`,
+		`INSERT INTO message_recipients
+			(id, message_id, participant_id, recipient_type, display_name, email_address)
+		 SELECT id, message_id, participant_id, recipient_type, display_name, email_address
+		 FROM message_recipients_current`,
+		`DROP TABLE message_recipients_current`,
+	} {
+		_, err = legacy.ExecContext(t.Context(), stmt)
+		require.NoError(err, "restore legacy recipient schema: %q", stmt)
+	}
+	require.NoError(legacy.Close(), "close legacy archive")
+
+	upgraded, err := Open(dbPath)
+	require.NoError(err, "open legacy archive for upgrade")
+	t.Cleanup(func() { _ = upgraded.Close() })
+	require.NoError(upgraded.InitSchema(), "upgrade legacy archive")
+	_, err = upgraded.db.Exec(`DELETE FROM activity_projection_queue`)
+	require.NoError(err, "clear pre-upgrade activity work")
+
+	revision := func(messageID int64) int64 {
+		var got int64
+		require.NoError(upgraded.db.QueryRow(`
+			SELECT COALESCE((
+				SELECT revision FROM activity_projection_queue WHERE message_id = ?
+			), 0)
+		`, messageID).Scan(&got), "read activity revision for message %d", messageID)
+		return got
+	}
+
+	var recipientID int64
+	require.NoError(upgraded.db.QueryRow(`
+		INSERT INTO message_recipients
+			(message_id, participant_id, recipient_type, display_name, email_address)
+		VALUES (?, ?, 'to', 'Recipient', 'recipient@example.test')
+		RETURNING id
+	`, firstMessageID, participantID).Scan(&recipientID), "insert recipient")
+	assert.Equal(int64(1), revision(firstMessageID), "insert must enqueue the new message")
+	assert.Zero(revision(secondMessageID), "insert must not enqueue an unrelated message")
+
+	_, err = upgraded.db.Exec(`
+		UPDATE message_recipients SET message_id = ? WHERE id = ?
+	`, secondMessageID, recipientID)
+	require.NoError(err, "move recipient")
+	assert.Equal(int64(2), revision(firstMessageID), "update must enqueue the old message")
+	assert.Equal(int64(1), revision(secondMessageID), "update must enqueue the new message")
+
+	_, err = upgraded.db.Exec(`DELETE FROM message_recipients WHERE id = ?`, recipientID)
+	require.NoError(err, "delete recipient")
+	assert.Equal(int64(2), revision(secondMessageID), "delete must enqueue the old message")
+}
+
 // TestEnsureRecipientEnvelopeUniqueIndex_PGLegacyConstraintDrop simulates an
 // upgraded PostgreSQL archive whose message_recipients still carries the
 // table-level UNIQUE constraint, and proves the migration discovers it by
@@ -312,8 +439,8 @@ func TestInitSchema_RepairsDanglingLegacyRecipients(t *testing.T) {
 func TestEnsureRecipientEnvelopeUniqueIndex_PGLegacyConstraintDrop(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
-	dbURL := skipUnlessPostgresInternal(t)
-	st := newPGStoreInternal(t, dbURL)
+	skipUnlessPostgresInternal(t)
+	st := newPGStoreInternal(t)
 
 	// Roll back to the legacy shape: clear the ledger entry, drop the new
 	// unique index, and reattach the old table-level UNIQUE. The constraint
@@ -332,7 +459,7 @@ func TestEnsureRecipientEnvelopeUniqueIndex_PGLegacyConstraintDrop(t *testing.T)
 	require.NoError(err, "reattach legacy unique constraint")
 
 	// Run the migration we are testing.
-	require.NoError(st.ensureRecipientEnvelopeUniqueIndex(context.Background()),
+	require.NoError(st.ensureRecipientEnvelopeUniqueIndex(t.Context()),
 		"ensureRecipientEnvelopeUniqueIndex")
 
 	var constraintCount int
@@ -354,7 +481,7 @@ func TestEnsureRecipientEnvelopeUniqueIndex_PGLegacyConstraintDrop(t *testing.T)
 	// existing snapshot is still rejected.
 	source, err := st.GetOrCreateSource("gmail", "owner@example.test")
 	require.NoError(err, "GetOrCreateSource")
-	convID, err := st.EnsureConversation(source.ID, "thread-envelope-pg", "")
+	convID, err := st.EnsureConversation(t.Context(), source.ID, "thread-envelope-pg", "")
 	require.NoError(err, "EnsureConversation")
 	msgID, err := st.UpsertMessage(&Message{
 		ConversationID:  convID,
@@ -382,4 +509,97 @@ func TestEnsureRecipientEnvelopeUniqueIndex_PGLegacyConstraintDrop(t *testing.T)
 	applied, err := st.IsMigrationApplied(migrationRecipientEnvelopeUnique)
 	require.NoError(err, "read migration ledger")
 	assert.True(applied, "migration must be marked applied")
+}
+
+func TestInitSchemaLegacyRecipientTableCreatesFromAddressIndexAfterColumns(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+
+	st, err := Open(filepath.Join(t.TempDir(), "legacy_from_index.db"))
+	require.NoError(err)
+	t.Cleanup(func() { _ = st.Close() })
+	// Legacy stores need the envelope column before the address index can be built.
+	_, err = st.db.Exec(`CREATE TABLE message_recipients (
+		id INTEGER PRIMARY KEY,
+		message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+		participant_id INTEGER NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+		recipient_type TEXT NOT NULL,
+		display_name TEXT,
+		UNIQUE(message_id, participant_id, recipient_type)
+	)`)
+	require.NoError(err)
+	logs := captureSlog(t)
+	require.NoError(st.InitSchema())
+	assert.Contains(logs.String(), `"msg":"building index","index":"idx_message_recipients_email_from"`)
+	assert.Contains(logs.String(), `"msg":"built index","index":"idx_message_recipients_email_from"`)
+	var indexes int
+	require.NoError(st.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_message_recipients_email_from'`).Scan(&indexes))
+	assert.Equal(1, indexes)
+	logs.Reset()
+	require.NoError(st.InitSchema(), "index creation is idempotent")
+	assert.NotContains(logs.String(), "idx_message_recipients_email_from", "an existing index is not announced")
+}
+
+func TestIdentityRefreshSelectionsUseIndexes(t *testing.T) {
+	require := require.New(t)
+	st, err := Open(filepath.Join(t.TempDir(), "from_index_plan.db"))
+	require.NoError(err)
+	t.Cleanup(func() { _ = st.Close() })
+	require.NoError(st.InitSchema())
+	plan := func(query string, args ...any) string {
+		t.Helper()
+		rows, err := st.db.Query("EXPLAIN QUERY PLAN "+query, args...)
+		require.NoError(err)
+		defer func() { _ = rows.Close() }()
+		var steps []string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			require.NoError(rows.Scan(&id, &parent, &unused, &detail))
+			steps = append(steps, detail)
+		}
+		require.NoError(rows.Err())
+		return strings.Join(steps, "\n")
+	}
+	assert.Contains(t, plan(fmt.Sprintf(identityEnvelopeSelection, "LOWER(?)"), int64(1), "alias@example.test"), "SEARCH mr USING INDEX idx_message_recipients_email_from")
+	normalizedPlan := plan(
+		`WITH requested(address) AS (VALUES (?),(?)),
+		envelope_matches(address, message_id) AS MATERIALIZED (
+			SELECT requested.address, mr.message_id
+			FROM requested JOIN message_recipients mr
+			ON `+senderRecipientAddress+`=requested.address
+			AND `+senderRecipientAddressPresent+`
+		)
+		SELECT * FROM envelope_matches`,
+		"first@example.test", "second@example.test",
+	)
+	assert.Contains(t, normalizedPlan, "SEARCH mr USING")
+	assert.Contains(t, normalizedPlan, "idx_message_recipients_normalized_email")
+	source, err := st.GetOrCreateSource("gmail", "plan@example.test")
+	require.NoError(err)
+	conv, err := st.EnsureConversation(t.Context(), source.ID, "plan", "Plan")
+	require.NoError(err)
+	_, err = st.db.ExecContext(t.Context(), `WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM n WHERE id<600)
+		INSERT INTO participants(id, email_address) SELECT id, 'sender-' || id || '@example.test' FROM n`)
+	require.NoError(err)
+	_, err = st.db.ExecContext(t.Context(), `WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM n WHERE id<600)
+		INSERT INTO messages(conversation_id, source_id, message_type, sender_id)
+		SELECT ?, ?, 'email', id FROM n`, conv, source.ID)
+	require.NoError(err)
+	for _, stats := range []string{"absent", "analyzed"} {
+		if stats == "analyzed" {
+			_, err = st.db.ExecContext(t.Context(), "ANALYZE")
+			require.NoError(err)
+		}
+		for _, count := range []int{2, 50} {
+			t.Run(fmt.Sprintf("%s/%d", stats, count), func(t *testing.T) {
+				args := []any{source.ID}
+				for id := 1; id <= count; id++ {
+					args = append(args, int64(id))
+				}
+				query := fmt.Sprintf(identitySenderSelection, strings.TrimSuffix(strings.Repeat("?,", count), ","))
+				assert.Contains(t, plan(query, args...), "SEARCH m USING INDEX idx_messages_sender")
+			})
+		}
+	}
 }

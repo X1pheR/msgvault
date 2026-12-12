@@ -14,8 +14,10 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
-// Migrate runs the baseline schema and ensures a vec0 virtual table
-// for `defaultDim` exists. Safe to run on every startup.
+// Migrate runs the baseline schema and, when defaultDim > 0, ensures a vec0
+// virtual table for that dimension exists. defaultDim <= 0 skips the table:
+// a multimodal-only open has no text embedding dimension. Safe to run on
+// every startup.
 //
 // PRAGMA foreign_keys is applied per-connection by the ConnectHook
 // registered in RegisterExtension; it is intentionally not run here.
@@ -28,8 +30,26 @@ func Migrate(ctx context.Context, db *sql.DB, defaultDim int) error {
 	if err := migrateEmbeddingsToChunked(ctx, db); err != nil {
 		return fmt.Errorf("migrate embeddings to chunked layout: %w", err)
 	}
+	if err := migrateEmbeddingSourceBasis(ctx, db); err != nil {
+		return fmt.Errorf("migrate embedding source basis: %w", err)
+	}
+	if err := migrateDocumentLedger(ctx, db); err != nil {
+		return fmt.Errorf("migrate document ledger: %w", err)
+	}
+	if err := migratePersonEmbeddings(ctx, db); err != nil {
+		return fmt.Errorf("migrate person embeddings: %w", err)
+	}
+	if err := migrateAcceleratorMetadata(ctx, db); err != nil {
+		return fmt.Errorf("migrate accelerator metadata: %w", err)
+	}
 	if _, err := db.ExecContext(ctx, schemaSQL); err != nil {
 		return fmt.Errorf("apply schema: %w", err)
+	}
+	if err := dropRetiredDocumentVectors(ctx, db); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, acceleratorMaintenanceSQL); err != nil {
+		return fmt.Errorf("install accelerator maintenance triggers: %w", err)
 	}
 	// Idempotent column additions for databases initialized before
 	// these columns existed. SQLite returns "duplicate column name"
@@ -39,6 +59,8 @@ func Migrate(ctx context.Context, db *sql.DB, defaultDim int) error {
 		desc string
 	}{
 		{`ALTER TABLE index_generations ADD COLUMN seeded_at INTEGER`, "seeded_at"},
+		{`ALTER TABLE embeddings ADD COLUMN embedding_revision INTEGER NOT NULL DEFAULT 0`, "embedding input revision"},
+		{`ALTER TABLE embedding_document_progress ADD COLUMN journal_cursor TEXT NOT NULL DEFAULT ''`, "document journal cursor"},
 	} {
 		if _, err := db.ExecContext(ctx, m.sql); err != nil &&
 			!isDuplicateColumnErr(err) {
@@ -64,8 +86,181 @@ func Migrate(ctx context.Context, db *sql.DB, defaultDim int) error {
 	if err := migrateVecTablesToChunked(ctx, db); err != nil {
 		return fmt.Errorf("migrate vec tables to chunked layout: %w", err)
 	}
-	return EnsureVectorTable(ctx, db, defaultDim)
+	// defaultDim is informational, mirroring pgvector: a multimodal-only
+	// configuration has no text/person embedding dimension, and text
+	// generations create their dimension-specific table in CreateGeneration.
+	if defaultDim <= 0 {
+		return nil
+	}
+	if err := EnsureVectorTable(ctx, db, defaultDim); err != nil {
+		return err
+	}
+	return EnsurePersonVectorTable(ctx, db, defaultDim)
 }
+
+func dropRetiredDocumentVectors(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin retired document vector cleanup: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `SELECT name FROM sqlite_master
+		WHERE type = 'table' AND name GLOB 'document_vectors_vec_d*' AND sql LIKE '%USING vec0%'`)
+	if err != nil {
+		return fmt.Errorf("list retired document vector tables: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	names := []string{"document_vector_embeddings"}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return fmt.Errorf("scan retired document vector table: %w", err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read retired document vector tables: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close retired document vector tables: %w", err)
+	}
+	for _, name := range names {
+		if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS "`+strings.ReplaceAll(name, `"`, `""`)+`"`); err != nil {
+			return fmt.Errorf("drop retired document vector table %s: %w", name, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit retired document vector cleanup: %w", err)
+	}
+	return nil
+}
+
+// migrateAcceleratorMetadata adds and initializes the source counters before
+// installing the triggers that maintain them. The schema changes, potentially
+// long backfill, and trigger installation commit atomically so interruption
+// cannot leave a present-but-zero count that future opens mistake for complete.
+func migrateAcceleratorMetadata(ctx context.Context, db *sql.DB) error {
+	exists, err := tableExists(ctx, db, "index_generations")
+	if err != nil || !exists {
+		return err
+	}
+
+	hasCount, err := columnExists(ctx, db, "index_generations", "embedding_count")
+	if err != nil {
+		return err
+	}
+	hasRevision, err := columnExists(ctx, db, "index_generations", "vector_revision")
+	if err != nil {
+		return err
+	}
+	var installedTriggers int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master
+		WHERE type = 'trigger' AND name IN (
+			'embeddings_vector_insert', 'embeddings_vector_delete',
+			'embeddings_vector_identity_update', 'embeddings_vector_generation_update'
+		)`).Scan(&installedTriggers); err != nil {
+		return fmt.Errorf("inspect accelerator maintenance triggers: %w", err)
+	}
+	if hasCount && hasRevision && installedTriggers == 4 {
+		return nil
+	}
+	hasEmbeddings := false
+	if !hasCount || installedTriggers != 4 {
+		hasEmbeddings, err = tableExists(ctx, db, "embeddings")
+		if err != nil {
+			return fmt.Errorf("inspect embeddings table for accelerator migration: %w", err)
+		}
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin accelerator metadata migration: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if !hasCount {
+		if _, err := tx.ExecContext(ctx,
+			`ALTER TABLE index_generations ADD COLUMN embedding_count INTEGER NOT NULL DEFAULT 0`); err != nil {
+			if isDuplicateColumnErr(err) {
+				// A concurrent migrator committed the same atomic migration,
+				// including its backfill and trigger installation.
+				return nil
+			}
+			return fmt.Errorf("add index_generations.embedding_count: %w", err)
+		}
+	}
+	// A missing trigger set may be the residue of an interrupted older
+	// migration. Recount in that one-time repair case as well as when the
+	// count column is first introduced.
+	if (!hasCount || installedTriggers != 4) && hasEmbeddings {
+		if _, err := tx.ExecContext(ctx, `UPDATE index_generations
+			SET embedding_count = (
+				SELECT COUNT(*) FROM embeddings
+				WHERE embeddings.generation_id = index_generations.id
+			)`); err != nil {
+			return fmt.Errorf("initialize generation embedding counts: %w", err)
+		}
+	}
+	if !hasRevision {
+		if _, err := tx.ExecContext(ctx,
+			`ALTER TABLE index_generations ADD COLUMN vector_revision INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add index_generations.vector_revision: %w", err)
+		}
+	}
+	if hasEmbeddings {
+		if _, err := tx.ExecContext(ctx, acceleratorMaintenanceSQL); err != nil {
+			return fmt.Errorf("install accelerator maintenance triggers: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit accelerator metadata migration: %w", err)
+	}
+	return nil
+}
+
+// These triggers deliberately live in SQLite instead of Go write paths. An
+// older msgvault binary still fires them, causing a ready accelerator's saved
+// source revision to stop matching before a newer binary can use stale rows.
+const acceleratorMaintenanceSQL = `
+CREATE TRIGGER IF NOT EXISTS embeddings_vector_insert
+AFTER INSERT ON embeddings
+BEGIN
+    UPDATE index_generations
+       SET embedding_count = embedding_count + 1,
+           vector_revision = vector_revision + 1
+     WHERE id = NEW.generation_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS embeddings_vector_delete
+AFTER DELETE ON embeddings
+BEGIN
+    UPDATE index_generations
+       SET embedding_count = embedding_count - 1,
+           vector_revision = vector_revision + 1
+     WHERE id = OLD.generation_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS embeddings_vector_identity_update
+AFTER UPDATE OF message_id, chunk_index ON embeddings
+BEGIN
+    UPDATE index_generations
+       SET vector_revision = vector_revision + 1
+     WHERE id = NEW.generation_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS embeddings_vector_generation_update
+AFTER UPDATE OF generation_id ON embeddings
+WHEN OLD.generation_id != NEW.generation_id
+BEGIN
+    UPDATE index_generations
+       SET embedding_count = embedding_count - 1,
+           vector_revision = vector_revision + 1
+     WHERE id = OLD.generation_id;
+    UPDATE index_generations
+       SET embedding_count = embedding_count + 1,
+           vector_revision = vector_revision + 1
+     WHERE id = NEW.generation_id;
+END;
+`
 
 // migrateEmbeddingsToChunked detects the pre-chunking schema (no
 // embedding_id column) and rewrites the embeddings table in place:
@@ -146,6 +341,7 @@ func migrateEmbeddingsToChunked(ctx context.Context, db *sql.DB) error {
 		source_char_len  INTEGER NOT NULL,
 		chunk_char_start INTEGER NOT NULL DEFAULT 0,
 		chunk_char_end   INTEGER NOT NULL DEFAULT 0,
+		source_basis     INTEGER NOT NULL DEFAULT 0,
 		truncated        INTEGER NOT NULL DEFAULT 0,
 		UNIQUE (generation_id, message_id, chunk_index)
 	)`); err != nil {
@@ -170,9 +366,9 @@ func migrateEmbeddingsToChunked(ctx context.Context, db *sql.DB) error {
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO embeddings
 			(generation_id, message_id, chunk_index,
-			 embedded_at, source_char_len, chunk_char_start, chunk_char_end, truncated)
+			 embedded_at, source_char_len, chunk_char_start, chunk_char_end, source_basis, truncated)
 		SELECT generation_id, message_id, 0,
-			   embedded_at, source_char_len, 0, source_char_len, truncated
+			   embedded_at, source_char_len, 0, source_char_len, 0, truncated
 		FROM embeddings_legacy`); err != nil {
 		return fmt.Errorf("copy legacy embeddings: %w", err)
 	}
@@ -185,6 +381,75 @@ func migrateEmbeddingsToChunked(ctx context.Context, db *sql.DB) error {
 	committed = true
 	log.Info("vector migration step complete", "step", "embeddings_to_chunked")
 	return nil
+}
+
+// migrateEmbeddingSourceBasis explicitly upgrades the prior chunked schema.
+// The baseline CREATE TABLE IF NOT EXISTS cannot add a column to an existing
+// embeddings table, so this probe-and-ALTER must run before schemaSQL.
+func migrateEmbeddingSourceBasis(ctx context.Context, db *sql.DB) error {
+	exists, err := tableExists(ctx, db, "embeddings")
+	if err != nil || !exists {
+		return err
+	}
+	hasBasis, err := columnExists(ctx, db, "embeddings", "source_basis")
+	if err != nil || hasBasis {
+		return err
+	}
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE embeddings ADD COLUMN source_basis INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return fmt.Errorf("add embeddings.source_basis: %w", err)
+	}
+	return nil
+}
+
+// migrateDocumentLedger is the explicit upgrade path for databases that
+// already have index_generations. Fresh databases get the same definitions
+// from schema.sql; existing databases cannot rely on the baseline alone.
+func migrateDocumentLedger(ctx context.Context, db *sql.DB) error {
+	exists, err := tableExists(ctx, db, "index_generations")
+	if err != nil || !exists {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS embedding_documents (
+			generation_id INTEGER NOT NULL REFERENCES index_generations(id) ON DELETE CASCADE,
+			document_key TEXT NOT NULL, kind TEXT NOT NULL, scope_key TEXT NOT NULL,
+			state TEXT NOT NULL CHECK (state IN ('current', 'tombstoned')),
+			published_revision TEXT NOT NULL, source_sequence INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (generation_id, document_key)
+		);
+		CREATE INDEX IF NOT EXISTS idx_embedding_documents_scope
+			ON embedding_documents(generation_id, scope_key, state, document_key);
+		CREATE TABLE IF NOT EXISTS embedding_document_scopes (
+			generation_id INTEGER NOT NULL REFERENCES index_generations(id) ON DELETE CASCADE,
+			scope_key TEXT NOT NULL, source_sequence INTEGER NOT NULL,
+			PRIMARY KEY (generation_id, scope_key)
+		);
+		CREATE TABLE IF NOT EXISTS embedding_document_members (
+			generation_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+			document_key TEXT NOT NULL, member_ordinal INTEGER NOT NULL,
+			PRIMARY KEY (generation_id, message_id),
+			UNIQUE (generation_id, document_key, member_ordinal),
+			FOREIGN KEY (generation_id, document_key)
+				REFERENCES embedding_documents(generation_id, document_key) ON DELETE CASCADE
+		);
+		CREATE INDEX IF NOT EXISTS idx_embedding_document_members_document
+			ON embedding_document_members(generation_id, document_key, member_ordinal);
+		CREATE TABLE IF NOT EXISTS embedding_document_progress (
+			generation_id INTEGER PRIMARY KEY REFERENCES index_generations(id) ON DELETE CASCADE,
+			change_sequence INTEGER NOT NULL DEFAULT 0,
+			reconcile_cursor TEXT NOT NULL DEFAULT '',
+			journal_cursor TEXT NOT NULL DEFAULT ''
+		);
+		INSERT INTO embedding_document_scopes (generation_id, scope_key, source_sequence)
+		SELECT generation_id, scope_key, MAX(source_sequence)
+		  FROM embedding_documents
+		 GROUP BY generation_id, scope_key
+		ON CONFLICT (generation_id, scope_key) DO UPDATE
+		SET source_sequence = MAX(embedding_document_scopes.source_sequence, excluded.source_sequence);
+	`)
+	return err
 }
 
 // migrateVecTablesToChunked rebuilds every existing vec0 table whose

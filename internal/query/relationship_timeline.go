@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -31,8 +32,8 @@ type TimelineRow struct {
 	FirstAt         time.Time `json:"first_at,omitempty"` //nolint:modernize // see comment above
 	MessageCount    int64     `json:"message_count"`
 	SourceID        int64     `json:"source_id"`
-	ConversationID  *int64    `json:"conversation_id,omitempty"`
-	AnchorMessageID *int64    `json:"anchor_message_id,omitempty"`
+	ConversationID  *int64    `json:"conversation_id,omitzero" nullable:"false"`
+	AnchorMessageID *int64    `json:"anchor_message_id,omitzero" nullable:"false"`
 	HasAttachments  bool      `json:"has_attachments"`
 }
 
@@ -71,11 +72,11 @@ type RelationshipTimelineResponse struct {
 // surface here despite contributing no ranking signal.
 //
 // The local day boundary is computed by DuckDB's ICU-backed timezone()
-// function (statically linked into the go-duckdb prebuilt binary — see
-// TestDuckDBTimezoneConversionUsesBundledICU), not by decay-style date_diff
-// arithmetic: occurred_at is a naive TIMESTAMP holding a UTC instant, so the
-// column is first anchored to UTC and then re-expressed in the requested
-// zone's wall-clock time before formatting the date.
+// function (statically linked into the go-duckdb prebuilt binary), not by
+// decay-style date_diff arithmetic: occurred_at is a naive TIMESTAMP holding a
+// UTC instant, so the column is anchored to UTC and then re-expressed in the
+// requested zone's wall-clock time before formatting the date. See
+// TestRelationshipTimelineBurstsChatByLocalDay for local-day grouping.
 func (e *DuckDBEngine) RelationshipTimeline(ctx context.Context, request RelationshipTimelineRequest) (*RelationshipTimelineResponse, error) {
 	if e.analyticsDir == "" {
 		return nil, &CacheUnavailableError{Readiness: CacheAbsent}
@@ -115,14 +116,22 @@ func (e *DuckDBEngine) RelationshipTimeline(ctx context.Context, request Relatio
 	// (buildIdentityFactConditions), so participant/domain filters become
 	// edge semi-joins — the aggregated participant list columns of the
 	// legacy view are never touched.
-	conditions, factArgs := buildIdentityFactConditions(explore, e.identityActivityPath())
-	args := make([]any, 0, len(factArgs)+4)
+	conditions, factArgs := buildIdentityFactConditions(explore)
+	owners, err := e.relationshipOwnerCanonicalIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	args := make([]any, 0, len(owners)+len(factArgs)+5)
+	args = append(args, request.CanonicalID)
+	for _, owner := range owners {
+		args = append(args, owner)
+	}
 	args = append(args, request.CanonicalID)
 	args = append(args, factArgs...)
 
 	timezone := request.Timezone
 	if timezone == "" {
-		timezone = "UTC"
+		timezone = relationshipScoringTimezone
 	}
 	args = append(args, timezone)
 	limit := request.Limit
@@ -133,7 +142,7 @@ func (e *DuckDBEngine) RelationshipTimeline(ctx context.Context, request Relatio
 
 	queryText := buildRelationshipTimelineSQL(
 		conditions,
-		e.identityActivityPath(),
+		len(owners)+1,
 		quoteIdentitySQLPath(e.parquetGlob()),
 		quoteIdentitySQLPath(e.parquetPath(datasetConversations)),
 	)
@@ -260,9 +269,7 @@ func validateRelationshipTimelineRequest(request RelationshipTimelineRequest) er
 // (MIME structure at sync time), not attachment_count: extraction can lag
 // or fail, leaving the flag true with a zero count, and the indicator must
 // match what the message list shows for the same message.
-func buildRelationshipTimelineSQL(conditions, activityGlob, messagesGlob, conversationsGlob string) string {
-	activityScan := `read_parquet('` + activityGlob + `',
-        hive_partitioning=true, union_by_name=true)`
+func buildRelationshipTimelineSQL(conditions string, canonicalCount int, messagesGlob, conversationsGlob string) string {
 	// The membership IN-subquery is a semi-join whose build side is the
 	// subject's bare message IDs (compact even for archive-scale clusters);
 	// the outer scan then folds per-message facts and owner presence into
@@ -280,11 +287,13 @@ WITH subject_facts AS (
         any_value(a.is_chat) AS is_chat,
         any_value(a.has_attachments) AS has_attachments,
         bool_or(a.is_owner AND a.is_direct) AS with_owner
-    FROM ` + activityScan + ` a
-    WHERE a.message_id IN (
+    FROM relationship_activity_expanded a
+    -- Outer rows only need the subject's message facts and owner rows for with_owner.
+    WHERE a.canonical_id IN (` + strings.TrimSuffix(strings.Repeat("?,", canonicalCount), ",") + `)
+      AND a.message_id IN (
         SELECT f.message_id
-        FROM ` + activityScan + ` f
-        WHERE f.canonical_id = ? AND (` + conditions + `)
+        FROM relationship_activity_expanded f
+        WHERE NOT f.unsent AND NOT f.email_invite AND f.canonical_id = ? AND (` + conditions + `)
     )
     GROUP BY a.message_id
 ), day_bucketed AS (

@@ -65,17 +65,19 @@ const (
 // Note: conversation scope for ListConversationMessages is passed as
 // an explicit parameter, not through this filter.
 type TextFilter struct {
-	SourceID      *int64
-	ContactPhone  string
-	ContactName   string
-	SourceType    string
-	Label         string
-	TimeRange     TimeRange
-	After         *time.Time
-	Before        *time.Time
-	Pagination    Pagination
-	SortField     TextSortField
-	SortDirection SortDirection
+	SourceID       *int64
+	ParticipantIDs []int64
+	SearchQuery    string
+	ContactPhone   string
+	ContactName    string
+	SourceType     string
+	Label          string
+	TimeRange      TimeRange
+	After          *time.Time
+	Before         *time.Time
+	Pagination     Pagination
+	SortField      TextSortField
+	SortDirection  SortDirection
 }
 
 // TextAggregateOptions configures a text aggregate query.
@@ -150,12 +152,13 @@ func IsTextMessageType(mt string) bool {
 	return slices.Contains(TextMessageTypes, mt)
 }
 
-// KnownMessageTypes enumerates every message_type value that msgvault's sync
-// and import paths write to the messages table. The search --message-type
-// flag validates against this set so a typo fails fast with the allowed
-// values instead of silently returning no results.
+// KnownMessageTypes enumerates every message_type value that msgvault's own
+// sync and import paths write to the messages table. Message imports add
+// caller-chosen types beyond this list. The search --message-type flag names
+// these as examples when it rejects a malformed type.
 var KnownMessageTypes = []string{
 	messageTypeEmail,
+	"google_chat",
 	messageTypeCalendar,
 	messageTypeMeetingTranscript,
 	messageTypeSMS,
@@ -166,16 +169,22 @@ var KnownMessageTypes = []string{
 	"teams",
 	"discord",
 	"fbmessenger",
+	"facebook_comments", "instagram_comments", "instagram_mentions", "facebook_messages", "instagram_messages",
 	"synctech_sms_call",
 	"google_voice_text",
 	"google_voice_call",
 	"google_voice_voicemail",
 	"beeper",
+	"chatwoot",
 	"slack",
-}
-
-// IsKnownMessageType reports whether mt is a message_type value that msgvault
-// can produce.
-func IsKnownMessageType(mt string) bool {
-	return slices.Contains(KnownMessageTypes, mt)
+	"inline",
+	"matrix",
+	"telegram",
+	"reddit_chat", "reddit_pm", "reddit_post", "reddit_comment",
+	"line",
+	"x_dm",
+	"tiktok_export",
+	"linkedin",
+	"feed_item",
+	"signal",
 }

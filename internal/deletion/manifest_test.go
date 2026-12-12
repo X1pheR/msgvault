@@ -250,6 +250,86 @@ func TestNewManifest(t *testing.T) {
 	assert.False(m.CreatedAt.IsZero(), "CreatedAt is zero")
 }
 
+func TestNewManifestForSourceRoundTrip(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+
+	path := filepath.Join(t.TempDir(), "source-bound.json")
+	wantSource := SourceReference{ID: 42, Type: "gmail", Identifier: "account@example.invalid"}
+	manifest := NewManifestForSource("source-bound", []string{"gm-1"}, wantSource)
+
+	require.NoError(manifest.Save(path))
+	loaded, err := LoadManifest(path)
+	require.NoError(err)
+	assert.Equal(2, loaded.Version)
+	require.NotNil(loaded.Source)
+	assert.Equal(wantSource, *loaded.Source)
+}
+
+func TestManifestVersionSourceContract(t *testing.T) {
+	validSource := &SourceReference{ID: 42, Type: "gmail", Identifier: "account@example.invalid"}
+	tests := []struct {
+		name     string
+		version  int
+		source   *SourceReference
+		wantPart string
+	}{
+		{name: "v1 with source", version: 1, source: validSource, wantPart: "version 1"},
+		{name: "v2 missing source", version: 2, wantPart: "complete source"},
+		{name: "v2 zero id", version: 2, source: &SourceReference{Type: "gmail", Identifier: "account@example.invalid"}, wantPart: "complete source"},
+		{name: "unsupported", version: 3, wantPart: "unsupported"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			manifest := NewManifest("invalid", []string{"gm-1"})
+			manifest.Version = tt.version
+			manifest.Source = tt.source
+			err := manifest.Save(filepath.Join(t.TempDir(), "manifest.json"))
+			require.Error(t, err)
+			assert.ErrorContains(t, err, tt.wantPart)
+		})
+	}
+}
+
+func TestLoadLiteralVersionOneManifest(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+
+	path := filepath.Join(t.TempDir(), "legacy.json")
+	require.NoError(os.WriteFile(path, []byte(`{
+		"version":1,"id":"legacy-batch","created_at":"2026-08-19T00:00:00Z",
+		"created_by":"cli","description":"legacy","filters":{"account":"legacy@example.invalid"},
+		"gmail_ids":["gm-1"],"status":"pending"
+	}`), 0o600))
+
+	manifest, err := LoadManifest(path)
+	require.NoError(err)
+	assert.Equal(1, manifest.Version)
+	assert.Nil(manifest.Source)
+}
+
+func TestClaimManifestWithDigestRejectsReplacement(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+
+	mgr := testManager(t)
+	manifest := NewManifestForSource("confirmed", []string{"gm-1"}, SourceReference{
+		ID: 42, Type: "gmail", Identifier: "account@example.invalid",
+	})
+	require.NoError(mgr.SaveManifest(manifest))
+	digest, err := manifest.Digest()
+	require.NoError(err)
+
+	replacement := *manifest
+	replacement.Filters.Account = "changed@example.invalid"
+	require.NoError(replacement.Save(filepath.Join(mgr.PendingDir(), manifest.ID+".json")))
+
+	_, err = mgr.ClaimManifestWithDigest(manifest.ID, MethodTrash, digest)
+	require.ErrorContains(err, "changed since confirmation")
+	assert.FileExists(filepath.Join(mgr.PendingDir(), manifest.ID+".json"))
+	assert.NoFileExists(filepath.Join(mgr.InProgressDir(), manifest.ID+".json"))
+}
+
 func TestManifest_SaveAndLoad(t *testing.T) {
 	tmpDir := t.TempDir()
 	path := filepath.Join(tmpDir, "test-manifest.json")
@@ -281,11 +361,6 @@ func TestManifest_Save_CreatesDirectories(t *testing.T) {
 	// Verify file exists
 	_, err := os.Stat(path)
 	assert.False(t, os.IsNotExist(err), "File was not created")
-}
-
-func TestLoadManifest_NotFound(t *testing.T) {
-	_, err := LoadManifest("/nonexistent/path/manifest.json")
-	assert.Error(t, err, "LoadManifest() should error for nonexistent file")
 }
 
 func TestLoadManifest_InvalidJSON(t *testing.T) {
@@ -631,38 +706,6 @@ func TestMethod_Values(t *testing.T) {
 	assert.Equal(t, MethodDelete, Method("delete"))
 }
 
-// TestStatusDirMap verifies that statusDirMap contains all persisted statuses
-// and maps them to the expected directory names.
-func TestStatusDirMap(t *testing.T) {
-	assert := assert.New(t)
-	// Verify all persistedStatuses have entries in statusDirMap
-	for _, status := range persistedStatuses {
-		dirName, ok := statusDirMap[status]
-		if !ok {
-			assert.Fail("missing from statusDirMap", "persistedStatus %q missing", status)
-			continue
-		}
-		assert.NotEmpty(dirName, "statusDirMap[%q] is empty", status)
-	}
-
-	// Verify expected mappings
-	expectedMappings := map[Status]string{
-		StatusPending:    "pending",
-		StatusInProgress: "in_progress",
-		StatusCompleted:  "completed",
-		StatusFailed:     "failed",
-		StatusCancelled:  "cancelled",
-	}
-	for status, wantDir := range expectedMappings {
-		gotDir, ok := statusDirMap[status]
-		if !ok {
-			assert.Fail("missing from statusDirMap", "statusDirMap missing entry for %q", status)
-			continue
-		}
-		assert.Equal(wantDir, gotDir, "statusDirMap[%q]", status)
-	}
-}
-
 // TestDirForStatus verifies that dirForStatus returns the correct path for each status.
 func TestDirForStatus(t *testing.T) {
 	mgr := testManager(t)
@@ -685,26 +728,6 @@ func TestDirForStatus(t *testing.T) {
 			assert.True(t, strings.HasSuffix(got, wantSuffix), "dirForStatus(%q) = %q, want suffix %q", tc.status, got, wantSuffix)
 		})
 	}
-}
-
-// TestPersistedStatusesComplete verifies that persistedStatuses includes all
-// statuses that should be persisted to disk.
-func TestPersistedStatusesComplete(t *testing.T) {
-	// All these statuses should be in persistedStatuses
-	requiredStatuses := []Status{
-		StatusPending,
-		StatusInProgress,
-		StatusCompleted,
-		StatusFailed,
-	}
-
-	for _, status := range requiredStatuses {
-		assert.Contains(t, persistedStatuses, status, "Status %q should be in persistedStatuses but is not", status)
-	}
-
-	// StatusCancelled MUST be in persistedStatuses; cancelled manifests
-	// are persisted on disk for audit (per spec § Manifest format).
-	assert.Contains(t, persistedStatuses, StatusCancelled, "StatusCancelled missing from persistedStatuses; cancelled manifests must persist on disk")
 }
 
 func TestManager_ListCancelled(t *testing.T) {
@@ -848,6 +871,34 @@ func TestManifestRawFilterRoundTrip(t *testing.T) {
 	assert.Nil(loadedOld.RawFilter, "absent field stays nil")
 }
 
+// TestManifestListIDsRoundTripAndOmitWhenEmpty verifies list IDs remain
+// durable deletion provenance without changing older manifests' JSON shape.
+func TestManifestListIDsRoundTripAndOmitWhenEmpty(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+
+	mgr, err := NewManager(t.TempDir())
+	require.NoError(err)
+	manifest := NewManifest("list filter", []string{"gm-1"})
+	manifest.Filters.ListIDs = []string{"<announce.example.test>"}
+	require.NoError(mgr.SaveManifest(manifest))
+
+	claimed, err := mgr.ClaimManifest(manifest.ID, MethodTrash)
+	require.NoError(err)
+	require.NotNil(claimed.Execution)
+	claimed.Execution.LastProcessedIndex = 1
+	require.NoError(mgr.WriteInProgressManifest(claimed, manifest.ID))
+
+	loaded, status, err := mgr.GetManifestWithStatus(manifest.ID)
+	require.NoError(err)
+	assert.Equal(StatusInProgress, status)
+	assert.Equal([]string{"<announce.example.test>"}, loaded.Filters.ListIDs)
+
+	data, err := json.Marshal(NewManifest("no list filter", []string{"gm-2"}))
+	require.NoError(err)
+	assert.NotContains(string(data), "list_ids")
+}
+
 func TestGetManifestWithStatus(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
@@ -975,6 +1026,7 @@ func setupInProgress(t *testing.T, mgr *Manager, desc string) *Manifest {
 	require.NoError(t, mgr.MoveManifest(m.ID, StatusPending, StatusInProgress), "MoveManifest")
 	m.Status = StatusInProgress
 	m.Execution = &Execution{StartedAt: time.Now(), Method: MethodTrash}
+	require.NoError(t, m.Save(filepath.Join(mgr.InProgressDir(), m.ID+".json")))
 	return m
 }
 
@@ -983,6 +1035,7 @@ func setupInProgress(t *testing.T, mgr *Manager, desc string) *Manifest {
 // This is the invariant a torn checkpoint write would violate.
 func assertSingleValidManifest(t *testing.T, mgr *Manager, id string) {
 	t.Helper()
+	require := require.New(t)
 	found := 0
 	for _, status := range persistedStatuses {
 		path := filepath.Join(mgr.dirForStatus(status), id+".json")
@@ -991,20 +1044,18 @@ func assertSingleValidManifest(t *testing.T, mgr *Manager, id string) {
 			continue
 		}
 		found++
-		require.Positive(t, info.Size(), "manifest %s in %s must not be empty", id, status)
+		require.Positive(info.Size(), "manifest %s in %s must not be empty", id, status)
 		loaded, err := LoadManifest(path)
-		require.NoError(t, err, "manifest %s in %s must be fully parseable", id, status)
-		require.Equal(t, id, loaded.ID, "parsed manifest %s in %s has wrong ID", id, status)
+		require.NoError(err, "manifest %s in %s must be fully parseable", id, status)
+		require.Equal(id, loaded.ID, "parsed manifest %s in %s has wrong ID", id, status)
 	}
-	require.Equal(t, 1, found, "manifest %s must exist in exactly one status directory", id)
+	require.Equal(1, found, "manifest %s must exist in exactly one status directory", id)
 }
 
 // TestManager_CheckpointCancelSerialize deterministically drives the
-// rename-vs-write critical section: an in-flight checkpoint holds the
-// per-manifest lock while a cancel attempts to run. The cancel must block until
-// the checkpoint's atomic write completes and the lock is released, after which
-// the whole valid record moves to cancelled/ — never a torn or empty file, and
-// never a resurrected in_progress file.
+// rename-vs-write critical section: a manifest write holds the per-manifest
+// lock while a cancel attempts to run. The cancel waits for the atomic write
+// and lock release, then moves the complete record to cancelled/.
 func TestManager_CheckpointCancelSerialize(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
@@ -1012,21 +1063,21 @@ func TestManager_CheckpointCancelSerialize(t *testing.T) {
 	m := setupInProgress(t, mgr, "serialize")
 	inProgressPath := filepath.Join(mgr.InProgressDir(), m.ID+".json")
 
-	// Simulate an in-flight checkpoint write by holding the per-manifest lock.
+	// Hold the per-manifest lock during a manifest write.
 	held, err := mgr.acquireManifestLock(m.ID)
 	require.NoError(err, "acquireManifestLock")
 
 	cancelDone := make(chan error, 1)
 	go func() { cancelDone <- mgr.CancelManifest(m.ID) }()
 
-	// The cancel rename must not proceed while the checkpoint holds the lock.
+	// The cancel rename waits while the writer holds the lock.
 	select {
 	case <-cancelDone:
-		require.FailNow("cancel ran while checkpoint held the lock")
-	case <-time.After(150 * time.Millisecond):
+		require.FailNow("cancel ran while the writer held the lock")
+	case <-time.After(150 * time.Millisecond): //nolint:kennlint // deadlinetest: absence check: the held manifest lock keeps cancel waiting
 	}
 
-	// Complete the checkpoint's atomic write, then release the lock.
+	// Complete the manifest's atomic write, then release the lock.
 	m.Execution.LastProcessedIndex = 5
 	require.NoError(writeManifestAtomic(m, inProgressPath), "writeManifestAtomic")
 	require.NoError(held.Unlock(), "Unlock")
@@ -1039,32 +1090,45 @@ func TestManager_CheckpointCancelSerialize(t *testing.T) {
 	loaded, err := LoadManifest(filepath.Join(mgr.dirForStatus(StatusCancelled), m.ID+".json"))
 	require.NoError(err, "cancelled manifest must be fully parseable")
 	assert.Equal(StatusCancelled, loaded.Status)
-	require.NotNil(loaded.Execution, "checkpoint content preserved")
-	assert.Equal(5, loaded.Execution.LastProcessedIndex, "checkpoint content preserved in cancelled record")
+	require.NotNil(loaded.Execution, "manifest content preserved")
+	assert.Equal(5, loaded.Execution.LastProcessedIndex, "manifest content preserved in cancelled record")
 	assertSingleValidManifest(t, mgr, m.ID)
 }
 
-// TestManager_WriteInProgressCheckpoint_Writes verifies the happy path: a
-// checkpoint on a live in_progress manifest publishes its content atomically.
-func TestManager_WriteInProgressCheckpoint_Writes(t *testing.T) {
+// TestManager_WriteInProgressCheckpoint_FoldsAroundTornTail verifies that loading
+// progress folds complete records before and after an incomplete journal record.
+func TestManager_WriteInProgressCheckpoint_FoldsAroundTornTail(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
 	mgr := testManager(t)
 	m := setupInProgress(t, mgr, "checkpoint happy")
 	m.Execution.LastProcessedIndex = 7
 
-	require.NoError(mgr.WriteInProgressCheckpoint(m, m.ID), "WriteInProgressCheckpoint")
+	require.NoError(mgr.WriteInProgressCheckpoint(m, m.ID, 0), "WriteInProgressCheckpoint")
 
 	loaded, err := LoadManifest(filepath.Join(mgr.InProgressDir(), m.ID+".json"))
 	require.NoError(err, "reload checkpoint")
 	require.NotNil(loaded.Execution)
 	assert.Equal(7, loaded.Execution.LastProcessedIndex)
-	// No stray temp files left in the status directory.
-	entries, err := os.ReadDir(mgr.InProgressDir())
-	require.NoError(err, "ReadDir")
-	for _, e := range entries {
-		assert.False(strings.HasSuffix(e.Name(), ".tmp"), "leftover temp file %s", e.Name())
-	}
+	// A crash can leave an incomplete final record without a newline.
+	path := filepath.Join(mgr.InProgressDir(), m.ID+".json")
+	f, err := os.OpenFile(journalPath(path), os.O_APPEND|os.O_WRONLY, 0)
+	require.NoError(err)
+	_, err = f.WriteString(`{"last_processed_index":`)
+	require.NoError(err)
+	require.NoError(f.Close())
+
+	loaded, err = LoadManifest(path)
+	require.NoError(err)
+	require.NotNil(loaded.Execution)
+	assert.Equal(7, loaded.Execution.LastProcessedIndex, "ignore the torn tail")
+
+	m.Execution.LastProcessedIndex = 8
+	require.NoError(mgr.WriteInProgressCheckpoint(m, m.ID, 0))
+	loaded, err = LoadManifest(path)
+	require.NoError(err)
+	require.NotNil(loaded.Execution)
+	assert.Equal(8, loaded.Execution.LastProcessedIndex, "read the record appended after the torn tail")
 }
 
 // TestManager_WriteInProgressCheckpoint_Cancelled verifies that a checkpoint on
@@ -1077,11 +1141,11 @@ func TestManager_WriteInProgressCheckpoint_Cancelled(t *testing.T) {
 	m := setupInProgress(t, mgr, "checkpoint cancelled")
 	require.NoError(mgr.CancelManifest(m.ID), "CancelManifest")
 
-	err := mgr.WriteInProgressCheckpoint(m, m.ID)
+	err := mgr.WriteInProgressCheckpoint(m, m.ID, 0)
 	require.ErrorIs(err, ErrManifestCancelled, "checkpoint after cancel")
 
-	_, statErr := os.Stat(filepath.Join(mgr.InProgressDir(), m.ID+".json"))
-	assert.True(os.IsNotExist(statErr), "in_progress must not be resurrected, got err=%v", statErr)
+	_, statErr := os.Stat(journalPath(filepath.Join(mgr.InProgressDir(), m.ID+".json")))
+	require.ErrorIs(statErr, os.ErrNotExist, "rejected checkpoint must leave no journal")
 	loaded, err := LoadManifest(filepath.Join(mgr.dirForStatus(StatusCancelled), m.ID+".json"))
 	require.NoError(err, "cancelled manifest parseable")
 	assert.Equal(StatusCancelled, loaded.Status)
@@ -1123,7 +1187,7 @@ func TestManager_CheckpointCancelStress(t *testing.T) {
 			defer wg.Done()
 			for i := range 20 {
 				cp.Execution.LastProcessedIndex = i
-				if err := mgr.WriteInProgressCheckpoint(&cp, id); err != nil {
+				if err := mgr.WriteInProgressCheckpoint(&cp, id, 0); err != nil {
 					// assert (not require) inside a goroutine: require's FailNow
 					// is illegal off the test's own goroutine.
 					assert.ErrorIs(t, err, ErrManifestCancelled, "checkpoint error")
@@ -1136,6 +1200,9 @@ func TestManager_CheckpointCancelStress(t *testing.T) {
 			assert.NoError(t, mgr.CancelManifest(id), "CancelManifest")
 		}()
 		wg.Wait()
+
+		_, err := os.Stat(journalPath(filepath.Join(mgr.InProgressDir(), id+".json")))
+		require.ErrorIs(t, err, os.ErrNotExist, "cancel must remove every checkpoint journal")
 
 		assertSingleValidManifest(t, mgr, id)
 	}

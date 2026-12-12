@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -12,29 +13,44 @@ var (
 	embedFullRebuild            bool
 	embedYes                    bool
 	embedBackstop               bool
+	embedAccounts               []string
+	embedCollections            []string
 	embeddingsRetireYes         bool
 	embeddingsRetireForceActive bool
 	embeddingsActivateForce     bool
 	embeddingsActivateYes       bool
 )
 
-const embeddingsCommandName = "embeddings"
+type managedEmbedOptions struct {
+	fullRebuild, yes, backstop, setupIfNeeded bool
+	accounts, collections                     []string
+	lookupEnv                                 func(string) (string, bool)
+	passContext                               func(context.Context) (context.Context, func())
+	yield                                     func() error
+}
+
+const (
+	embeddingsCommandName        = "embeddings"
+	embeddingsOptimizeWorkerName = "__optimize-worker"
+)
 
 var embeddingsCmd = &cobra.Command{
 	Use:   embeddingsCommandName,
-	Short: "Manage vector embeddings",
+	Short: "Manage message vector embeddings",
 }
 
 var embeddingsBuildCmd = newEmbeddingsBuildCmd("build")
 var embeddingsResumeCmd = &cobra.Command{
-	Use:   "resume",
+	Use:   cmdUseResume,
 	Short: "Resume or top up the current vector embedding generation",
 	Long: `Resume or top up the current vector embedding generation.
 If a matching generation is building, this embeds any messages still
 needing embedding for it and activates it when complete. Otherwise it
 embeds any messages still needing embedding for the active generation.
 Pass --backstop for a full-scan pass that ignores the per-generation
-watermark, catching any straggler messages the incremental scan skipped.`,
+watermark, catching any straggler messages the incremental scan skipped.
+Scheduled syncs can run during indexing.
+Configure daemon-wide SQL logging with [log] sql_trace or sql_slow_ms.`,
 	RunE: runEmbeddingsResume,
 }
 var embeddingsListCmd = &cobra.Command{
@@ -55,12 +71,18 @@ var embeddingsActivateCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE:  runEmbeddingsActivateCommand,
 }
+var embeddingsPruneCmd = &cobra.Command{
+	Use:   "prune",
+	Short: "Remove embeddings for hard-deleted messages",
+	Args:  cobra.NoArgs,
+	RunE:  runEmbeddingsPruneCommand,
+}
 var embedCmd = newEmbeddingsBuildCmd("build-embeddings")
 
 func newEmbeddingsBuildCmd(use string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   use,
-		Short: "Build or update the vector embedding index (incremental by default; --full-rebuild for a new generation)",
+		Short: "Build or update the message vector index",
 		Long: `Build or update the vector embedding index for hybrid search.
 Writes vectors to the co-located vectors.db. In the default incremental
 mode, the command embeds any messages still needing embedding for the
@@ -68,15 +90,27 @@ active generation. With --full-rebuild, it creates a new building
 generation, embeds the entire corpus, and (on a clean completion)
 atomically activates it.
 
-Requires [vector] to be enabled in config.toml and [vector.embeddings]
-to point at a running OpenAI-compatible endpoint.`,
+Requires [vector] to be enabled and [vector.embeddings] to configure an
+OpenAI-compatible endpoint or local_only = true for the shared local server.
+Scheduled syncs can run during indexing.
+Configure daemon-wide SQL logging with [log] sql_trace or sql_slow_ms.`,
 		RunE: runEmbeddingsBuild,
 	}
-	cmd.Flags().BoolVar(&embedFullRebuild, "full-rebuild", false, "Create a new generation and rebuild from scratch")
-	cmd.Flags().BoolVar(&embedYes, "yes", false, "Skip confirmation prompts")
-	cmd.Flags().BoolVar(&embedBackstop, "backstop", false,
-		"Full-scan pass that ignores the per-generation watermark, catching any straggler messages the incremental scan skipped (idempotent)")
+	registerEmbeddingBuildFlags(cmd, &embedFullRebuild, &embedYes, &embedBackstop, &embedAccounts, &embedCollections)
 	return cmd
+}
+
+func registerEmbeddingBuildFlags(cmd *cobra.Command, fullRebuild, yes, backstop *bool, accounts, collections *[]string) {
+	if fullRebuild != nil {
+		cmd.Flags().BoolVar(fullRebuild, "full-rebuild", false, "Create a new generation and rebuild from scratch")
+		cmd.Flags().BoolVar(yes, "yes", false, "Skip confirmation prompts")
+	}
+	cmd.Flags().BoolVar(backstop, "backstop", false,
+		"Full-scan pass that ignores the per-generation watermark, catching any straggler messages the incremental scan skipped (idempotent)")
+	cmd.Flags().StringArrayVar(accounts, "account", nil,
+		"Limit embedding to this account (repeatable); overrides [vector.embed.scope] accounts for this run")
+	cmd.Flags().StringArrayVar(collections, "collection", nil,
+		"Limit embedding to this collection's accounts (repeatable); overrides [vector.embed.scope] accounts for this run")
 }
 
 func runEmbeddingsBuild(cmd *cobra.Command, args []string) error {
@@ -87,13 +121,24 @@ func runEmbeddingsBuild(cmd *cobra.Command, args []string) error {
 }
 
 func runEmbeddingsBuildLocal(cmd *cobra.Command) error {
+	if err := validateEmbeddingBuildConfig(invocationFromCommand(cmd)); err != nil {
+		return err
+	}
+	return runEmbed(cmd)
+}
+
+func validateEmbeddingBuildConfig(state *invocation) error {
+	if state == nil || state.cfg == nil {
+		return errors.New("configuration is unavailable")
+	}
+	cfg := state.cfg
 	if !cfg.Vector.Enabled {
 		return errors.New("vector search not enabled; add [vector] enabled=true to config.toml first")
 	}
-	if cfg.Vector.Embeddings.Endpoint == "" || cfg.Vector.Embeddings.Model == "" {
+	if (!cfg.Vector.Embeddings.LocalOnly && cfg.Vector.Embeddings.Endpoint == "") || cfg.Vector.Embeddings.Model == "" {
 		return errors.New("[vector.embeddings] endpoint and model are required")
 	}
-	return runEmbed(cmd)
+	return nil
 }
 
 func runEmbeddingsBuildHTTP(cmd *cobra.Command, args []string) error {
@@ -105,15 +150,21 @@ func runEmbeddingsBuildHTTP(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("set --yes after confirmation: %w", err)
 		}
 	}
-	return runDaemonCLICommandHTTPFromCobraWithEnv(cmd, args, embeddingsForwardEnv())
+	return runDaemonCLICommandHTTPFromCobraWithEnv(cmd, args, embeddingsForwardEnv(invocationFromCommand(cmd)))
 }
 
 // embeddingsForwardEnv carries the caller's embedding API key into the
-// daemon-spawned subprocess, which otherwise sees only the daemon's
-// environment: a key exported in the user's shell would silently not apply.
-func embeddingsForwardEnv() map[string]string {
+// daemon's request-local credential lookup, which falls back to the daemon's
+// environment when the caller did not export the key.
+
+func embeddingsForwardEnv(state *invocation) map[string]string {
+	state = invocationState(context.Background(), state)
+	if state == nil || state.cfg == nil {
+		return nil
+	}
+	cfg := state.cfg
 	name := cfg.Vector.Embeddings.APIKeyEnv
-	if name == "" {
+	if cfg.Vector.Embeddings.LocalOnly || name == "" {
 		return nil
 	}
 	value := os.Getenv(name)
@@ -144,17 +195,20 @@ func runEmbeddingsListCommand(cmd *cobra.Command, args []string) error {
 
 func init() {
 	embedCmd.Deprecated = "use 'msgvault embeddings build' instead"
-	embeddingsResumeCmd.Flags().BoolVar(&embedBackstop, "backstop", false,
-		"Full-scan pass that ignores the per-generation watermark, catching any straggler messages the incremental scan skipped (idempotent)")
+	registerEmbeddingBuildFlags(embeddingsResumeCmd, nil, nil, &embedBackstop, &embedAccounts, &embedCollections)
 	embeddingsRetireCmd.Flags().BoolVar(&embeddingsRetireYes, "yes", false, "Skip confirmation prompt")
 	embeddingsRetireCmd.Flags().BoolVar(&embeddingsRetireForceActive, "force-active", false, "Allow retiring the active generation")
 	embeddingsActivateCmd.Flags().BoolVar(&embeddingsActivateYes, "yes", false, "Skip confirmation prompt")
-	embeddingsActivateCmd.Flags().BoolVar(&embeddingsActivateForce, "force", false, "Allow activation while messages still need embedding, or with a fingerprint mismatch")
+	embeddingsActivateCmd.Flags().BoolVar(&embeddingsActivateForce, "force", false, "Allow activation despite incomplete message or person coverage, or a fingerprint mismatch")
 	embeddingsCmd.AddCommand(embeddingsBuildCmd)
 	embeddingsCmd.AddCommand(embeddingsResumeCmd)
 	embeddingsCmd.AddCommand(embeddingsListCmd)
 	embeddingsCmd.AddCommand(embeddingsRetireCmd)
 	embeddingsCmd.AddCommand(embeddingsActivateCmd)
+	embeddingsCmd.AddCommand(embeddingsPruneCmd)
+	embeddingsOptimizeCmd.Flags().Bool("drop", false, "Remove the accelerator while keeping exact vectors")
+	embeddingsCmd.AddCommand(embeddingsOptimizeCmd)
+	embeddingsCmd.AddCommand(embeddingsOptimizeWorkerCmd)
 	rootCmd.AddCommand(embeddingsCmd)
 	rootCmd.AddCommand(embedCmd)
 }

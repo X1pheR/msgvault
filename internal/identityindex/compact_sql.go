@@ -2,7 +2,9 @@ package identityindex
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -10,16 +12,22 @@ const (
 	directoryBuildRelation = "relationship_build_directory"
 )
 
-func buildRelationshipPeopleSQL() string {
+func buildMeetingPeopleCTE(groups string) string {
 	return `
 WITH logical_people AS (
-	SELECT entry_key, source_id, source_type, occurred_at, attachment_count,
-	       canonical_id
-	FROM ` + logicalBuildRelation + `
-	WHERE relation_kind = 1
-), people_totals AS (
+	SELECT l.entry_key, l.source_id, l.source_type, l.occurred_at, l.message_type, l.attachment_count,
+	       l.canonical_id, l.anchor_message_id, coalesce(g.group_id, l.anchor_message_id) AS meeting_group
+	FROM ` + logicalBuildRelation + ` l
+	LEFT JOIN ` + groups + ` g ON g.message_id = l.anchor_message_id
+	WHERE l.relation_kind = 1
+)`
+}
+
+func buildRelationshipPeopleSQL(effectiveAt time.Time, groups string) string {
+	return buildMeetingPeopleCTE(groups) + `, people_totals AS (
 	SELECT canonical_id,
 	       count(*)::BIGINT AS activity_count,
+	       count(DISTINCT meeting_group) FILTER (WHERE message_type = 'meeting_transcript')::BIGINT AS meeting_count,
 	       coalesce(sum(attachment_count), 0)::BIGINT AS file_count,
 	       min(occurred_at)::TIMESTAMP AS first_at,
 	       max(occurred_at)::TIMESTAMP AS last_at
@@ -28,6 +36,7 @@ WITH logical_people AS (
 ), source_rows AS (
 	SELECT canonical_id, source_id, source_type,
 	       count(*)::BIGINT AS activity_count,
+	       coalesce(list(DISTINCT meeting_group ORDER BY meeting_group) FILTER (WHERE message_type = 'meeting_transcript'), []::BIGINT[]) AS meeting_groups,
 	       coalesce(sum(attachment_count), 0)::BIGINT AS file_count,
 	       min(occurred_at)::TIMESTAMP AS first_at,
 	       max(occurred_at)::TIMESTAMP AS last_at
@@ -50,6 +59,7 @@ WITH logical_people AS (
 		       source_id := source_id,
 		       source_type := source_type,
 		       activity_count := activity_count,
+		       meeting_groups := meeting_groups,
 		       file_count := file_count,
 		       first_at := first_at,
 		       last_at := last_at
@@ -57,13 +67,36 @@ WITH logical_people AS (
 	FROM source_rows
 	GROUP BY canonical_id
 )
+` + relationshipTemperatureCTEs(effectiveAt) + `
 SELECT d.canonical_id, d.display_label, d.partial_label, d.member_ids,
-       d.search_values, d.is_owner, t.activity_count, t.file_count,
-       t.first_at, t.last_at, c.source_counts, r.source_rollups
+	   d.search_values, d.search_primitives, d.is_owner,
+	   t.activity_count, t.meeting_count, t.file_count,
+       t.first_at, t.last_at, c.source_counts, r.source_rollups,
+	   coalesce(cr.temperature, 0)::INTEGER AS current_temperature,
+	   coalesce(cr.score_rank, 0)::BIGINT AS current_temperature_rank,
+	   coalesce(cr.population, 0)::BIGINT AS current_temperature_population,
+	   coalesce(cr.raw_score, 0)::DOUBLE AS current_raw_score,
+	   coalesce(cr.sent_signal, 0)::DOUBLE AS current_sent_signal,
+	   coalesce(cr.received_volume, 0)::DOUBLE AS current_received_volume,
+	   coalesce(cr.meeting_signal, 0)::DOUBLE AS current_meeting_signal,
+	   coalesce(cr.modalities, 0)::INTEGER AS current_modalities,
+	   DATE '` + effectiveAt.UTC().Format(time.DateOnly) + `' AS temperature_effective_date,
+	   TIMESTAMP '` + effectiveAt.UTC().Format("2006-01-02 15:04:05.999999999") + `' AS temperature_effective_at,
+	   ` + strconv.Itoa(RelationshipScoreVersion) + `::INTEGER AS temperature_score_version,
+	   coalesce(ar.annual_temperatures, []::STRUCT(
+	       year INTEGER, temperature INTEGER, rank BIGINT, population BIGINT,
+	       raw_score DOUBLE, sent_signal DOUBLE, received_volume DOUBLE,
+	       meeting_signal DOUBLE, modalities INTEGER
+	   )[]) AS annual_temperatures,
+	   coalesce(pk.peak_temperature, 0)::INTEGER AS peak_temperature,
+	   coalesce(pk.peak_year, 0)::INTEGER AS peak_year
 FROM ` + directoryBuildRelation + ` d
 JOIN people_totals t USING (canonical_id)
 JOIN source_counts c USING (canonical_id)
 JOIN source_rollups r USING (canonical_id)
+LEFT JOIN current_ranked cr USING (canonical_id)
+LEFT JOIN annual_rollups ar USING (canonical_id)
+LEFT JOIN peaks pk USING (canonical_id)
 ORDER BY d.canonical_id`
 }
 
@@ -109,13 +142,28 @@ LEFT JOIN domain_people p USING (domain)
 ORDER BY t.domain`
 }
 
-func buildRelationshipDailySQL() string {
+// MeetingCopyRank selects a transcript within each person's meeting group.
+func MeetingCopyRank(person, message, messageType, occurredAt string) string {
+	return `row_number() OVER (PARTITION BY ` + person + `, coalesce(g.group_id, ` + message + `) ORDER BY (` + messageType + ` <> 'meeting_transcript'), ` + occurredAt + `, ` + message + `)`
+}
+
+func buildRelationshipDailySQL(groups string) string {
 	return fmt.Sprintf(`
-WITH logical_people AS (
-	SELECT entry_key, occurred_at, entry_kind, is_from_me, canonical_id,
-	       is_author, is_owner, with_owner
-	FROM `+logicalBuildRelation+`
-	WHERE relation_kind = 1
+WITH meeting_owners AS (
+	SELECT coalesce(g.group_id, l.anchor_message_id) AS meeting_group
+	FROM `+logicalBuildRelation+` l
+	LEFT JOIN `+groups+` g ON g.message_id = l.anchor_message_id
+	WHERE l.relation_kind = 1 AND l.message_type = 'meeting_transcript' AND l.with_owner
+	GROUP BY meeting_group
+), logical_people AS (
+	SELECT l.*, `+MeetingCopyRank("l.canonical_id", "l.anchor_message_id", "l.message_type", "l.occurred_at")+` AS meeting_rank
+	FROM `+logicalBuildRelation+` l
+	LEFT JOIN `+groups+` g ON g.message_id = l.anchor_message_id
+	WHERE l.relation_kind = 1 AND NOT l.is_owner
+	  AND (l.entry_kind NOT IN ('event','meeting')
+	      OR (l.message_type = 'meeting_transcript'
+	          AND EXISTS (SELECT 1 FROM meeting_owners o WHERE o.meeting_group = coalesce(g.group_id, l.anchor_message_id)))
+	      OR (l.message_type <> 'meeting_transcript' AND l.with_owner))
 ), interactions AS (
 	SELECT p.*,
 	       CASE WHEN p.is_from_me
@@ -125,17 +173,16 @@ WITH logical_people AS (
 	                 AND (p.entry_kind = 'conversation'
 	                      OR (p.entry_kind IN ('email','item') AND p.is_author))
 	            THEN 1::BIGINT ELSE 0::BIGINT END AS received_units,
-	       CASE WHEN p.entry_kind IN ('event','meeting') AND p.with_owner
+	       CASE WHEN p.entry_kind IN ('event','meeting') AND p.meeting_rank = 1
 	            THEN 1::BIGINT ELSE 0::BIGINT END AS meeting_units,
 	       CASE
-	           WHEN p.entry_kind IN ('event','meeting') AND p.with_owner THEN %d::UTINYINT
+	           WHEN p.entry_kind IN ('event','meeting') AND p.meeting_rank = 1 THEN %d::UTINYINT
 	           WHEN p.entry_kind = 'conversation' THEN %d::UTINYINT
 	           WHEN p.entry_kind IN ('email','item') THEN %d::UTINYINT
 	           ELSE 0::UTINYINT
 	       END AS modality_mask
 	FROM logical_people p
-	WHERE NOT p.is_owner
-	  AND NOT (p.entry_kind IN ('event','meeting') AND NOT p.with_owner)
+	WHERE p.entry_kind NOT IN ('event','meeting') OR p.meeting_rank = 1
 )
 SELECT canonical_id,
        occurred_at::DATE AS event_date,
@@ -154,7 +201,8 @@ ORDER BY canonical_id, event_date`,
 }
 
 func activityRelation(path string, hivePartitioning bool) string {
-	if strings.HasPrefix(strings.TrimSpace(path), "read_parquet(") {
+	trimmed := strings.TrimSpace(path)
+	if strings.HasPrefix(trimmed, "read_parquet(") || strings.HasPrefix(trimmed, "(") {
 		return path
 	}
 	options := ""
@@ -168,7 +216,7 @@ func buildDirectorySQL(path func(string) string) string {
 	return fmt.Sprintf(`
 WITH canon AS (
 	SELECT p.id::BIGINT AS participant_id,
-	       coalesce(c.canonical_id, p.id)::BIGINT AS canonical_id,
+	       coalesce(try_cast(c.canonical_id AS BIGINT), p.id::BIGINT) AS canonical_id,
 	       trim(coalesce(p.display_name, ''))::VARCHAR AS display_name,
 	       trim(coalesce(p.phone_number, ''))::VARCHAR AS phone_number,
 	       trim(coalesce(p.email_address, ''))::VARCHAR AS email_address
@@ -189,6 +237,18 @@ WITH canon AS (
 		WHERE display_name != ''
 	)
 	WHERE position = 1
+), person_display_names AS (
+	SELECT c.canonical_id, c.participant_id, pn.person_id,
+	       NULLIF(trim(pn.display_name), '') AS display_name
+	FROM canon c
+	JOIN read_parquet('%s') pn ON pn.participant_id = c.participant_id
+	WHERE trim(coalesce(pn.display_name, '')) != ''
+), person_named AS (
+	SELECT canonical_id, display_name FROM (
+		SELECT canonical_id, display_name,
+		       row_number() OVER (PARTITION BY canonical_id ORDER BY person_id, participant_id) AS position
+		FROM person_display_names
+	) WHERE position = 1
 ), fallback_candidates AS (
 	-- The identifier fallback matches the legacy label policy: only the
 	-- canonical participant's own phone, email, and identifiers are
@@ -242,9 +302,60 @@ WITH canon AS (
 	FROM canon c
 	JOIN read_parquet('%s') pi ON pi.participant_id = c.participant_id
 	WHERE trim(coalesce(pi.display_value, '')) != ''
+	UNION
+	SELECT canonical_id, lower(display_name) FROM person_display_names
 ), searches AS (
 	SELECT canonical_id, list(value ORDER BY value) AS search_values
 	FROM raw_searches
+	GROUP BY canonical_id
+), raw_primitives AS (
+	SELECT canonical_id, participant_id, 'name'::VARCHAR AS kind,
+	       lower(display_name)::VARCHAR AS match_value,
+	       display_name::VARCHAR AS display_value,
+	       'observed'::VARCHAR AS source
+	FROM canon WHERE display_name != ''
+	UNION ALL
+	SELECT canonical_id, participant_id, 'email', lower(email_address),
+	       email_address, 'observed'
+	FROM canon WHERE email_address != ''
+	UNION ALL
+	SELECT canonical_id, participant_id, 'phone', lower(phone_number),
+	       phone_number, 'observed'
+	FROM canon WHERE phone_number != ''
+	UNION ALL
+	SELECT c.canonical_id, c.participant_id,
+	       CASE lower(trim(pi.identifier_type))
+	           WHEN 'email' THEN 'email'
+	           WHEN 'phone' THEN 'phone'
+	           WHEN 'impp' THEN 'impp'
+	           ELSE 'username'
+	       END::VARCHAR AS kind,
+	       lower(trim(pi.identifier_value))::VARCHAR AS match_value,
+	       coalesce(nullif(trim(pi.display_value), ''),
+	                trim(pi.identifier_value))::VARCHAR AS display_value,
+	       coalesce(nullif(lower(trim(pi.identifier_type)), ''),
+	                'observed')::VARCHAR AS source
+	FROM canon c
+	JOIN read_parquet('%s') pi ON pi.participant_id = c.participant_id
+	WHERE trim(coalesce(pi.identifier_value, '')) != ''
+	UNION ALL
+	SELECT canonical_id, participant_id, 'name', lower(display_name), display_name, 'person'
+	FROM person_display_names
+), primitives AS (
+	SELECT canonical_id,
+	       list(struct_pack(
+	           kind := kind,
+	           match_value := match_value,
+	           display_value := display_value,
+	           source := source,
+	           participant_id := participant_id
+	       ) ORDER BY participant_id,
+	                  CASE kind WHEN 'name' THEN 0 WHEN 'email' THEN 1
+	                            WHEN 'phone' THEN 2 WHEN 'impp' THEN 3 ELSE 4 END,
+	                  CASE WHEN source = 'observed' THEN 0 ELSE 1 END,
+	                  match_value, source, display_value) AS search_primitives
+	FROM (SELECT DISTINCT canonical_id, participant_id, kind, match_value,
+	             display_value, source FROM raw_primitives)
 	GROUP BY canonical_id
 ), owners AS (
 	SELECT DISTINCT c.canonical_id
@@ -252,20 +363,27 @@ WITH canon AS (
 	JOIN read_parquet('%s') o ON o.participant_id = c.participant_id
 )
 SELECT m.canonical_id,
-       coalesce(n.display_name, f.display_label,
+       coalesce(pnm.display_name, n.display_name, f.display_label,
                 'Unknown person #' || m.canonical_id)::VARCHAR AS display_label,
-       (n.display_name IS NULL) AS partial_label,
+       (pnm.display_name IS NULL AND n.display_name IS NULL) AS partial_label,
        m.member_ids,
        coalesce(s.search_values, []::VARCHAR[]) AS search_values,
+       coalesce(p.search_primitives, []::STRUCT(
+	       kind VARCHAR, match_value VARCHAR, display_value VARCHAR,
+	       source VARCHAR, participant_id BIGINT)[]) AS search_primitives,
        (o.canonical_id IS NOT NULL) AS is_owner
 FROM members m
 LEFT JOIN named n USING (canonical_id)
+LEFT JOIN person_named pnm USING (canonical_id)
 LEFT JOIN fallback f USING (canonical_id)
 LEFT JOIN searches s USING (canonical_id)
+LEFT JOIN primitives p USING (canonical_id)
 LEFT JOIN owners o USING (canonical_id)
 ORDER BY m.canonical_id`,
 		quoteSQLString(path("participants")),
 		quoteSQLString(path("participant_clusters")),
+		quoteSQLString(path("person_display_names")),
+		quoteSQLString(path("participant_identifiers")),
 		quoteSQLString(path("participant_identifiers")),
 		quoteSQLString(path("participant_identifiers")),
 		quoteSQLString(path("participant_identifiers")),

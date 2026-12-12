@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -558,6 +559,30 @@ func TestViewFitsTerminalHeightWithBadData(t *testing.T) {
 	}
 }
 
+func TestListIDRenderingSanitizesTerminalControls(t *testing.T) {
+	assert := assert.New(t)
+	rawListID := "<a\x1b[2J@b.test>\nX\u009b"
+	wantListID := "<a@b.test> X"
+
+	model := NewBuilder().
+		WithRows(query.AggregateRow{Key: rawListID, Count: 1}).
+		WithViewType(query.ViewLists).
+		Build()
+
+	table := model.aggregateTableView()
+	assert.NotContains(table, "\x1b[2J")
+	assert.NotContains(table, "\u009b")
+	assert.Contains(stripANSI(table), wantListID)
+	assert.Equal(rawListID, model.rows[0].Key, "rendering must preserve the raw drill key")
+
+	model.level = levelDrillDown
+	model.drillViewType = query.ViewLists
+	model.drillFilter = query.MessageFilter{ListID: rawListID}
+	breadcrumb := model.buildBreadcrumb()
+	assert.Equal("LI: "+wantListID+" (by List ID)", breadcrumb)
+	assert.Equal(rawListID, model.drillFilter.ListID, "breadcrumb rendering must preserve the raw filter")
+}
+
 // TestViewFitsVariousTerminalSizes tests that View fits for common terminal sizes.
 func TestViewFitsVariousTerminalSizes(t *testing.T) {
 	sizes := []struct {
@@ -702,34 +727,19 @@ func TestFooterShowsLoadedCountWhenNoTotalUnique(t *testing.T) {
 	assert.Contains(t, footer, "1/2", "Footer when TotalUnique is not set")
 }
 
-// TestViewTypePrefixFallback verifies viewTypePrefix handles all ViewType values.
-func TestViewTypePrefixFallback(t *testing.T) {
-	// Test known view types return expected prefixes
-	tests := []struct {
-		vt       query.ViewType
-		expected string
-	}{
-		{query.ViewSenders, "S"},
-		{query.ViewRecipients, "R"},
-		{query.ViewRecipientNames, "RN"},
-		{query.ViewDomains, "D"},
-		{query.ViewLabels, "L"},
-		{query.ViewTime, "T"},
-	}
+// TestListsViewRendersDistinctHeaderAndBreadcrumb verifies that mailing-list
+// aggregation cannot be confused with Gmail Labels in the visible UI.
+func TestListsViewRendersDistinctHeaderAndBreadcrumb(t *testing.T) {
+	model := NewBuilder().
+		WithRows(query.AggregateRow{Key: "<announce.example.test>", Count: 1}).
+		WithSize(100, 20).
+		WithViewType(query.ViewLists).
+		Build()
 
-	for _, tc := range tests {
-		got := viewTypePrefix(tc.vt)
-		assert.Equal(t, tc.expected, got, "viewTypePrefix(%v)", tc.vt)
-	}
+	view := stripANSI(model.renderView())
 
-	// Test unknown view type - should return first char of String()
-	// Note: ViewType(999).String() returns "ViewType(999)" so we get "V"
-	// The "?" fallback in viewTypePrefix is defensive code for the edge case
-	// where String() returns empty, which doesn't happen with Go's stringer.
-	unknown := query.ViewType(999)
-	got := viewTypePrefix(unknown)
-	expectedFirstChar := string(unknown.String()[0]) // "V" from "ViewType(999)"
-	assert.Equal(t, expectedFirstChar, got, "viewTypePrefix(%v) first char of String()", unknown)
+	assert.Contains(t, view, "List ID")
+	assert.Equal(t, "LI", viewTypePrefix(query.ViewLists))
 }
 
 // TestDetailNavigationPrevNext verifies left/right arrow navigation in message detail view.
@@ -797,6 +807,44 @@ func TestLayoutFitsTerminalHeight(t *testing.T) {
 			assert.LessOrEqual(blankCount, 1, "found trailing blank lines")
 		})
 	}
+}
+
+func TestBuildDetailLinesBodyAlternatives(t *testing.T) {
+	tests := []struct {
+		name string
+		text string
+		html string
+		want string
+	}{
+		{"HTML without stored plain text", "", "<p>Delivery &amp; pickup</p>", "Delivery & pickup"},
+		{"empty", "", "", "(No text content)"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert := assert.New(t)
+			require := require.New(t)
+			model := NewBuilder().WithSize(80, 24).Build()
+			model.messageDetail = &query.MessageDetail{BodyText: tt.text, BodyHTML: tt.html}
+
+			lines := model.buildDetailLines()
+			require.NotEmpty(lines)
+			assert.Equal(tt.want, lines[len(lines)-1])
+		})
+	}
+}
+
+func TestBuildDetailLinesSanitizesMultilineBody(t *testing.T) {
+	assert := assert.New(t)
+	model := NewBuilder().WithSize(80, 24).Build()
+	model.messageDetail = &query.MessageDetail{
+		BodyText: "first line\n\x1b]52;c;evil\x07second line\u009b",
+	}
+
+	output := strings.Join(model.buildDetailLines(), "\n")
+	assert.Contains(output, "first line\nsecond line")
+	assert.NotContains(output, "\x1b")
+	assert.NotContains(output, "\x07")
+	assert.NotContains(output, "\u009b")
 }
 
 // TestScrollClampingAfterResize verifies detailScroll is clamped when max changes.
@@ -871,6 +919,10 @@ func TestExportAttachmentsModal(t *testing.T) {
 	// Should have all attachments selected by default
 	assert.Len(m.exportSelection, 2)
 	assert.True(m.exportSelection[0] && m.exportSelection[1], "expected all attachments to be selected by default")
+	modal := stripANSI(m.renderExportAttachmentsModal())
+	assert.Contains(modal, "[d] Download")
+	assert.Contains(modal, "[o] Open")
+	assert.Contains(modal, "[Enter] Export zip")
 
 	// Test navigation - move cursor down
 	m, _ = applyModalKey(t, m, key('j'))
@@ -911,6 +963,25 @@ func TestExportAttachmentsNoAttachments(t *testing.T) {
 	assert.Equal(t, "No attachments to export", m.flashMessage)
 }
 
+func TestAttachmentActionResultOpensResultModal(t *testing.T) {
+	assert := assert.New(t)
+	model := NewBuilder().WithLevel(levelMessageDetail).Build()
+	model.loading = true
+
+	m := sendMsg(t, model, ExportResultMsg{
+		Title:  "Download Complete",
+		Result: "Saved to /tmp/invoice.pdf",
+	})
+
+	assert.Equal(modalExportResult, m.modal)
+	assert.Equal("Download Complete", m.modalResultTitle)
+	assert.Equal("Saved to /tmp/invoice.pdf", m.modalResult)
+	assert.False(m.loading)
+	view := stripANSI(m.renderExportResultModal())
+	assert.Contains(view, "Download Complete")
+	assert.Contains(view, "/tmp/invoice.pdf")
+}
+
 // TestRenderExportAttachmentsModalEdgeCases tests the export modal renderer
 // handles edge cases gracefully (nil detail, empty attachments).
 func TestRenderExportAttachmentsModalEdgeCases(t *testing.T) {
@@ -924,7 +995,7 @@ func TestRenderExportAttachmentsModalEdgeCases(t *testing.T) {
 		content := model.renderExportAttachmentsModal()
 
 		assert.NotEmpty(t, content, "expected non-empty modal content when messageDetail is nil")
-		assert.Contains(t, content, "Export Attachments", "expected modal title in content")
+		assert.Contains(t, content, "Attachments", "expected modal title in content")
 		assert.Contains(t, content, "No attachments")
 	})
 
@@ -942,7 +1013,7 @@ func TestRenderExportAttachmentsModalEdgeCases(t *testing.T) {
 		content := model.renderExportAttachmentsModal()
 
 		assert.NotEmpty(t, content, "expected non-empty modal content when attachments is empty")
-		assert.Contains(t, content, "Export Attachments", "expected modal title in content")
+		assert.Contains(t, content, "Attachments", "expected modal title in content")
 		assert.Contains(t, content, "No attachments")
 	})
 
@@ -1004,6 +1075,31 @@ func TestHeaderUpdateNoticeNarrowTerminal(t *testing.T) {
 	assert.LessOrEqual(t, lineWidth, 40, "header line 1 width exceeds narrow terminal width")
 }
 
+// TestHeaderUpdateNoticeNamesUpgradeCommand verifies the notice names the
+// command that upgrades this build: brew for Homebrew, msgvault otherwise.
+func TestHeaderUpdateNoticeNamesUpgradeCommand(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		distribution string
+		want         string
+		notWant      string
+	}{
+		{name: "self-updating build", want: "update: v2.0.0 — msgvault update", notWant: "brew"},
+		{name: "official download", distribution: "kenn", want: "update: v2.0.0 — msgvault update", notWant: "brew"},
+		{name: "homebrew build", distribution: "homebrew", want: "update: v2.0.0 — brew upgrade msgvault", notWant: "msgvault update"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := NewBuilder().WithSize(140, 24).WithDistribution(tc.distribution).Build()
+			updated, _ := model.Update(updateCheckMsg{version: "v2.0.0"})
+
+			title := stripANSI(asModel(t, updated).buildTitleBar())
+
+			assert.Contains(t, title, tc.want)
+			assert.NotContains(t, title, tc.notWant)
+		})
+	}
+}
+
 // TestAnalyticsNoticeShownWhileLoading verifies the info line explains slow
 // first loads when the daemon reported no analytics cache, and disappears
 // once data arrives.
@@ -1018,4 +1114,26 @@ func TestAnalyticsNoticeShownWhileLoading(t *testing.T) {
 	model.loading = false
 	assert.NotContains(t, model.View().Content, "Analytics cache not built",
 		"notice should disappear once loading completes")
+}
+
+func TestEmptyArchiveSourceSetup(t *testing.T) {
+	tests := []struct {
+		name    string
+		message accountsLoadedMsg
+		want    string
+	}{
+		{name: "no sources", want: "No mail yet. Run `msgvault setup` to see how to add a source."},
+		{name: "existing source", message: accountsLoadedMsg{accounts: []query.AccountInfo{{ID: 1, SourceType: "gmail", Identifier: "archive@example.com"}}}, want: "No data"},
+		{name: "failed source read", message: accountsLoadedMsg{err: errors.New("source read failed")}, want: "No data"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			model := NewBuilder().WithSize(100, 30).Build()
+			model.loading = false
+			assert.Contains(t, stripANSI(model.aggregateTableView()), "No data")
+			updated, _ := model.Update(tt.message)
+			model = asModel(t, updated)
+			assert.Contains(t, stripANSI(model.aggregateTableView()), tt.want)
+		})
+	}
 }

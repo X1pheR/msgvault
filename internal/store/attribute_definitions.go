@@ -3,7 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"regexp"
@@ -12,6 +12,10 @@ import (
 	"time"
 
 	"go.kenn.io/msgvault/internal/jsonexact"
+	// The store's only dependency on the vCard package (here and in the
+	// resource envelope files). The edge must stay one-directional: vcard
+	// never imports store.
+	"go.kenn.io/msgvault/internal/vcard"
 )
 
 var (
@@ -109,7 +113,7 @@ var attributeFieldTypes = map[AttributeFieldType]bool{
 	AttributeFieldPhone: true, AttributeFieldJSON: true,
 }
 
-var attributeRecordTargets = map[string]bool{"person": true}
+var attributeRecordTargets = map[string]bool{string(AttributeObjectPerson): true}
 
 var attributeSlugPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 
@@ -125,7 +129,7 @@ type AttributeChoice struct {
 type AttributeOptions struct {
 	Choices   []AttributeChoice `json:"choices,omitempty"`
 	Unit      string            `json:"unit,omitempty"`
-	MaxLength int               `json:"max_length,omitempty"`
+	MaxLength int               `json:"max_length,omitzero"`
 }
 
 // ChoiceValues returns option values in declaration order.
@@ -147,10 +151,10 @@ type AttributeDefinition struct {
 	ObjectType    AttributeObjectType  `json:"object_type"`
 	Slug          string               `json:"slug"`
 	Label         string               `json:"label"`
-	Description   *string              `json:"description,omitempty"`
+	Description   *string              `json:"description,omitzero" nullable:"false"`
 	ValueType     AttributeValueType   `json:"value_type"`
 	FieldType     AttributeFieldType   `json:"field_type"`
-	RecordTarget  *string              `json:"record_target,omitempty"`
+	RecordTarget  *string              `json:"record_target,omitzero" nullable:"false"`
 	Cardinality   AttributeCardinality `json:"cardinality"`
 	DisplayOrder  int64                `json:"display_order"`
 	IsRequired    bool                 `json:"is_required"`
@@ -159,12 +163,13 @@ type AttributeDefinition struct {
 	UIEditable    bool                 `json:"ui_editable"`
 	APIMutable    bool                 `json:"api_mutable"`
 	IsSearchable  bool                 `json:"is_searchable"`
+	IsSensitive   bool                 `json:"is_sensitive"`
 	IsAudited     bool                 `json:"is_audited"`
 	IsDeletable   bool                 `json:"is_deletable"`
 	HistoryExempt bool                 `json:"history_exempt"`
-	DerivedSource *string              `json:"derived_source,omitempty"`
-	Options       *AttributeOptions    `json:"options,omitempty"`
-	VCardProperty *string              `json:"vcard_property,omitempty"`
+	DerivedSource *string              `json:"derived_source,omitzero" nullable:"false"`
+	Options       *AttributeOptions    `json:"options,omitzero" nullable:"false"`
+	VCardProperty *string              `json:"vcard_property,omitzero" nullable:"false"`
 	IsActive      bool                 `json:"is_active"`
 	Revision      int64                `json:"revision"`
 	CreatedAt     time.Time            `json:"created_at"`
@@ -189,6 +194,7 @@ type AttributeDefinitionInput struct {
 	UIEditable    bool
 	APIMutable    bool
 	IsSearchable  bool
+	IsSensitive   bool
 	IsAudited     bool
 	IsDeletable   bool
 	HistoryExempt bool
@@ -202,6 +208,7 @@ type AttributeDefinitionUpdate struct {
 	Label        *string
 	Description  **string
 	DisplayOrder *int64
+	IsSensitive  *bool
 	IsActive     *bool
 }
 
@@ -221,6 +228,48 @@ func ValidateAttributeSlug(slug string) error {
 	return nil
 }
 
+func deriveAttributeSlug(label string) string {
+	var b strings.Builder
+	separator := false
+	for _, r := range strings.ToLower(strings.TrimSpace(label)) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			if separator && b.Len() > 0 {
+				b.WriteByte('_')
+			}
+			separator = false
+			b.WriteRune(r)
+		default:
+			separator = b.Len() > 0
+		}
+	}
+	base := strings.Trim(b.String(), "_")
+	if base == "" {
+		base = "field"
+	}
+	if base[0] < 'a' || base[0] > 'z' {
+		base = "field_" + base
+	}
+	return base[:min(len(base), 63)]
+}
+
+func derivedAttributeSlugCandidate(base string, attempt int) string {
+	if attempt == 1 {
+		return base
+	}
+	suffix := "_" + strconv.Itoa(attempt)
+	return base[:min(len(base), 63-len(suffix))] + suffix
+}
+
+// PrepareAttributeDefinitionInput applies server-side create defaults shared
+// by persistent and local validation paths.
+func PrepareAttributeDefinitionInput(input AttributeDefinitionInput) AttributeDefinitionInput {
+	if input.Slug == "" {
+		input.Slug = deriveAttributeSlug(input.Label)
+	}
+	return input
+}
+
 // ValidateAttributeDefinitionInput runs the full definition validation
 // without touching a database, so local dry-run previews reject exactly what
 // the server-side create path rejects — except conflicts with existing
@@ -234,6 +283,7 @@ func ValidateAttributeDefinitionInput(
 func validateAttributeDefinitionInput(
 	input AttributeDefinitionInput,
 ) (AttributeDefinitionInput, error) {
+	input = PrepareAttributeDefinitionInput(input)
 	invalid := func(format string, args ...any) (AttributeDefinitionInput, error) {
 		return AttributeDefinitionInput{}, fmt.Errorf(
 			"%w: %s", ErrAttributeDefinitionInvalid, fmt.Sprintf(format, args...))
@@ -301,6 +351,9 @@ func validateAttributeDefinitionInput(
 		if !attributeVCardPropertyPattern.MatchString(property) {
 			return invalid("vcard_property %q must be an uppercase vCard token", property)
 		}
+		if vcard.IsReservedProperty(property) {
+			return invalid("vcard_property %q is reserved for card framing or runtime metadata", property)
+		}
 		input.VCardProperty = &property
 	}
 	if input.DerivedSource != nil {
@@ -313,15 +366,23 @@ func validateAttributeDefinitionInput(
 		input.UIEditable = false
 		input.DerivedSource = &derived
 	}
-	if input.Description != nil {
-		description := strings.TrimSpace(*input.Description)
-		if description == "" {
-			input.Description = nil
-		} else {
-			input.Description = &description
-		}
+	description, present := normalizeAttributeDescription(input.Description)
+	input.Description = nil
+	if present {
+		input.Description = &description
 	}
 	return input, nil
+}
+
+func normalizeAttributeDescription(value *string) (string, bool) {
+	if value == nil {
+		return "", false
+	}
+	normalized := strings.TrimSpace(*value)
+	if normalized == "" {
+		return "", false
+	}
+	return normalized, true
 }
 
 func validateAttributeWidget(input AttributeDefinitionInput) error {
@@ -485,7 +546,7 @@ func marshalAttributeOptions(options *AttributeOptions) (sql.NullString, error) 
 	if options == nil {
 		return sql.NullString{}, nil
 	}
-	encoded, err := json.Marshal(options)
+	encoded, err := json.Marshal(options, json.Deterministic(true))
 	if err != nil {
 		return sql.NullString{}, fmt.Errorf(
 			"%w: encode options: %w", ErrAttributeDefinitionInvalid, err)
@@ -512,7 +573,7 @@ const attributeDefinitionColumns = `
 	id, universal_id, object_type, slug, label, description,
 	value_type, field_type, record_target, cardinality, display_order,
 	is_required, ownership, ui_creatable, ui_editable, api_mutable,
-	is_searchable, is_audited, is_deletable, history_exempt, derived_source,
+	is_searchable, is_sensitive, is_audited, is_deletable, history_exempt, derived_source,
 	options, vcard_property, is_active, revision, created_at, updated_at
 `
 
@@ -520,47 +581,67 @@ const attributeDefinitionColumns = `
 func (s *Store) CreateAttributeDefinitionContext(
 	ctx context.Context, input AttributeDefinitionInput,
 ) (*AttributeDefinition, error) {
+	generatedSlug := input.Slug == ""
 	validated, err := validateAttributeDefinitionInput(input)
-	if err != nil {
-		return nil, err
-	}
-	options, err := marshalAttributeOptions(validated.Options)
 	if err != nil {
 		return nil, err
 	}
 	var definition *AttributeDefinition
 	err = s.withTxContext(ctx, func(tx *loggedTx) error {
-		query := fmt.Sprintf(`
-			INSERT INTO attribute_definitions (
-			    universal_id, object_type, slug, label, description,
-			    value_type, field_type, record_target, cardinality, display_order,
-			    is_required, ownership, ui_creatable, ui_editable, api_mutable,
-			    is_searchable, is_audited, is_deletable, history_exempt,
-			    derived_source, options, vcard_property
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, %s, ?)
-			ON CONFLICT DO NOTHING
-			RETURNING %s
-		`, s.dialect.JSONBindExpr(), attributeDefinitionColumns)
-		row := tx.QueryRowContext(ctx, query,
-			validated.UniversalID, string(validated.ObjectType), validated.Slug,
-			validated.Label, validated.Description, string(validated.ValueType),
-			string(validated.FieldType), validated.RecordTarget,
-			string(validated.Cardinality), validated.DisplayOrder,
-			validated.IsRequired, string(validated.Ownership), validated.UICreatable,
-			validated.UIEditable, validated.APIMutable, validated.IsSearchable,
-			validated.IsAudited, validated.IsDeletable, validated.HistoryExempt,
-			validated.DerivedSource, options, validated.VCardProperty)
-		created, scanErr := scanAttributeDefinition(row)
-		if scanErr != nil {
-			return s.attributeDefinitionWriteError(ctx, tx, validated, scanErr)
+		for attempt := 1; ; attempt++ {
+			candidate := validated
+			if generatedSlug {
+				candidate.Slug = derivedAttributeSlugCandidate(validated.Slug, attempt)
+			}
+			var createErr error
+			definition, createErr = s.createAttributeDefinitionTx(ctx, tx, candidate)
+			if errors.Is(createErr, ErrAttributeDefinitionSlugConflict) && generatedSlug {
+				continue
+			}
+			if createErr != nil {
+				return createErr
+			}
+			return s.bumpAttributeDefinitionVCardProjectionsTx(ctx, tx, definition)
 		}
-		definition = created
-		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return definition, nil
+}
+
+func (s *Store) createAttributeDefinitionTx(
+	ctx context.Context, tx *loggedTx, input AttributeDefinitionInput,
+) (*AttributeDefinition, error) {
+	options, err := marshalAttributeOptions(input.Options)
+	if err != nil {
+		return nil, err
+	}
+	query := fmt.Sprintf(`
+			INSERT INTO attribute_definitions (
+			    universal_id, object_type, slug, label, description,
+			    value_type, field_type, record_target, cardinality, display_order,
+			    is_required, ownership, ui_creatable, ui_editable, api_mutable,
+			    is_searchable, is_sensitive, is_audited, is_deletable, history_exempt,
+			    derived_source, options, vcard_property
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, %s, ?)
+			ON CONFLICT DO NOTHING
+			RETURNING %s
+		`, s.dialect.JSONBindExpr(), attributeDefinitionColumns)
+	row := tx.QueryRowContext(ctx, query,
+		input.UniversalID, string(input.ObjectType), input.Slug,
+		input.Label, input.Description, string(input.ValueType),
+		string(input.FieldType), input.RecordTarget,
+		string(input.Cardinality), input.DisplayOrder,
+		input.IsRequired, string(input.Ownership), input.UICreatable,
+		input.UIEditable, input.APIMutable, input.IsSearchable,
+		input.IsSensitive, input.IsAudited, input.IsDeletable, input.HistoryExempt,
+		input.DerivedSource, options, input.VCardProperty)
+	created, scanErr := scanAttributeDefinition(row)
+	if scanErr != nil {
+		return nil, s.attributeDefinitionWriteError(ctx, tx, input, scanErr)
+	}
+	return created, nil
 }
 
 func (s *Store) attributeDefinitionWriteError(
@@ -633,9 +714,34 @@ func (s *Store) getAttributeDefinitionBySlugTx(
 	return definition, nil
 }
 
+// getAttributeDefinitionByUniversalIDTx loads the archive-local definition
+// for a portable field identifier while holding the same write lock used by
+// slug-addressed attribute mutations.
+func (s *Store) getAttributeDefinitionByUniversalIDTx(
+	ctx context.Context, tx *loggedTx, universalID string,
+) (*AttributeDefinition, error) {
+	definition, err := scanAttributeDefinition(tx.QueryRowContext(ctx, fmt.Sprintf(`
+		SELECT %s FROM attribute_definitions WHERE universal_id = ?%s
+	`, attributeDefinitionColumns, s.dialect.SelectForUpdate()), universalID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAttributeDefinitionNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get attribute definition by universal id %q: %w", universalID, err)
+	}
+	return definition, nil
+}
+
 // ListAttributeDefinitionsContext lists definitions in display order.
 func (s *Store) ListAttributeDefinitionsContext(
 	ctx context.Context, filter AttributeDefinitionFilter,
+) ([]AttributeDefinition, error) {
+	return s.listAttributeDefinitionsContext(ctx, s.db, filter)
+}
+
+func (s *Store) listAttributeDefinitionsContext(
+	ctx context.Context, queryer contextRowsQuerier,
+	filter AttributeDefinitionFilter,
 ) ([]AttributeDefinition, error) {
 	conditions := make([]string, 0, 2)
 	args := make([]any, 0, 2)
@@ -650,7 +756,7 @@ func (s *Store) ListAttributeDefinitionsContext(
 	if len(conditions) > 0 {
 		where = "WHERE " + strings.Join(conditions, " AND ")
 	}
-	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+	rows, err := queryer.QueryContext(ctx, fmt.Sprintf(`
 		SELECT %s FROM attribute_definitions
 		%s
 		ORDER BY object_type, display_order, slug, id
@@ -678,7 +784,15 @@ func (s *Store) ListAttributeDefinitionsContext(
 func (s *Store) UpdateAttributeDefinitionContext(
 	ctx context.Context, id, expectedRevision int64, update AttributeDefinitionUpdate,
 ) (*AttributeDefinition, error) {
-	assignments := make([]string, 0, 4)
+	return retryContendedWrite(ctx, s, "update attribute definition", func() (*AttributeDefinition, error) {
+		return s.updateAttributeDefinitionOnce(ctx, id, expectedRevision, update)
+	})
+}
+
+func (s *Store) updateAttributeDefinitionOnce(
+	ctx context.Context, id, expectedRevision int64, update AttributeDefinitionUpdate,
+) (*AttributeDefinition, error) {
+	assignments := make([]string, 0, 5)
 	args := make([]any, 0, 6)
 	if update.Label != nil {
 		label := strings.TrimSpace(*update.Label)
@@ -689,17 +803,13 @@ func (s *Store) UpdateAttributeDefinitionContext(
 		args = append(args, label)
 	}
 	if update.Description != nil {
-		description := *update.Description
-		if description != nil {
-			trimmed := strings.TrimSpace(*description)
-			if trimmed == "" {
-				description = nil
-			} else {
-				description = &trimmed
-			}
-		}
+		description, present := normalizeAttributeDescription(*update.Description)
 		assignments = append(assignments, "description = ?")
-		args = append(args, description)
+		if present {
+			args = append(args, description)
+		} else {
+			args = append(args, nil)
+		}
 	}
 	if update.DisplayOrder != nil {
 		if *update.DisplayOrder < 0 {
@@ -713,6 +823,10 @@ func (s *Store) UpdateAttributeDefinitionContext(
 		assignments = append(assignments, "is_active = ?")
 		args = append(args, *update.IsActive)
 	}
+	if update.IsSensitive != nil {
+		assignments = append(assignments, "is_sensitive = ?")
+		args = append(args, *update.IsSensitive)
+	}
 	if len(assignments) == 0 {
 		return nil, fmt.Errorf("%w: no mutable field supplied", ErrAttributeDefinitionInvalid)
 	}
@@ -720,6 +834,36 @@ func (s *Store) UpdateAttributeDefinitionContext(
 
 	var definition *AttributeDefinition
 	err := s.withTxContext(ctx, func(tx *loggedTx) error {
+		var inferenceBefore map[int64]personInferenceExportProjection
+		if update.IsActive != nil {
+			var err error
+			inferenceBefore, err = s.captureDefinitionInferenceExportTx(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+		}
+		if update.IsSensitive != nil {
+			var (
+				ownership string
+				revision  int64
+			)
+			err := tx.QueryRowContext(ctx, `
+				SELECT ownership, revision FROM attribute_definitions WHERE id = ?`+
+				s.dialect.SelectForUpdate(), id).Scan(&ownership, &revision)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrAttributeDefinitionNotFound
+			}
+			if err != nil {
+				return fmt.Errorf("load attribute definition %d for sensitivity update: %w", id, err)
+			}
+			if revision != expectedRevision {
+				return ErrAttributeDefinitionRevisionConflict
+			}
+			if AttributeOwnership(ownership) == AttributeOwnershipSystem {
+				return fmt.Errorf("%w: is_sensitive is structural for system-owned definitions",
+					ErrAttributeDefinitionInvalid)
+			}
+		}
 		query := fmt.Sprintf(`
 			UPDATE attribute_definitions
 			SET %s, revision = revision + 1, updated_at = %s
@@ -734,7 +878,16 @@ func (s *Store) UpdateAttributeDefinitionContext(
 			return fmt.Errorf("update attribute definition %d: %w", id, scanErr)
 		}
 		definition = updated
-		return nil
+		// Label, description, and display order are presentation only and
+		// never projected; toggling is_active adds or removes the definition
+		// from every snapshot that lists it.
+		if update.IsActive == nil {
+			return nil
+		}
+		if err := s.invalidateInferenceExportChangesTx(ctx, tx, inferenceBefore); err != nil {
+			return err
+		}
+		return s.bumpAttributeDefinitionVCardProjectionsTx(ctx, tx, updated)
 	})
 	if err != nil {
 		return nil, err
@@ -763,8 +916,11 @@ func (s *Store) DeleteAttributeDefinitionContext(
 			return ErrAttributeDefinitionNotDeletable
 		}
 		var values int
-		if err := tx.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM person_attribute_values WHERE definition_id = ?`, id,
+		if err := tx.QueryRowContext(ctx, `
+			SELECT
+			    (SELECT COUNT(*) FROM person_attribute_values WHERE definition_id = ?)
+			  + (SELECT COUNT(*) FROM organization_attribute_values WHERE definition_id = ?)
+		`, id, id,
 		).Scan(&values); err != nil {
 			return fmt.Errorf("count values for attribute definition %d: %w", id, err)
 		}
@@ -777,7 +933,7 @@ func (s *Store) DeleteAttributeDefinitionContext(
 		); err != nil {
 			return fmt.Errorf("delete attribute definition %d: %w", id, err)
 		}
-		return nil
+		return s.bumpAttributeDefinitionVCardProjectionsTx(ctx, tx, definition)
 	})
 }
 
@@ -815,7 +971,7 @@ func scanAttributeDefinition(row scanner) (*AttributeDefinition, error) {
 		&definition.Label, &description, &valueType, &fieldType, &recordTarget,
 		&cardinality, &definition.DisplayOrder, &definition.IsRequired, &ownership,
 		&definition.UICreatable, &definition.UIEditable, &definition.APIMutable,
-		&definition.IsSearchable, &definition.IsAudited, &definition.IsDeletable,
+		&definition.IsSearchable, &definition.IsSensitive, &definition.IsAudited, &definition.IsDeletable,
 		&definition.HistoryExempt, &derivedSource, &options, &vcardProperty,
 		&definition.IsActive, &definition.Revision, &definition.CreatedAt,
 		&definition.UpdatedAt,
@@ -856,4 +1012,26 @@ func NewAttributeUniversalID() (string, error) {
 		return "", fmt.Errorf("generate attribute universal id: %w", err)
 	}
 	return uid, nil
+}
+
+// lockAttributeDefinitionCatalogTx orders catalog exposure before person locks.
+// An outer transaction that locks people before invoking the fact resolver must
+// join this protocol before its first person lock, as enrichment commits do.
+// Definition SELECT FOR UPDATE already takes the compatible ROW SHARE lock for
+// direct value/note writers and attribute pins. Resolver generations and merge
+// candidate decisions must take it explicitly before locking their person.
+// Exposure alone takes EXCLUSIVE, then locks all people in ID order before its
+// eventual global projection bump; ordinary person writes remain concurrent.
+func (s *Store) lockAttributeDefinitionCatalogTx(ctx context.Context, tx *loggedTx, exclusive bool) error {
+	if !s.IsPostgreSQL() {
+		return nil
+	}
+	mode := "ROW SHARE"
+	if exclusive {
+		mode = "EXCLUSIVE"
+	}
+	if _, err := tx.ExecContext(ctx, "LOCK TABLE attribute_definitions IN "+mode+" MODE"); err != nil {
+		return fmt.Errorf("lock attribute definition catalog in %s mode: %w", mode, err)
+	}
+	return nil
 }

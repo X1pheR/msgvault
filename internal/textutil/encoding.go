@@ -2,6 +2,8 @@
 package textutil
 
 import (
+	"bufio"
+	"io"
 	"strings"
 	"unicode/utf8"
 
@@ -13,6 +15,15 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/encoding/traditionalchinese"
 )
+
+// WithoutUTF8BOM removes a leading UTF-8 BOM before parsing bytes.
+func WithoutUTF8BOM(reader io.Reader) io.Reader {
+	buffered := bufio.NewReader(reader)
+	if prefix, err := buffered.Peek(3); err == nil && string(prefix) == "\ufeff" {
+		_, _ = buffered.Discard(3)
+	}
+	return buffered
+}
 
 // EnsureUTF8 ensures a string is valid UTF-8.
 // If already valid UTF-8, returns as-is.
@@ -86,6 +97,14 @@ func SanitizeUTF8(s string) string {
 	return sb.String()
 }
 
+// ReplaceNUL replaces U+0000 with U+FFFD in display/search projections, so both
+// backends represent a character that PostgreSQL TEXT cannot store the same way.
+// It does not repair invalid UTF-8. Never apply this lossy conversion to identity
+// keys or original payload bytes.
+func ReplaceNUL(s string) string {
+	return strings.ReplaceAll(s, "\x00", "\ufffd")
+}
+
 // GetEncodingByName returns an encoding for the given IANA charset name.
 func GetEncodingByName(name string) encoding.Encoding {
 	switch name {
@@ -136,6 +155,34 @@ func TruncateRunes(s string, maxRunes int) string {
 	return string(runes[:maxRunes-3]) + "..."
 }
 
+// PrefixRunes returns the first n runes of s, or s when it is shorter, with no suffix.
+func PrefixRunes(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= n {
+		return s
+	}
+	return string(runes[:n])
+}
+
+// PrefixBytes returns the longest prefix of s that fits in maxBytes without
+// splitting a UTF-8 sequence, or s when it already fits.
+func PrefixBytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
+
 // FirstLine returns the first line of a string, capped at 200 runes.
 // Useful for extracting clean error messages from multi-line outputs
 // where the first line itself may be excessively long (e.g. enmime
@@ -158,6 +205,18 @@ func FirstLine(s string) string {
 // the raw leading byte, so that UTF-8 encoded C1 chars (e.g., U+009B CSI
 // encoded as 0xC2 0x9B) are correctly stripped.
 func SanitizeTerminal(s string) string {
+	return sanitizeTerminal(s, false)
+}
+
+// SanitizeTerminalMultiline strips ANSI escape sequences and C0/C1 control
+// characters while preserving line feeds. Carriage returns are discarded so
+// untrusted text cannot overwrite terminal output, and CRLF is normalized to
+// LF. Use SanitizeTerminal for single-line terminal output.
+func SanitizeTerminalMultiline(s string) string {
+	return sanitizeTerminal(s, true)
+}
+
+func sanitizeTerminal(s string, multiline bool) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	i := 0
@@ -205,17 +264,27 @@ func SanitizeTerminal(s string) string {
 			continue
 		}
 
-		// Allow tab; strip newline and carriage return (all callers use this
-		// in single-line contexts such as TUI rows and progress output where
-		// \r can overwrite lines and \n can break layout).
+		// Allow tab. Multiline output keeps LF but always discards CR so an
+		// untrusted value cannot return the cursor to the start of a line.
 		if r == '\t' {
 			b.WriteRune(r)
 			i += size
 			continue
 		}
-		if r == '\n' || r == '\r' {
-			// Replace with space to preserve word boundaries.
-			b.WriteByte(' ')
+		if r == '\n' {
+			if multiline {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
+			}
+			i += size
+			continue
+		}
+		if r == '\r' {
+			if !multiline {
+				// Replace with space to preserve word boundaries.
+				b.WriteByte(' ')
+			}
 			i += size
 			continue
 		}
@@ -228,4 +297,46 @@ func SanitizeTerminal(s string) string {
 		i += size
 	}
 	return b.String()
+}
+
+// RuneSlice returns s from rune startRune up to endRune, and false when that
+// range is empty or falls outside s.
+func RuneSlice(s string, startRune, endRune int) (string, bool) {
+	startByte, endByte, ok := RuneByteRange(s, startRune, endRune)
+	if !ok {
+		return "", false
+	}
+	return s[startByte:endByte], true
+}
+
+// RuneByteRange converts a rune range of s to byte offsets.
+func RuneByteRange(s string, startRune, endRune int) (int, int, bool) {
+	if s == "" || startRune < 0 || endRune <= startRune {
+		return 0, 0, false
+	}
+	startByte := -1
+	runeIndex := 0
+	for byteOffset := range s {
+		if runeIndex == startRune {
+			startByte = byteOffset
+		}
+		if runeIndex == endRune {
+			return startByte, byteOffset, startByte >= 0
+		}
+		runeIndex++
+	}
+	if runeIndex == endRune && startByte >= 0 {
+		return startByte, len(s), true
+	}
+	return 0, 0, false
+}
+
+// SnippetFromBody returns a body preview of up to 200 runes.
+func SnippetFromBody(body string) string {
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return ""
+	}
+	line := FirstLine(body)
+	return TruncateRunes(line, 200)
 }

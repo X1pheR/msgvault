@@ -1,10 +1,19 @@
 package query
 
-import "time"
+import (
+	"time"
+
+	"go.kenn.io/msgvault/internal/identityindex"
+	"go.kenn.io/msgvault/internal/search"
+)
 
 // ExploreRequest is the canonical modality-neutral analytical request. The
 // API layer validates the finite grouping/sort catalog before constructing it.
 type ExploreRequest struct {
+	// PersonInteractionsOnly excludes owner-absent events and meetings from person timelines.
+	PersonInteractionsOnly bool `json:"-"`
+	// SentOnly excludes unsent messages before grouping for contact activity timelines.
+	SentOnly     bool         `json:"-"`
 	Context      Context      `json:"context"`
 	Search       SearchSpec   `json:"search"`
 	Grouping     []GroupSpec  `json:"grouping,omitempty"`
@@ -29,7 +38,7 @@ type IdentityPredicate struct {
 	ParticipantIDs []int64
 	// EmailIdentifier carries the confirmed address when it is email-shaped.
 	// Non-empty, it switches recipient-row matching to the immutable
-	// envelope snapshot (message_recipients.email_address, compared
+	// envelope snapshot (message_recipients.envelope_address, compared
 	// case-insensitively like every email rule): participant merges repoint
 	// recipient rows onto a survivor that may carry several aliases, so a
 	// participant-only match would let one alias's filter select another
@@ -50,6 +59,10 @@ type IdentityPredicate struct {
 
 // Context narrows the archive before logical chat rows are aggregated.
 type Context struct {
+	InboxStates   []string              `json:"inbox_states,omitempty"`
+	ReadStates    []string              `json:"read_states,omitempty"`
+	AccountScopes []search.AccountScope `json:"account_scopes,omitempty"`
+
 	SourceIDs      []int64            `json:"source_ids,omitempty"`
 	ParticipantIDs []int64            `json:"participant_ids,omitempty"`
 	Domains        []string           `json:"domains,omitempty"`
@@ -65,11 +78,17 @@ type Context struct {
 	// AdditionalDomainGroups is the domain analogue of
 	// AdditionalParticipantGroups: each inner slice is OR'd internally, the
 	// groups are AND'd together and AND'd with the primary Domains group.
-	AdditionalDomainGroups [][]string     `json:"additional_domain_groups,omitempty"`
-	MessageTypes           []string       `json:"message_types,omitempty"`
-	After                  *time.Time     `json:"after,omitempty"`
-	Before                 *time.Time     `json:"before,omitempty"`
-	Deletion               DeletionFilter `json:"deletion,omitempty"`
+	AdditionalDomainGroups [][]string  `json:"additional_domain_groups,omitempty"`
+	MessageTypes           []string    `json:"message_types,omitempty"`
+	Kinds                  []EntryKind `json:"kinds,omitempty"`
+	// MailingLists is an exact case-insensitive scalar membership group.
+	// AdditionalMailingListGroups preserves repeated API filter conjunctions;
+	// values within each group are OR'd, while groups are AND'd.
+	MailingLists                []string       `json:"mailing_lists,omitempty"`
+	AdditionalMailingListGroups [][]string     `json:"additional_mailing_list_groups,omitempty"`
+	After                       *time.Time     `json:"after,omitempty"`
+	Before                      *time.Time     `json:"before,omitempty"`
+	Deletion                    DeletionFilter `json:"deletion,omitempty"`
 }
 
 type DeletionFilter string
@@ -130,8 +149,8 @@ type SortSpec struct {
 }
 
 type PageSpec struct {
-	Limit  int `json:"limit,omitempty"`
-	Offset int `json:"offset,omitempty"`
+	Limit  int `json:"limit,omitzero"`
+	Offset int `json:"offset,omitzero"`
 }
 
 type EntryKind string
@@ -145,23 +164,26 @@ const (
 )
 
 type MatchSummary struct {
-	LexicalMatchCount *int64   `json:"lexical_match_count,omitempty"`
+	LexicalMatchCount *int64   `json:"lexical_match_count,omitzero" nullable:"false"`
 	StrongestExcerpt  string   `json:"strongest_excerpt,omitempty"`
-	SemanticScore     *float64 `json:"semantic_score,omitempty"`
+	SemanticScore     *float64 `json:"semantic_score,omitzero" nullable:"false"`
 }
 
 type SearchProvenance struct {
 	LexicalIndexRevision string `json:"lexical_index_revision,omitempty"`
-	VectorGeneration     *int64 `json:"vector_generation,omitempty"`
+	VectorGeneration     *int64 `json:"vector_generation,omitzero" nullable:"false"`
 }
 
 // EntryRow is one logical archive row. Chat/text rows aggregate messages only
 // after Context has been applied; other modalities retain durable item units.
 type EntryRow struct {
+	SenderLabel                string       `json:"sender_label,omitempty"`
+	InboxState                 string       `json:"inbox_state,omitempty" enum:"inbox,outside,unknown" doc:"Provider Inbox membership last observed by sync; missing observations are unknown."`
+	ReadState                  string       `json:"read_state,omitempty" enum:"unread,read,unknown" doc:"Provider read status last observed by sync; separate from msgvault local read state."`
 	Key                        string       `json:"key"`
 	Kind                       EntryKind    `json:"kind"`
-	AnchorMessageID            *int64       `json:"anchor_message_id,omitempty"`
-	ConversationID             *int64       `json:"conversation_id,omitempty"`
+	AnchorMessageID            *int64       `json:"anchor_message_id,omitzero" nullable:"false"`
+	ConversationID             *int64       `json:"conversation_id,omitzero" nullable:"false"`
 	OccurredAt                 time.Time    `json:"occurred_at"`
 	Match                      MatchSummary `json:"match"`
 	SourceID                   int64        `json:"source_id"`
@@ -184,12 +206,12 @@ type EntryRow struct {
 	AttachmentSize            int64  `json:"attachment_size"`
 	DeletedFromSource         bool   `json:"deleted_from_source"`
 	// CounterpartParticipantID is the smallest participant ID on the entry
-	// that is not the archive owner (owners resolved through the same
-	// cluster-aware canon the Relationships ranking uses — see
-	// buildExploreSQL). It is nil when the owner set is unknown (the
-	// owner_participants dataset has no rows) or when every participant on
-	// the entry is the owner: never guessed from participant_ids[0] alone.
-	CounterpartParticipantID *int64 `json:"counterpart_participant_id,omitempty"`
+	// that is not the archive owner. Global owners use the same cluster-aware
+	// canon as Relationships, and outbound entries additionally recognize the
+	// message-relative sender cluster (see buildExploreSQL). It is nil when no
+	// owner can be identified or every participant on the entry is the owner:
+	// never guessed from participant_ids[0] alone.
+	CounterpartParticipantID *int64 `json:"counterpart_participant_id,omitzero" nullable:"false"`
 }
 
 type ExploreResponse struct {
@@ -205,7 +227,7 @@ type ExploreResponse struct {
 // conversation rows.
 type ExploreCoverageRequest struct {
 	Context   Context `json:"context"`
-	BatchSize int     `json:"batch_size,omitempty"`
+	BatchSize int     `json:"batch_size,omitzero"`
 }
 
 // ExploreCoverageResult reports one full coverage scan: the set-wise
@@ -216,6 +238,7 @@ type ExploreCoverageResult struct {
 }
 
 type ExploreGroupRequest struct {
+	Timezone  string         `json:"timezone,omitempty"`
 	Explore   ExploreRequest `json:"explore"`
 	Dimension string         `json:"dimension"`
 	// GroupKey, when non-empty, restricts the response to the single group
@@ -229,19 +252,40 @@ type ExploreGroupRequest struct {
 	Page     PageSpec `json:"page"`
 }
 
+type ExploreGroupActivity struct {
+	Bucket string `json:"bucket"`
+	Count  int64  `json:"count"`
+}
+
+type ExploreGroupCoParticipant struct {
+	Key   string `json:"key"`
+	Label string `json:"label"`
+	Count int64  `json:"count"`
+}
+
+type ExploreGroupOverview struct {
+	FirstAt        time.Time                   `json:"first_at"`
+	Activity       []ExploreGroupActivity      `json:"activity"`
+	CoParticipants []ExploreGroupCoParticipant `json:"co_participants"`
+}
+
 type ExploreGroupRow struct {
+	TotalItems     int64     `json:"total_items,omitempty,omitzero"`
 	Key            string    `json:"key"`
 	Label          string    `json:"label"`
 	Count          int64     `json:"count"`
 	EstimatedBytes int64     `json:"estimated_bytes"`
 	LatestAt       time.Time `json:"latest_at"`
+	// Level ranks a day row among the returned day rows; other dimensions omit it.
+	Level identityindex.HeatLevel `json:"level,omitempty" enum:"NONE,FIRST_QUARTILE,SECOND_QUARTILE,THIRD_QUARTILE,FOURTH_QUARTILE"`
 }
 
 type ExploreGroupResponse struct {
-	Rows             []ExploreGroupRow `json:"rows"`
-	TotalCount       int64             `json:"total_count"`
-	CacheRevision    string            `json:"cache_revision"`
-	SearchProvenance SearchProvenance  `json:"search_provenance"`
+	Overview         *ExploreGroupOverview `json:"overview,omitempty"`
+	Rows             []ExploreGroupRow     `json:"rows"`
+	TotalCount       int64                 `json:"total_count"`
+	CacheRevision    string                `json:"cache_revision"`
+	SearchProvenance SearchProvenance      `json:"search_provenance"`
 }
 
 type ExploreSelectionRequest struct {

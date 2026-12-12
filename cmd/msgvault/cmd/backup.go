@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"go.kenn.io/kit/packstore"
 	"go.kenn.io/msgvault/internal/attachmentstore"
 	"go.kenn.io/msgvault/internal/backupapp"
+	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/daemonclient"
 	"go.kenn.io/msgvault/internal/store"
 )
@@ -43,6 +45,7 @@ var (
 	backupRestoreRepo             string
 	backupRestoreTarget           string
 	backupRestoreOverwrite        bool
+	backupRestorePermissionsOnly  bool
 	backupRestoreForceUnlock      bool
 	backupRestoreJobs             int
 	backupRestoreLooseAttachments bool
@@ -103,7 +106,7 @@ var backupRestoreCmd = &cobra.Command{
 // resolveBackupRepo applies the standard --repo precedence for every backup
 // subcommand: an explicit flag wins, else the configured [backup] repo,
 // else an error naming both ways to set it.
-func resolveBackupRepo(flagValue string) (string, error) {
+func resolveBackupRepo(flagValue string, cfg *config.Config) (string, error) {
 	if flagValue != "" {
 		return flagValue, nil
 	}
@@ -114,7 +117,11 @@ func resolveBackupRepo(flagValue string) (string, error) {
 }
 
 func runBackupInit(cmd *cobra.Command, _ []string) error {
-	repo, err := resolveBackupRepo(backupInitRepo)
+	state := invocationFromCommand(cmd)
+	if state == nil || state.cfg == nil {
+		return errors.New("configuration is unavailable")
+	}
+	repo, err := resolveBackupRepo(backupInitRepo, state.cfg)
 	if err != nil {
 		return err
 	}
@@ -130,7 +137,11 @@ func runBackupInit(cmd *cobra.Command, _ []string) error {
 }
 
 func runBackupList(cmd *cobra.Command, _ []string) error {
-	repo, err := resolveBackupRepo(backupListRepo)
+	state := invocationFromCommand(cmd)
+	if state == nil || state.cfg == nil {
+		return errors.New("configuration is unavailable")
+	}
+	repo, err := resolveBackupRepo(backupListRepo, state.cfg)
 	if err != nil {
 		return err
 	}
@@ -153,7 +164,7 @@ func printBackupSnapshots(w io.Writer, snapshots []*backup.Manifest) error {
 		return nil
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "SNAPSHOT\tCREATED\tMESSAGES\tBYTES ADDED\tTAG")
+	_, _ = fmt.Fprintln(tw, "SNAPSHOT\tCREATED\tMESSAGES\tDOCUMENT TEXT\tBYTES ADDED\tTAG")
 	for _, m := range snapshots {
 		tag := m.Options.Tag
 		if tag == "" {
@@ -163,8 +174,12 @@ func printBackupSnapshots(w io.Writer, snapshots []*backup.Manifest) error {
 		if err != nil {
 			return fmt.Errorf("snapshot %s: parsing manifest stats: %w", m.SnapshotID, err)
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
-			m.SnapshotID, m.CreatedAt, formatCount(st.Messages), formatSize(m.BytesAdded), tag)
+		documentText := "no"
+		if backupapp.ManifestContainsDocumentPlaintext(m) {
+			documentText = "normalized plaintext"
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+			m.SnapshotID, m.CreatedAt, formatCount(st.Messages), documentText, formatSize(m.BytesAdded), tag)
 	}
 	if err := tw.Flush(); err != nil {
 		return fmt.Errorf("write backup list output: %w", err)
@@ -173,7 +188,11 @@ func printBackupSnapshots(w io.Writer, snapshots []*backup.Manifest) error {
 }
 
 func runBackupVerify(cmd *cobra.Command, args []string) error {
-	repo, err := resolveBackupRepo(backupVerifyRepo)
+	state := invocationFromCommand(cmd)
+	if state == nil || state.cfg == nil {
+		return errors.New("configuration is unavailable")
+	}
+	repo, err := resolveBackupRepo(backupVerifyRepo, state.cfg)
 	if err != nil {
 		return err
 	}
@@ -219,7 +238,12 @@ func runBackupVerify(cmd *cobra.Command, args []string) error {
 // result. Like verify, it never proxies through the daemon: it reads only
 // the repository and writes only the target, never the live archive.
 func runBackupRestore(cmd *cobra.Command, args []string) error {
-	repo, err := resolveBackupRepo(backupRestoreRepo)
+	state := invocationFromCommand(cmd)
+	if state == nil || state.cfg == nil {
+		return errors.New("configuration is unavailable")
+	}
+	cfg := state.cfg
+	repo, err := resolveBackupRepo(backupRestoreRepo, cfg)
 	if err != nil {
 		return err
 	}
@@ -227,14 +251,38 @@ func runBackupRestore(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("opening backup repository: %w", err)
 	}
-	if err := refuseRestoreIntoLiveDaemonHome(backupRestoreTarget); err != nil {
+	if backupRestorePermissionsOnly {
+		if backupRestoreTarget == "" {
+			return errors.New("backup: restore target directory is required")
+		}
+		for _, name := range []string{"overwrite", "jobs", "integrity-check", "loose-attachments"} {
+			if cmd.Flags().Changed(name) {
+				return fmt.Errorf("--%s cannot be used with --permissions-only", name)
+			}
+		}
+		if len(args) == 0 || args[0] == "" {
+			return errors.New("--permissions-only requires an explicit snapshot ID")
+		}
+		if runtime.GOOS != "windows" {
+			return errors.New("--permissions-only is available only on Windows")
+		}
+	}
+	if err := refuseRestoreIntoLiveDaemonHome(backupRestoreTarget, cfg); err != nil {
 		return err
+	}
+	if backupRestorePermissionsOnly {
+		count, err := secureRestoredTokens(cmd.Context(), r, args[0], backupRestoreTarget, backupRestoreForceUnlock)
+		if err != nil {
+			return fmt.Errorf("securing restored credentials: %w", err)
+		}
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "secured token files: %d\n", count)
+		return nil
 	}
 	if backupRestoreAfterDaemonPreflight != nil {
 		backupRestoreAfterDaemonPreflight()
 	}
 	targetCoordinator, coordinatedTarget, err := backupRestoreTargetCoordinator(
-		backupRestoreTarget, backupRestoreOverwrite,
+		backupRestoreTarget, backupRestoreOverwrite, cfg,
 	)
 	if err != nil {
 		return err
@@ -260,11 +308,43 @@ func runBackupRestore(cmd *cobra.Command, args []string) error {
 		Progress:           renderer.handle,
 		PackedContent:      backupRestorePackedContentTarget(looseAttachments),
 		TargetCoordinator:  targetCoordinatorOption,
+		AuxiliaryTarget:    backupapp.NewDocumentAuxiliaryTarget(),
 	})
 	if err != nil {
 		return fmt.Errorf("restoring snapshot: %w", err)
 	}
+	if _, err := secureRestoredTokens(cmd.Context(), r, res.SnapshotID, backupRestoreTarget, false); err != nil {
+		renderer.finish()
+		summaryErr := printBackupRestoreSummary(cmd.OutOrStdout(), backupRestoreTarget, res, looseAttachments)
+		permissionErr := fmt.Errorf("securing restored credentials failed: %w; retry in PowerShell with: msgvault backup restore %s --repo %s --target %s --permissions-only", err, escapeRestoreArg(res.SnapshotID), escapeRestoreArg(repo), escapeRestoreArg(backupRestoreTarget))
+		if summaryErr != nil {
+			permissionErr = fmt.Errorf("snapshot %s was restored to %s, but %w", res.SnapshotID, backupRestoreTarget, permissionErr)
+		}
+		return errors.Join(summaryErr, permissionErr)
+	}
 	return printBackupRestoreSummary(cmd.OutOrStdout(), backupRestoreTarget, res, looseAttachments)
+}
+
+func removeSQLiteVectorBackendPath(path string) error {
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("backup restore: open vector backend directory for reset: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	return removeSQLiteVectorBackend(root, filepath.Base(path))
+}
+
+func removeSQLiteVectorBackend(root *os.Root, name string) error {
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		fileName := name + suffix
+		if err := root.Remove(fileName); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("backup restore: remove excluded vector backend %s: %w", fileName, err)
+		}
+	}
+	return nil
 }
 
 func backupRestorePackedContentTarget(loose bool) backup.PackedContentTarget {
@@ -281,17 +361,30 @@ func backupRestorePackedContentTarget(loose bool) backup.PackedContentTarget {
 func backupRestoreTargetCoordinator(
 	target string,
 	overwrite bool,
+	cfg *config.Config,
 ) (*daemonRestoreTargetCoordinator, bool, error) {
 	if cfg == nil || target == "" || cfg.Data.DataDir == "" {
 		return nil, false, nil
 	}
 	databasePath := ""
+	configuredVectorPath := ""
 	if !store.IsPostgresURL(cfg.DatabaseDSN()) {
 		var err error
 		databasePath, err = cfg.DatabasePath()
 		if err != nil {
 			return nil, false, fmt.Errorf("backup restore: resolving configured database: %w", err)
 		}
+		configuredVectorPath = cfg.Vector.DBPath
+		if configuredVectorPath == "" {
+			configuredVectorPath = filepath.Join(cfg.Data.DataDir, "vectors.db")
+		}
+	}
+	coordinator := &daemonRestoreTargetCoordinator{
+		dataDir:              cfg.Data.DataDir,
+		databasePath:         databasePath,
+		configuredVectorPath: configuredVectorPath,
+		target:               target,
+		overwrite:            overwrite,
 	}
 	mayNeedCoordination, err := restorePathsMayBeEquivalent(target, cfg.Data.DataDir)
 	if err != nil {
@@ -305,30 +398,35 @@ func backupRestoreTargetCoordinator(
 		}
 	}
 	if !mayNeedCoordination {
+		if overwrite {
+			return coordinator, false, nil
+		}
 		return nil, false, nil
 	}
-	return &daemonRestoreTargetCoordinator{
-		dataDir:      cfg.Data.DataDir,
-		databasePath: databasePath,
-		target:       target,
-		overwrite:    overwrite,
-	}, true, nil
+	if overwrite && configuredVectorPath != "" {
+		restoredDatabasePath := filepath.Join(target, backupapp.New(Version).DBFileName())
+		matchesDatabase, err := restorePathsMayBeEquivalent(configuredVectorPath, restoredDatabasePath)
+		if err != nil {
+			return nil, false, fmt.Errorf(
+				"backup restore: compare vector database with restored archive database: %w",
+				err,
+			)
+		}
+		if matchesDatabase {
+			return nil, false, errors.New(
+				"backup restore: vector database path resolves to the restored archive database",
+			)
+		}
+	}
+	return coordinator, true, nil
 }
 
 type daemonRestoreTargetCoordinator struct {
-	dataDir      string
-	databasePath string
-	target       string
-	overwrite    bool
-}
-
-func newDaemonRestoreTargetCoordinator(dataDir string, overwrite bool) *daemonRestoreTargetCoordinator {
-	return &daemonRestoreTargetCoordinator{
-		dataDir:      dataDir,
-		databasePath: filepath.Join(dataDir, backupapp.New(Version).DBFileName()),
-		target:       dataDir,
-		overwrite:    overwrite,
-	}
+	dataDir              string
+	databasePath         string
+	configuredVectorPath string
+	target               string
+	overwrite            bool
 }
 
 type pinnedRestoreTargetKind uint8
@@ -350,11 +448,15 @@ func (c *daemonRestoreTargetCoordinator) AcquireRestoreTarget(
 	if err != nil {
 		return nil, err
 	}
+	lease, err := c.newRestoreTargetLease(root, targetKind)
+	if err != nil {
+		return nil, err
+	}
 	if targetKind == pinnedRestoreTargetUnrelated {
 		if err := c.validateRestoreTargetContents(root, false); err != nil {
 			return nil, err
 		}
-		return &daemonRestoreTargetLease{}, nil
+		return lease, nil
 	}
 
 	lockRoot := root
@@ -383,7 +485,6 @@ func (c *daemonRestoreTargetCoordinator) AcquireRestoreTarget(
 			return nil, fmt.Errorf("close restore exclusion lock file %s: %w", name, err)
 		}
 	}
-	lease := &daemonRestoreTargetLease{}
 	// Match daemon startup's global lock order so restore cannot deadlock
 	// against another process that needs both ownership protocols.
 	lease.daemonOwner, err = tryAcquireDaemonOwnerLock(c.dataDir)
@@ -433,6 +534,43 @@ func (c *daemonRestoreTargetCoordinator) AcquireRestoreTarget(
 		return nil, err
 	}
 	success = true
+	return lease, nil
+}
+
+func (c *daemonRestoreTargetCoordinator) newRestoreTargetLease(
+	root *os.Root,
+	targetKind pinnedRestoreTargetKind,
+) (*daemonRestoreTargetLease, error) {
+	databaseFileName := backupapp.New(Version).DBFileName()
+	databaseFile, err := root.Open(databaseFileName)
+	databaseExisted := err == nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("inspect database before restore publication: %w", err)
+	}
+	var databaseInfo fs.FileInfo
+	if databaseExisted {
+		databaseInfo, err = databaseFile.Stat()
+		closeErr := databaseFile.Close()
+		if err != nil {
+			return nil, errors.Join(
+				fmt.Errorf("inspect database before restore publication: %w", err),
+				closeErr,
+			)
+		}
+		if closeErr != nil {
+			return nil, fmt.Errorf("close database after restore inspection: %w", closeErr)
+		}
+	}
+	lease := &daemonRestoreTargetLease{
+		targetRoot:        root,
+		databaseFileName:  databaseFileName,
+		databaseInfo:      databaseInfo,
+		databaseExisted:   databaseExisted,
+		resetTargetVector: c.overwrite,
+	}
+	if c.overwrite && targetKind != pinnedRestoreTargetUnrelated {
+		lease.configuredVectorPath = c.configuredVectorPath
+	}
 	return lease, nil
 }
 
@@ -506,8 +644,14 @@ func (c *daemonRestoreTargetCoordinator) validateRestoreTargetContents(
 }
 
 type daemonRestoreTargetLease struct {
-	daemonOwner *daemonOwnerLock
-	writeOwner  *writeOwnerLock
+	daemonOwner          *daemonOwnerLock
+	writeOwner           *writeOwnerLock
+	targetRoot           *os.Root
+	databaseFileName     string
+	databaseInfo         fs.FileInfo
+	databaseExisted      bool
+	resetTargetVector    bool
+	configuredVectorPath string
 }
 
 func (l *daemonRestoreTargetLease) Release() error {
@@ -516,11 +660,46 @@ func (l *daemonRestoreTargetLease) Release() error {
 	}
 	writeOwner := l.writeOwner
 	daemonOwner := l.daemonOwner
+	targetRoot := l.targetRoot
 	l.writeOwner = nil
 	l.daemonOwner = nil
+	l.targetRoot = nil
+	cleanupErr := l.removePublishedVectorBackends(targetRoot)
 	writeErr := writeOwner.Close()
 	daemonErr := daemonOwner.Close()
-	return errors.Join(writeErr, daemonErr)
+	return errors.Join(cleanupErr, writeErr, daemonErr)
+}
+
+func (l *daemonRestoreTargetLease) removePublishedVectorBackends(root *os.Root) error {
+	if root == nil || !l.resetTargetVector {
+		return nil
+	}
+	currentInfo, err := root.Stat(l.databaseFileName)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect database after restore publication: %w", err)
+	}
+	if l.databaseExisted && os.SameFile(l.databaseInfo, currentInfo) {
+		return nil
+	}
+	if l.configuredVectorPath != "" {
+		configuredInfo, statErr := os.Stat(l.configuredVectorPath)
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("inspect configured vector database before restore cleanup: %w", statErr)
+		}
+		if statErr == nil && os.SameFile(configuredInfo, currentInfo) {
+			return errors.New(
+				"backup restore: vector database path resolves to the restored archive database",
+			)
+		}
+	}
+	cleanupErr := removeSQLiteVectorBackend(root, "vectors.db")
+	if l.configuredVectorPath != "" {
+		cleanupErr = errors.Join(cleanupErr, removeSQLiteVectorBackendPath(l.configuredVectorPath))
+	}
+	return cleanupErr
 }
 
 func printBackupRestoreSummary(w io.Writer, target string, res *backup.RestoreResult, looseOnly bool) error {
@@ -586,8 +765,8 @@ func printBackupRestoreSummary(w io.Writer, target string, res *backup.RestoreRe
 // like any other directory. Target and home are compared as filesystem
 // objects, not path strings, so a case-variant or symlinked spelling of the
 // home is refused too.
-func refuseRestoreIntoLiveDaemonHome(target string) error {
-	configuredHome, err := restoreTargetsConfiguredArchive(target)
+func refuseRestoreIntoLiveDaemonHome(target string, cfg *config.Config) error {
+	configuredHome, err := restoreTargetsConfiguredArchive(target, cfg)
 	if err != nil {
 		return err
 	}
@@ -611,7 +790,7 @@ func refuseRestoreIntoLiveDaemonHome(target string) error {
 	return nil
 }
 
-func restoreTargetsConfiguredArchive(target string) (bool, error) {
+func restoreTargetsConfiguredArchive(target string, cfg *config.Config) (bool, error) {
 	if cfg == nil || target == "" || cfg.Data.DataDir == "" {
 		return false, nil
 	}
@@ -741,7 +920,7 @@ func runBackupCreate(cmd *cobra.Command, args []string) error {
 // sensitive. The flag-named plaintext guard lives here so users see their
 // CLI flags in the error; the engine's own sensitive-source guard is the
 // backstop.
-func backupExtrasSpec() (backup.ExtrasSpec, error) {
+func backupExtrasSpec(cfg *config.Config) (backup.ExtrasSpec, error) {
 	if (backupCreateIncludeConfig || backupCreateIncludeTokens) && !backupCreateAllowPlaintextSecrets {
 		var flag string
 		switch {
@@ -771,7 +950,12 @@ func backupExtrasSpec() (backup.ExtrasSpec, error) {
 }
 
 func runBackupCreateLocal(cmd *cobra.Command) error {
-	repo, err := resolveBackupRepo(backupCreateRepo)
+	state := invocationFromCommand(cmd)
+	if state == nil || state.cfg == nil {
+		return errors.New("configuration is unavailable")
+	}
+	cfg := state.cfg
+	repo, err := resolveBackupRepo(backupCreateRepo, cfg)
 	if err != nil {
 		return err
 	}
@@ -804,7 +988,7 @@ func runBackupCreateLocal(cmd *cobra.Command) error {
 	}
 	defer func() { _ = blobs.Close() }()
 
-	freezer, closeFreezer, err := newBackupFreezer(cmd.Context())
+	freezer, closeFreezer, err := newBackupFreezer(cmd.Context(), cfg)
 	if err != nil {
 		return err
 	}
@@ -822,7 +1006,7 @@ func runBackupCreateLocal(cmd *cobra.Command) error {
 	renderer := newBackupProgressRenderer(cmd.OutOrStdout(), mode)
 	defer renderer.finish()
 
-	extras, err := backupExtrasSpec()
+	extras, err := backupExtrasSpec(cfg)
 	if err != nil {
 		return err
 	}
@@ -862,8 +1046,14 @@ func runBackupCreateLocal(cmd *cobra.Command) error {
 // freezeViaDaemon coordinator over it. backup create must never scan a
 // live-daemon-owned SQLite file unfrozen, so a daemon that cannot be
 // resolved here is a hard failure rather than a silent unfrozen fallback.
-func newBackupFreezer(ctx context.Context) (backup.FreezeCoordinator, func(), error) {
-	rt := findDaemonRuntime(cfg.Data.DataDir)
+func newBackupFreezer(ctx context.Context, cfg *config.Config) (backup.FreezeCoordinator, func(), error) {
+	if cfg == nil {
+		return nil, func() {}, errors.New("configuration is unavailable")
+	}
+	if err := cfg.ResolveServerKey(); err != nil {
+		return nil, func() {}, err
+	}
+	rt := findDaemonRuntime(ctx, cfg.Data.DataDir)
 	if rt == nil {
 		return nil, func() {}, errors.New(
 			"backup create: no running msgvault daemon found; refusing to back up an unfrozen archive")
@@ -873,7 +1063,7 @@ func newBackupFreezer(ctx context.Context) (backup.FreezeCoordinator, func(), er
 	// cleanup request that releases an already-open freeze window.
 	client, err := newDaemonCLIClient(context.WithoutCancel(ctx), daemonclient.Config{
 		URL:           urlFromDaemonRuntime(rt),
-		APIKey:        cfg.Server.APIKey,
+		APIKey:        cfg.Server.AuthenticationKey(),
 		AllowInsecure: true,
 	})
 	if err != nil {
@@ -927,6 +1117,7 @@ func init() {
 	backupRestoreCmd.Flags().StringVar(&backupRestoreRepo, "repo", "", "Backup repository directory")
 	backupRestoreCmd.Flags().StringVar(&backupRestoreTarget, "target", "", "Directory to restore into (required)")
 	_ = backupRestoreCmd.MarkFlagRequired("target")
+	backupRestoreCmd.Flags().BoolVar(&backupRestorePermissionsOnly, "permissions-only", false, "Retry credential permissions for a snapshot and report the file count (Windows only)")
 	backupRestoreCmd.Flags().BoolVar(&backupRestoreOverwrite, "overwrite", false, "Allow restoring into a non-empty target directory")
 	backupRestoreCmd.Flags().BoolVar(&backupRestoreForceUnlock, "force-unlock", false, "Break a stale exclusive repository lock before restoring")
 	backupRestoreCmd.Flags().IntVar(&backupRestoreJobs, "jobs", 0, "Concurrent pack readers (default: one per CPU; use 1 for serial reads on spinning disks or NAS shares)")

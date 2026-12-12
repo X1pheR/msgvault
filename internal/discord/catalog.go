@@ -34,6 +34,7 @@ type CatalogScope string
 
 const (
 	CatalogScopeGuildChannels  CatalogScope = "guild_channels"
+	CatalogScopeGuildMembers   CatalogScope = "guild_members"
 	CatalogScopeActiveThreads  CatalogScope = "active_threads"
 	CatalogScopePublicArchive  CatalogScope = "public_archive"
 	CatalogScopePrivateArchive CatalogScope = "private_archive"
@@ -60,9 +61,11 @@ type CatalogIssue struct {
 	Kind        CatalogIssueKind
 	GuildID     string
 	ParentID    string
+	ParentName  string
 	StatusCode  int
 	DiscordCode int
 	Fatal       bool
+	Selected    bool
 	Err         error
 }
 
@@ -96,6 +99,24 @@ func DiscoverCatalog(
 	prior map[string]ThreadCatalogState,
 	full bool,
 ) (CatalogResult, error) {
+	return discoverCatalog(ctx, api, guildID, guildConfig, prior, catalogScan{full: full})
+}
+
+// catalogScan selects how much archived-thread history discovery revisits.
+// The public profile admits selected parents and their public threads only.
+type catalogScan struct {
+	full         bool
+	publicOnly   bool
+	knownParents map[string]string
+}
+
+// discoverCatalog's public profile never lets metadata for other channels
+// authorize their content.
+func discoverCatalog(
+	ctx context.Context, api API, guildID string, guildConfig config.DiscordGuildConfig,
+	prior map[string]ThreadCatalogState, scan catalogScan,
+) (CatalogResult, error) {
+	full, publicOnly := scan.full, scan.publicOnly
 	result := CatalogResult{ThreadCatalog: cloneThreadCatalog(prior)}
 	if api == nil {
 		return result, errors.New("discover Discord catalog: nil API")
@@ -113,12 +134,15 @@ func DiscoverCatalog(
 	threadParents := make(map[string]string)
 	for _, channel := range channels {
 		parents[channel.ID] = channel
-		if !isThreadCatalogParent(channel.Type) {
+		if !IsThreadCatalogParent(channel.Type) {
 			continue
 		}
 		if isTopLevelMessageContainer(channel.Type) && ContainerIncluded(guildConfig, channel.ID, "") {
 			addCatalogContainer(&result, containerIndexes, channel, nil)
 		}
+	}
+	if publicOnly {
+		result.Issues = append(result.Issues, unlistedSelectedParents(guildID, guildConfig.Include, parents)...)
 	}
 
 	var fatalErrors []error
@@ -132,6 +156,9 @@ func DiscoverCatalog(
 		}
 	} else {
 		for _, thread := range active {
+			if publicOnly && (thread.Type == channelTypePrivateThread || !ContainerIncluded(guildConfig, thread.ParentID, "")) {
+				continue
+			}
 			if thread.ParentID == "" {
 				malformedErr := fmt.Errorf("%w: active thread %s has no parent ID", ErrMalformedCatalog, thread.ID)
 				result.Issues = append(result.Issues, newCatalogIssue(CatalogScopeActiveThreads, guildID, "", malformedErr))
@@ -157,11 +184,14 @@ func DiscoverCatalog(
 	}
 
 	for _, parent := range orderedCatalogParents(channels) {
+		if publicOnly && !ContainerIncluded(guildConfig, parent.ID, "") {
+			continue
+		}
 		if _, ok := result.ThreadCatalog[parent.ID]; !ok {
 			result.ThreadCatalog[parent.ID] = ThreadCatalogState{}
 		}
 		archiveKinds := []bool{false}
-		if parent.Type == channelTypeGuildText {
+		if parent.Type == channelTypeGuildText && !publicOnly {
 			archiveKinds = append(archiveKinds, true)
 		}
 		for _, private := range archiveKinds {
@@ -178,6 +208,9 @@ func DiscoverCatalog(
 			newWatermark, scanErr := discoverArchive(
 				ctx, api, parent, private, priorWatermark, full,
 				func(thread Channel) error {
+					if publicOnly && thread.Type == channelTypePrivateThread {
+						return nil
+					}
 					if err := recordCatalogThreadParent(threadParents, thread.ID, thread.ParentID); err != nil {
 						return err
 					}
@@ -189,7 +222,8 @@ func DiscoverCatalog(
 			)
 			if scanErr != nil {
 				issue := newCatalogIssue(scope, guildID, parent.ID, scanErr)
-				if issue.Kind == CatalogIssueForbidden || issue.Kind == CatalogIssueUnknownChannel {
+				issue.ParentName = parent.Name
+				if issue.Kind == CatalogIssueForbidden || issue.Kind == CatalogIssueUnknownChannel || channelFetchFailure(scanErr) {
 					issue.Fatal = false
 				}
 				result.Issues = append(result.Issues, issue)
@@ -211,7 +245,35 @@ func DiscoverCatalog(
 		}
 	}
 
+	for id, parent := range scan.knownParents {
+		if _, found := threadParents[id]; !found {
+			threadParents[id] = parent
+		}
+	}
+	for i := range result.Issues {
+		if result.Issues[i].ParentID != "" {
+			result.Issues[i].Selected = archiveMayContainSelectedThread(guildConfig, result.Issues[i].ParentID, parents, threadParents)
+		}
+	}
 	return result, errors.Join(fatalErrors...)
+}
+
+func archiveMayContainSelectedThread(guild config.DiscordGuildConfig, parentID string, parents map[string]Channel, threadParents map[string]string) bool {
+	if ContainerIncluded(guild, "", parentID) {
+		return true
+	}
+	for _, id := range guild.Include {
+		if slices.Contains(guild.Exclude, id) {
+			continue
+		}
+		if _, isParent := parents[id]; isParent {
+			continue
+		}
+		if knownParent, known := threadParents[id]; !known || knownParent == parentID {
+			return true
+		}
+	}
+	return false
 }
 
 func discoverArchive(
@@ -325,14 +387,16 @@ func isThreadMessageContainer(channelType int) bool {
 		channelType == channelTypePrivateThread
 }
 
-func isThreadCatalogParent(channelType int) bool {
+// IsThreadCatalogParent reports whether a channel type can own threads and is
+// selectable as a collection parent.
+func IsThreadCatalogParent(channelType int) bool {
 	return isTopLevelMessageContainer(channelType) || channelType == channelTypeGuildForum || channelType == channelTypeGuildMedia
 }
 
 func orderedCatalogParents(channels []Channel) []Channel {
 	parents := make([]Channel, 0, len(channels))
 	for _, channel := range channels {
-		if isThreadCatalogParent(channel.Type) {
+		if IsThreadCatalogParent(channel.Type) {
 			parents = append(parents, channel)
 		}
 	}
@@ -438,6 +502,26 @@ func mergeThreadMetadata(existing, incoming *ThreadMetadata) *ThreadMetadata {
 	return &merged
 }
 
+// unlistedSelectedParents reports selected parents the guild no longer lists.
+// Public collection never probes them with older access evidence, so the
+// issue is the caller's only signal that the channel was deleted or hidden.
+func unlistedSelectedParents(guildID string, selected []string, listed map[string]Channel) []CatalogIssue {
+	var issues []CatalogIssue
+	for _, id := range selected {
+		if channel, ok := listed[id]; ok && IsThreadCatalogParent(channel.Type) {
+			continue
+		}
+		issues = append(issues, CatalogIssue{
+			Scope:    CatalogScopeGuildChannels,
+			Kind:     CatalogIssueUnknownChannel,
+			GuildID:  guildID,
+			ParentID: id,
+			Err:      fmt.Errorf("selected Discord channel %s is not a listed message or thread parent", id),
+		})
+	}
+	return issues
+}
+
 func newCatalogIssue(scope CatalogScope, guildID, parentID string, err error) CatalogIssue {
 	issue := CatalogIssue{
 		Scope:    scope,
@@ -459,8 +543,7 @@ func newCatalogIssue(scope CatalogScope, guildID, parentID string, err error) Ca
 		issue.Kind = CatalogIssueMalformedPage
 		return issue
 	}
-	var apiErr *APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[*APIError](err); ok {
 		issue.StatusCode = apiErr.StatusCode
 		issue.DiscordCode = apiErr.Code
 		switch apiErr.StatusCode {

@@ -17,7 +17,7 @@ func TestIsSQLiteError_ValueForm(t *testing.T) {
 	}
 
 	// Wrap the error
-	wrappedErr := fmt.Errorf("insert failed: %w", sqliteErr)
+	wrappedErr := errors.Join(sqliteErr)
 
 	// sqlite3.Error.Error() returns the code description, e.g. "constraint failed"
 	assert.True(t, isSQLiteError(wrappedErr, "constraint failed"),
@@ -33,15 +33,11 @@ func TestIsSQLiteError_PointerForm(t *testing.T) {
 		Code:         sqlite3.ErrConstraint,
 		ExtendedCode: sqlite3.ErrConstraintForeignKey,
 	}
-
-	// Wrap the error
-	wrappedErr := fmt.Errorf("insert failed: %w", sqliteErr)
-
 	// sqlite3.Error.Error() returns the code description, e.g. "constraint failed"
-	assert.True(t, isSQLiteError(wrappedErr, "constraint failed"),
+	assert.True(t, isSQLiteError(sqliteErr, "constraint failed"),
 		"isSQLiteError should match constraint error via pointer, got: %v", sqliteErr.Error())
 
-	assert.False(t, isSQLiteError(wrappedErr, "no such table"),
+	assert.False(t, isSQLiteError(sqliteErr, "no such table"),
 		"isSQLiteError should not match unrelated substring via pointer")
 }
 
@@ -62,10 +58,6 @@ func TestIsSQLiteError_NonSQLiteError(t *testing.T) {
 	plainErr := errors.New("some other error")
 
 	assert.False(t, isSQLiteError(plainErr, "error"), "isSQLiteError should return false for non-sqlite errors")
-}
-
-func TestIsSQLiteError_NilError(t *testing.T) {
-	assert.False(t, isSQLiteError(nil, "anything"), "isSQLiteError should return false for nil error")
 }
 
 func TestSQLiteDialect_IsBusyError(t *testing.T) {

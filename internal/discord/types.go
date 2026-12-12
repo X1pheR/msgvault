@@ -2,7 +2,8 @@ package discord
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"time"
 )
 
@@ -11,6 +12,7 @@ type API interface {
 	Me(ctx context.Context) (User, error)
 	Guilds(ctx context.Context) ([]Guild, error)
 	Guild(ctx context.Context, guildID string) (Guild, error)
+	GuildWithCounts(ctx context.Context, guildID string) (Guild, error)
 	GuildChannels(ctx context.Context, guildID string) ([]Channel, error)
 	ActiveThreads(ctx context.Context, guildID string) ([]Channel, error)
 	ArchivedThreads(ctx context.Context, channelID string, private bool, before ArchiveCursor) (ThreadPage, error)
@@ -41,38 +43,51 @@ type User struct {
 }
 
 // Guild contains the metadata needed to bind and display a Discord source.
+// ApproximateMemberCount is Discord's own estimate of guild membership and is
+// populated only for responses requested with counts.
 type Guild struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Icon        string   `json:"icon"`
-	OwnerID     string   `json:"owner_id"`
-	Description string   `json:"description"`
-	Features    []string `json:"features"`
-	Unavailable bool     `json:"unavailable"`
+	ID                     string   `json:"id"`
+	Name                   string   `json:"name"`
+	Icon                   string   `json:"icon"`
+	OwnerID                string   `json:"owner_id"`
+	Description            string   `json:"description"`
+	Features               []string `json:"features"`
+	Unavailable            bool     `json:"unavailable"`
+	ApproximateMemberCount int      `json:"approximate_member_count"`
 }
 
 // Channel contains catalog and conversation metadata for guild channels and
 // threads. Discord categories are represented here for catalog context but are
 // not made message containers by the importer.
 type Channel struct {
-	ID                   string           `json:"id"`
-	Type                 int              `json:"type"`
-	GuildID              string           `json:"guild_id"`
-	Position             int              `json:"position"`
-	Name                 string           `json:"name"`
-	Topic                string           `json:"topic"`
-	NSFW                 bool             `json:"nsfw"`
-	LastMessageID        string           `json:"last_message_id"`
-	ParentID             string           `json:"parent_id"`
-	OwnerID              string           `json:"owner_id"`
-	RateLimitPerUser     int              `json:"rate_limit_per_user"`
-	MessageCount         int              `json:"message_count"`
-	MemberCount          int              `json:"member_count"`
-	Flags                int              `json:"flags"`
-	AppliedTags          []string         `json:"applied_tags"`
-	AvailableTags        []ForumTag       `json:"available_tags"`
-	DefaultReactionEmoji *DefaultReaction `json:"default_reaction_emoji"`
-	ThreadMetadata       *ThreadMetadata  `json:"thread_metadata"`
+	ID                   string                `json:"id"`
+	Type                 int                   `json:"type"`
+	GuildID              string                `json:"guild_id"`
+	Position             int                   `json:"position"`
+	Name                 string                `json:"name"`
+	Topic                string                `json:"topic"`
+	NSFW                 bool                  `json:"nsfw"`
+	LastMessageID        string                `json:"last_message_id"`
+	ParentID             string                `json:"parent_id"`
+	OwnerID              string                `json:"owner_id"`
+	RateLimitPerUser     int                   `json:"rate_limit_per_user"`
+	MessageCount         int                   `json:"message_count"`
+	MemberCount          int                   `json:"member_count"`
+	Flags                int                   `json:"flags"`
+	AppliedTags          []string              `json:"applied_tags"`
+	AvailableTags        []ForumTag            `json:"available_tags"`
+	DefaultReactionEmoji *DefaultReaction      `json:"default_reaction_emoji"`
+	ThreadMetadata       *ThreadMetadata       `json:"thread_metadata"`
+	PermissionOverwrites []PermissionOverwrite `json:"permission_overwrites"`
+}
+
+// PermissionOverwrite is provider-reported channel access metadata. Its
+// presence does not establish visibility to a host application's readers.
+type PermissionOverwrite struct {
+	ID    string `json:"id"`
+	Type  int    `json:"type"`
+	Allow string `json:"allow"`
+	Deny  string `json:"deny"`
 }
 
 type ForumTag struct {
@@ -139,6 +154,7 @@ type MirrorProvenance struct {
 }
 
 type Message struct {
+	MirrorProvenance  *MirrorProvenance `json:"mirror_provenance,omitempty"`
 	ID                string            `json:"id"`
 	ChannelID         string            `json:"channel_id"`
 	GuildID           string            `json:"guild_id"`
@@ -158,19 +174,18 @@ type Message struct {
 	Pinned            bool              `json:"pinned"`
 	WebhookID         string            `json:"webhook_id"`
 	Type              int               `json:"type"`
-	Activity          json.RawMessage   `json:"activity"`
-	Application       json.RawMessage   `json:"application"`
+	Activity          jsontext.Value    `json:"activity"`
+	Application       jsontext.Value    `json:"application"`
 	ApplicationID     string            `json:"application_id"`
 	MessageReference  *MessageReference `json:"message_reference"`
 	Flags             int               `json:"flags"`
 	ReferencedMessage *Message          `json:"referenced_message"`
-	Interaction       json.RawMessage   `json:"interaction"`
+	Interaction       jsontext.Value    `json:"interaction"`
 	Thread            *Channel          `json:"thread"`
-	Components        json.RawMessage   `json:"components"`
+	Components        jsontext.Value    `json:"components"`
 	StickerItems      []StickerItem     `json:"sticker_items"`
 	Poll              *Poll             `json:"poll"`
-	MirrorProvenance  *MirrorProvenance `json:"mirror_provenance,omitempty"`
-	Raw               json.RawMessage   `json:"-"`
+	Raw               jsontext.Value    `json:"-"`
 }
 
 // UnmarshalJSON retains the complete API object while decoding the fields the
@@ -183,7 +198,7 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*m = Message(decoded)
-	m.Raw = append(json.RawMessage(nil), data...)
+	m.Raw = append(jsontext.Value(nil), data...)
 	return nil
 }
 

@@ -3,18 +3,19 @@
 package sqlitevec
 
 import (
-	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/msgvault/internal/testutil"
 )
 
 func TestMigrate_FreshAndIdempotent(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "vectors.db")
 
@@ -25,15 +26,108 @@ func TestMigrate_FreshAndIdempotent(t *testing.T) {
 
 	for _, tbl := range []string{
 		"index_generations", "embeddings", "embed_runs",
-		"embed_watermark", "vectors_vec_d768", "schema_version",
+		"embed_watermark", "vectors_vec_d768", "vector_accelerators", "schema_version",
 	} {
 		var name string
-		err := db.QueryRow(`SELECT name FROM sqlite_master WHERE name = ?`, tbl).Scan(&name)
+		err := db.QueryRowContext(t.Context(), `SELECT name FROM sqlite_master WHERE name = ?`, tbl).Scan(&name)
 		require.NoErrorf(t, err, "table %s missing", tbl)
 	}
 
 	// Idempotent: running again must not error.
 	require.NoError(t, Migrate(ctx, db, 768), "second migrate")
+}
+
+func TestMigrate_ReclaimsRetiredDocumentVectors(t *testing.T) {
+	db := openTestDB(t, filepath.Join(t.TempDir(), "vectors.db"))
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	_, err := db.ExecContext(t.Context(), schemaSQL)
+	require.NoError(t, err)
+	retiredSchema, err := os.ReadFile("testdata/retired_document_vectors.sql")
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), string(retiredSchema))
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `INSERT INTO document_vector_embeddings (token, generation_id, dimension)
+		VALUES ('retired-4', 1, 4), ('retired-8', 2, 8);
+		CREATE VIRTUAL TABLE document_vectors_vec_d4 USING vec0(generation_id INTEGER PARTITION KEY, document_vector_id INTEGER PRIMARY KEY, embedding FLOAT[4] distance_metric=cosine);
+		CREATE VIRTUAL TABLE document_vectors_vec_d8 USING vec0(generation_id INTEGER PARTITION KEY, document_vector_id INTEGER PRIMARY KEY, embedding FLOAT[8] distance_metric=cosine);
+		INSERT INTO document_vectors_vec_d4(generation_id, document_vector_id, embedding) VALUES (1, 1, '[1,0,0,0]');
+		INSERT INTO document_vectors_vec_d8(generation_id, document_vector_id, embedding) VALUES (2, 2, '[1,0,0,0,0,0,0,0]')`)
+	require.NoError(t, err)
+
+	for range 2 {
+		require.NoError(t, Migrate(t.Context(), db, 4))
+		var remaining int
+		require.NoError(t, db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM sqlite_master
+			WHERE name = 'document_vector_embeddings' OR name GLOB 'document_vectors_vec_d*'`).Scan(&remaining))
+		assert.Zero(t, remaining, "retired vectors and their shadow tables are reclaimed")
+	}
+}
+
+func TestMigrate_EmbeddingTriggersMaintainCountAndRevision(t *testing.T) {
+	db := openTestDB(t, filepath.Join(t.TempDir(), "vectors.db"))
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	require.NoError(t, Migrate(t.Context(), db, 4))
+
+	result, err := db.ExecContext(t.Context(), `INSERT INTO index_generations
+		(model, dimension, fingerprint, started_at, state)
+		VALUES ('model', 4, 'fingerprint', 1, 'active')`)
+	require.NoError(t, err)
+	generationID, err := result.LastInsertId()
+	require.NoError(t, err)
+
+	_, err = db.ExecContext(t.Context(), `INSERT INTO embeddings
+		(generation_id, message_id, chunk_index, embedded_at, source_char_len)
+		VALUES (?, 10, 0, 1, 4), (?, 10, 1, 1, 4)`, generationID, generationID)
+	require.NoError(t, err)
+	assertGenerationVectorState(t, db, generationID, 2, 2)
+
+	_, err = db.ExecContext(t.Context(), `UPDATE embeddings SET message_id = 11
+		WHERE generation_id = ? AND chunk_index = 1`, generationID)
+	require.NoError(t, err)
+	assertGenerationVectorState(t, db, generationID, 2, 3)
+
+	_, err = db.ExecContext(t.Context(), `DELETE FROM embeddings
+		WHERE generation_id = ? AND chunk_index = 0`, generationID)
+	require.NoError(t, err)
+	assertGenerationVectorState(t, db, generationID, 1, 4)
+}
+
+func TestMigrateAcceleratorMetadataRollsBackFailedBackfill(t *testing.T) {
+	db := openTestDB(t, filepath.Join(t.TempDir(), "vectors.db"))
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	_, err := db.ExecContext(t.Context(), `CREATE TABLE index_generations (
+		id INTEGER PRIMARY KEY,
+		model TEXT NOT NULL,
+		dimension INTEGER NOT NULL,
+		fingerprint TEXT NOT NULL,
+		started_at INTEGER NOT NULL,
+		state TEXT NOT NULL,
+		message_count INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE TABLE embeddings (unexpected_column INTEGER)`)
+	require.NoError(t, err)
+
+	err = migrateAcceleratorMetadata(t.Context(), db)
+	require.ErrorContains(t, err, "initialize generation embedding counts")
+	hasCount, err := columnExists(t.Context(), db, "index_generations", "embedding_count")
+	require.NoError(t, err)
+	hasRevision, err := columnExists(t.Context(), db, "index_generations", "vector_revision")
+	require.NoError(t, err)
+	assert.False(t, hasCount, "failed backfill must roll back the count column")
+	assert.False(t, hasRevision, "failed backfill must roll back the revision column")
+}
+
+func assertGenerationVectorState(
+	t *testing.T,
+	db *sql.DB,
+	generationID, wantCount, wantRevision int64,
+) {
+	t.Helper()
+	var count, revision int64
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT embedding_count, vector_revision
+		FROM index_generations WHERE id = ?`, generationID).Scan(&count, &revision))
+	assert.Equal(t, wantCount, count)
+	assert.Equal(t, wantRevision, revision)
 }
 
 // TestMigrate_LegacyToChunked builds a pre-chunking vectors.db
@@ -53,7 +147,7 @@ func TestMigrate_FreshAndIdempotent(t *testing.T) {
 func TestMigrate_LegacyToChunked(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "legacy.db")
 	db := openTestDB(t, path)
 	t.Cleanup(func() { _ = db.Close() })
@@ -135,6 +229,7 @@ func TestMigrate_LegacyToChunked(t *testing.T) {
 
 	// Run the migration.
 	require.NoError(Migrate(ctx, db, 768), "Migrate")
+	assertGenerationVectorState(t, db, 1, 2, 0)
 
 	// embeddings now has the chunked-layout columns, and the legacy
 	// rows survived as chunk_index=0 with embedding_id == old message_id.
@@ -202,7 +297,7 @@ func TestMigrate_LegacyToChunked(t *testing.T) {
 func TestMigrate_LegacyToChunked_MultiGenerationCollision(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "legacy.db")
 	db := openTestDB(t, path)
 	t.Cleanup(func() { _ = db.Close() })
@@ -312,14 +407,15 @@ func TestMigrate_LegacyToChunked_MultiGenerationCollision(t *testing.T) {
 }
 
 func TestMigrate_CreatesDimensionSpecificVecTable(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	db := openTestDB(t, filepath.Join(t.TempDir(), "v.db"))
 	t.Cleanup(func() { _ = db.Close() })
 
 	require.NoError(t, Migrate(ctx, db, 768), "migrate 768")
 	require.NoError(t, EnsureVectorTable(ctx, db, 1024), "ensure 1024")
 	var name string
-	err := db.QueryRow(
+	err := db.QueryRowContext(
+		t.Context(),
 		`SELECT name FROM sqlite_master WHERE name = 'vectors_vec_d1024'`).Scan(&name)
 	assert.NoError(t, err, "vectors_vec_d1024 not created")
 }
@@ -337,7 +433,7 @@ func TestMigrate_KeepsDeadPendingEmbeddings(t *testing.T) {
 	require := require.
 		New(t)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "vectors.db")
 	db := openTestDB(t, path)
 	t.Cleanup(func() { _ = db.Close() })
@@ -371,6 +467,7 @@ func TestMigrate_KeepsDeadPendingEmbeddings(t *testing.T) {
 
 func openTestDB(t *testing.T, path string) *sql.DB {
 	t.Helper()
+	testutil.SkipIfPostgres(t, "SQLite fixtures require SQLite")
 	require.NoError(t, RegisterExtension(), "register")
 	db, err := sql.Open(DriverName(), path)
 	require.NoError(t, err, "open")
@@ -391,7 +488,7 @@ func openTestDB(t *testing.T, path string) *sql.DB {
 func TestForeignKeys_PerConnection(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "vectors.db")
 

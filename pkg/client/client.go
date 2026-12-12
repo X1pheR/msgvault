@@ -198,6 +198,44 @@ func (c *Client) APIClient() runtime.APIClient {
 	return c.apiClient
 }
 
+// RunQueryOutcome contains rows for an immediate result or a cache-build job
+// when the query is accepted for asynchronous refresh. Exactly one field is set.
+type RunQueryOutcome struct {
+	Result   *generated.RunQueryResponse
+	Accepted *generated.CacheBuildAccepted
+}
+
+// RunQueryWithAccepted handles both successful query statuses. The generated
+// RunQuery convenience method returns only rows and treats a valid 202 as an
+// error; callers that may need a cache build should use this method instead.
+func (c *Client) RunQueryWithAccepted(
+	ctx context.Context,
+	options *generated.RunQueryRequestOptions,
+	reqEditors ...runtime.RequestEditorFn,
+) (*RunQueryOutcome, error) {
+	resp, err := c.RunQueryWithResponse(ctx, options, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, errors.New("query: missing response")
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+		if resp.JSON200 == nil {
+			return nil, errors.New("query: missing result")
+		}
+		return &RunQueryOutcome{Result: resp.JSON200}, nil
+	case http.StatusAccepted:
+		if resp.JSON202 == nil || resp.JSON202.JobID == "" {
+			return nil, errors.New("query accepted without job_id")
+		}
+		return &RunQueryOutcome{Accepted: resp.JSON202}, nil
+	default:
+		return nil, fmt.Errorf("query: unexpected status %d", resp.StatusCode)
+	}
+}
+
 // AddAccount accepts both documented success statuses. The generated
 // convenience method treats only 201 as success even though the daemon returns
 // 200 when the account already exists.
@@ -246,6 +284,84 @@ func (c *Client) ImportMeeting(
 	return nil, fmt.Errorf("import meeting: %w", err)
 }
 
+// ImportMessage accepts both documented success statuses. The generated
+// convenience method treats only 201 as success even though an idempotent
+// update returns 200.
+func (c *Client) ImportMessage(
+	ctx context.Context,
+	options *generated.ImportMessageRequestOptions,
+	reqEditors ...runtime.RequestEditorFn,
+) (*generated.ImportMessageResponseJSON, error) {
+	resp, err := c.ImportMessageWithResponse(ctx, options, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	if resp.JSON201 != nil {
+		return resp.JSON201, nil
+	}
+	if resp.JSON200 != nil {
+		return resp.JSON200, nil
+	}
+	err = runtime.NewClientAPIError(
+		fmt.Errorf("unexpected status code: %d", resp.StatusCode),
+		runtime.WithStatusCode(resp.StatusCode))
+	return nil, fmt.Errorf("import message: %w", err)
+}
+
+// ImportMuesli accepts both documented success statuses. The generated
+// convenience method treats only 201 as success; registration and idempotent
+// updates return 200.
+func (c *Client) ImportMuesli(
+	ctx context.Context,
+	options *generated.ImportMuesliRequestOptions,
+	reqEditors ...runtime.RequestEditorFn,
+) (*generated.ImportMuesliResponseJSON, error) {
+	resp, err := c.ImportMuesliWithResponse(ctx, options, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	if len(resp.Body) == 0 {
+		return nil, errors.New("import muesli: empty response")
+	}
+	if resp.JSON201 != nil {
+		return resp.JSON201, nil
+	}
+	if resp.JSON200 != nil {
+		return resp.JSON200, nil
+	}
+	err = runtime.NewClientAPIError(
+		fmt.Errorf("unexpected status code: %d", resp.StatusCode),
+		runtime.WithStatusCode(resp.StatusCode))
+	return nil, fmt.Errorf("import muesli: %w", err)
+}
+
+// ImportHex accepts both documented success statuses. The generated
+// convenience method treats only 201 as success; registration and idempotent
+// updates return 200.
+func (c *Client) ImportHex(
+	ctx context.Context,
+	options *generated.ImportHexRequestOptions,
+	reqEditors ...runtime.RequestEditorFn,
+) (*generated.ImportHexResponseJSON, error) {
+	resp, err := c.ImportHexWithResponse(ctx, options, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	if len(resp.Body) == 0 {
+		return nil, errors.New("import hex: empty response")
+	}
+	if resp.JSON201 != nil {
+		return resp.JSON201, nil
+	}
+	if resp.JSON200 != nil {
+		return resp.JSON200, nil
+	}
+	err = runtime.NewClientAPIError(
+		fmt.Errorf("unexpected status code: %d", resp.StatusCode),
+		runtime.WithStatusCode(resp.StatusCode))
+	return nil, fmt.Errorf("import hex: %w", err)
+}
+
 // StageDeletion accepts both documented success statuses. The generated
 // convenience method treats only 201 as success even though the daemon
 // returns 200 for dry-run staging requests.
@@ -292,6 +408,29 @@ func (c *Client) CreatePerson(
 		fmt.Errorf("unexpected status code: %d", resp.StatusCode),
 		runtime.WithStatusCode(resp.StatusCode))
 	return nil, fmt.Errorf("create person: %w", err)
+}
+
+// CreateStandalonePerson accepts both documented creation successes: 201 for
+// a new person and 200 for an unchanged match with if_exists=return.
+func (c *Client) CreateStandalonePerson(
+	ctx context.Context,
+	options *generated.CreateStandalonePersonRequestOptions,
+	reqEditors ...runtime.RequestEditorFn,
+) (*generated.CreateStandalonePersonResponseJSON, error) {
+	resp, err := c.CreateStandalonePersonWithResponse(ctx, options, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	if resp.JSON201 != nil {
+		return resp.JSON201, nil
+	}
+	if resp.JSON200 != nil {
+		return resp.JSON200, nil
+	}
+	err = runtime.NewClientAPIError(
+		fmt.Errorf("unexpected status code: %d", resp.StatusCode),
+		runtime.WithStatusCode(resp.StatusCode))
+	return nil, fmt.Errorf("create standalone person: %w", err)
 }
 
 type httpClientDoer struct {

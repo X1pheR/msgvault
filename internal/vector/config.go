@@ -5,11 +5,40 @@
 package vector
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
+
+	"go.kenn.io/kit/embedconfig"
+	"go.kenn.io/kit/embedlocal"
+	"go.kenn.io/msgvault/internal/envutil"
+)
+
+// EmbeddingAPIFormat selects the request and response contract used by the
+// configured embedding endpoint.
+type EmbeddingAPIFormat string
+
+const (
+	// APIFormatOpenAI uses the OpenAI-compatible embeddings contract.
+	APIFormatOpenAI EmbeddingAPIFormat = "openai"
+	// APIFormatKit uses the Kit embedding server's /embed contract with
+	// document and query roles and requested dimensions.
+	APIFormatKit EmbeddingAPIFormat = "kit"
+	// APIFormatVoyageContextual uses Voyage contextualized embeddings.
+	APIFormatVoyageContextual EmbeddingAPIFormat = "voyage-contextual"
+	// contextPolicyVersion identifies the contextual document assembly policy.
+	contextPolicyVersion = 2
+	// Task prefixes are short provider instructions, not document content.
+	// Bounding them prevents one prefix from exhausting contextual request
+	// budgets before any source text can be assembled.
+	maxEmbeddingTaskPrefixUTF8Bytes = 4096
 )
 
 // preprocessVersion identifies the embed/preprocess.go implementation
@@ -38,6 +67,22 @@ const preprocessVersion = 1
 // splits the result into MaxInputChars-bounded chunks via ChunkText).
 const embedPolicyVersion = 1
 
+const (
+	defaultMultimodalEndpoint           = "https://api.voyageai.com/v1"
+	multimodalProviderAPIVersion        = 1
+	multimodalRoleMapVersion            = 1
+	multimodalSignatureAllowlistVersion = 1
+	multimodalContextPolicyVersion      = 1
+	multimodalInputPolicyVersion        = 1
+	// v2: eligibility moved to docbank media detection plus per-capability
+	// probed upload authority; still GIFs became independently eligible.
+	multimodalEligibilityPolicyVersion = 2
+
+	// Animated GIFs stay off unless the operator both opts in and supplies a
+	// manifest whose probe authorized them.
+	multimodalAnimatedGIFDefault = false
+)
+
 // Config is the top-level vector-search configuration, loaded from the
 // [vector] TOML table.
 type Config struct {
@@ -48,6 +93,8 @@ type Config struct {
 	Preprocess PreprocessConfig `toml:"preprocess"`
 	Search     SearchConfig     `toml:"search"`
 	Embed      EmbedConfig      `toml:"embed"`
+	Multimodal MultimodalConfig `toml:"multimodal"`
+	People     PeopleConfig     `toml:"people"`
 
 	// SkipExtensionCreate skips the `CREATE EXTENSION IF NOT EXISTS
 	// vector` step on the pgvector backend while still letting Migrate
@@ -58,18 +105,206 @@ type Config struct {
 	SkipExtensionCreate bool `toml:"skip_extension_create"`
 }
 
-// EmbeddingsConfig configures the external OpenAI-compatible
-// embedding endpoint used to convert message text into vectors.
+// MultimodalConfig is an independently enabled hosted visual-embedding lane.
+// Pointer booleans preserve the difference between an omitted option (use the
+// checked-in capability default) and an explicit operator opt-out.
+type MultimodalConfig struct {
+	Enabled   bool   `toml:"enabled"`
+	Provider  string `toml:"provider"`
+	Endpoint  string `toml:"endpoint"`
+	APIKeyEnv string `toml:"api_key_env"`
+	Model     string `toml:"model"`
+	Dimension int    `toml:"dimension"`
+	// CapabilitiesFile is the operator-probed Voyage capability manifest.
+	// Uploads fail closed without it.
+	CapabilitiesFile    string              `toml:"capabilities_file"`
+	MaxContextChars     int                 `toml:"max_context_chars"`
+	IncludeImages       *bool               `toml:"include_images"`
+	IncludeAnimatedGIFs *bool               `toml:"include_animated_gifs"`
+	IncludeVideo        *bool               `toml:"include_video"`
+	AllowImageQueries   *bool               `toml:"allow_image_queries"`
+	Scope               EmbedScopeConfig    `toml:"scope"`
+	Schedule            EmbedScheduleConfig `toml:"schedule"`
+}
+
+// UsesKit reports whether visual requests use Kit's client.
+func (m MultimodalConfig) UsesKit() bool { return m.Provider == "kit" || m.Provider == "vertex" }
+
+func configuredBool(value *bool, defaultValue bool) bool {
+	if value == nil {
+		return defaultValue
+	}
+	return *value
+}
+
+// ConfiguredImages and its siblings report the configured (default-resolved)
+// consent values independent of Multimodal.Enabled, for settings surfaces
+// that must show what WOULD take effect when the lane is enabled. Runtime
+// gating uses ImagesEnabled and friends, which also require Enabled.
+func (m MultimodalConfig) ConfiguredImages() bool       { return m.configuredImages() }
+func (m MultimodalConfig) ConfiguredAnimatedGIFs() bool { return m.configuredAnimatedGIFs() }
+func (m MultimodalConfig) ConfiguredVideo() bool        { return m.configuredVideo() }
+func (m MultimodalConfig) ConfiguredImageQueries() bool { return m.configuredImageQueries() }
+
+func (m MultimodalConfig) configuredImages() bool {
+	return configuredBool(m.IncludeImages, true)
+}
+
+func (m MultimodalConfig) configuredAnimatedGIFs() bool {
+	return configuredBool(m.IncludeAnimatedGIFs, multimodalAnimatedGIFDefault)
+}
+
+func (m MultimodalConfig) configuredVideo() bool {
+	return configuredBool(m.IncludeVideo, true)
+}
+
+func (m MultimodalConfig) configuredImageQueries() bool {
+	return configuredBool(m.AllowImageQueries, true)
+}
+
+// ImagesEnabled reports effective runtime consent for still-image documents.
+func (m MultimodalConfig) ImagesEnabled() bool {
+	return m.Enabled && m.configuredImages()
+}
+
+// AnimatedGIFsEnabled reports effective runtime consent for animated GIFs.
+func (m MultimodalConfig) AnimatedGIFsEnabled() bool {
+	return m.Enabled && m.configuredAnimatedGIFs()
+}
+
+// VideoEnabled reports effective runtime consent for direct video documents.
+func (m MultimodalConfig) VideoEnabled() bool {
+	return m.Enabled && m.configuredVideo()
+}
+
+// ImageQueriesEnabled reports effective runtime consent for image queries.
+func (m MultimodalConfig) ImageQueriesEnabled() bool {
+	return m.Enabled && m.configuredImageQueries()
+}
+
+// EmbeddingsConfig configures the external embedding endpoint used to convert
+// message text into vectors.
 type EmbeddingsConfig struct {
-	Endpoint      string        `toml:"endpoint"`
-	APIKeyEnv     string        `toml:"api_key_env"`
-	Model         string        `toml:"model"`
-	Dimension     int           `toml:"dimension"`
-	BatchSize     int           `toml:"batch_size"`
-	Timeout       time.Duration `toml:"timeout"`
-	MaxRetries    int           `toml:"max_retries"`
-	MaxInputChars int           `toml:"max_input_chars"`
-	ETAWindow     int           `toml:"eta_window"`
+	VectorIdentity string             `toml:"-"`
+	LocalOnly      bool               `toml:"local_only"`
+	APIFormat      EmbeddingAPIFormat `toml:"api_format"`
+	Endpoint       string             `toml:"endpoint"`
+	APIKeyEnv      string             `toml:"api_key_env"`
+	Model          string             `toml:"model"`
+	DocumentPrefix string             `toml:"document_prefix"`
+	QueryPrefix    string             `toml:"query_prefix"`
+	Dimension      int                `toml:"dimension"`
+	BatchSize      int                `toml:"batch_size"`
+	Timeout        time.Duration      `toml:"timeout"`
+	MaxRetries     int                `toml:"max_retries"`
+	MaxInputChars  int                `toml:"max_input_chars"`
+	ETAWindow      int                `toml:"eta_window"`
+}
+
+// EffectiveAPIFormat returns the configured API format, defaulting to the
+// legacy OpenAI-compatible contract when api_format is omitted.
+func (e EmbeddingsConfig) EffectiveAPIFormat() EmbeddingAPIFormat {
+	if e.APIFormat == "" {
+		return APIFormatOpenAI
+	}
+	return e.APIFormat
+}
+
+// PerMessage reports whether the format embeds message chunks independently.
+func (f EmbeddingAPIFormat) PerMessage() bool {
+	return f == APIFormatOpenAI || f == APIFormatKit
+}
+
+// LocalCompatible reports whether the shared local server supports this recipe.
+func (e EmbeddingsConfig) LocalCompatible() bool {
+	if e.EffectiveAPIFormat() != APIFormatOpenAI || e.Dimension != 768 {
+		return false
+	}
+	switch e.Model {
+	case "nomic-embed-text", "nomic-embed-text:latest", "nomic-embed-text:v1.5":
+		return true
+	default:
+		return false
+	}
+}
+
+// IdentityDestination names the provider independently of a local server's port.
+func (e EmbeddingsConfig) IdentityDestination() string {
+	if e.LocalOnly {
+		return "http://local-embeddings.invalid/v1"
+	}
+	return e.Endpoint
+}
+
+// Validate checks embedding-provider settings without requiring the ordinary
+// message-vector lane to be enabled. Document vectors use the same provider
+// policy under their own enablement and consent controls.
+func (e EmbeddingsConfig) Validate() error {
+	switch e.EffectiveAPIFormat() {
+	case APIFormatOpenAI, APIFormatKit, APIFormatVoyageContextual:
+	default:
+		return fmt.Errorf("vector.embeddings.api_format: unknown format %q (supported: %q, %q, %q)",
+			e.APIFormat, APIFormatOpenAI, APIFormatKit, APIFormatVoyageContextual)
+	}
+	if e.EffectiveAPIFormat() == APIFormatVoyageContextual && e.Model != "voyage-context-4" {
+		return fmt.Errorf("vector.embeddings.model: api_format=%q requires %q, got %q",
+			APIFormatVoyageContextual, "voyage-context-4", e.Model)
+	}
+	if e.LocalOnly && !e.LocalCompatible() {
+		return errors.New("vector.embeddings.local_only: requires openai format, nomic-embed-text, and 768 dimensions")
+	}
+	if e.EffectiveAPIFormat() == APIFormatKit {
+		if err := ValidateKitBaseURL(e.Endpoint); err != nil {
+			return fmt.Errorf("vector.embeddings.endpoint: %w", err)
+		}
+	} else {
+		if e.IdentityDestination() == "" {
+			return errors.New("vector.embeddings.endpoint: required")
+		}
+		u, err := url.Parse(e.IdentityDestination())
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return errors.New("vector.embeddings.endpoint: must be an http or https URL with a host")
+		}
+		if u.User != nil {
+			return errors.New("vector.embeddings.endpoint: must not contain credentials")
+		}
+		if u.RawQuery != "" {
+			return errors.New("vector.embeddings.endpoint: must not contain a query")
+		}
+		if u.Fragment != "" {
+			return errors.New("vector.embeddings.endpoint: must not contain a fragment")
+		}
+	}
+	if e.Model == "" {
+		return fmt.Errorf("vector.embeddings.model: required (the index generation fingerprint is %q, which is ambiguous without a model name)", e.Fingerprint())
+	}
+	if len(e.DocumentPrefix) > maxEmbeddingTaskPrefixUTF8Bytes {
+		return fmt.Errorf("vector.embeddings.document_prefix: must be at most %d UTF-8 bytes, got %d",
+			maxEmbeddingTaskPrefixUTF8Bytes, len(e.DocumentPrefix))
+	}
+	if len(e.QueryPrefix) > maxEmbeddingTaskPrefixUTF8Bytes {
+		return fmt.Errorf("vector.embeddings.query_prefix: must be at most %d UTF-8 bytes, got %d",
+			maxEmbeddingTaskPrefixUTF8Bytes, len(e.QueryPrefix))
+	}
+	if e.Dimension <= 0 {
+		return fmt.Errorf("vector.embeddings.dimension: must be positive, got %d", e.Dimension)
+	}
+	if e.BatchSize <= 0 {
+		return fmt.Errorf("vector.embeddings.batch_size: must be positive, got %d", e.BatchSize)
+	}
+	return nil
+}
+
+// ValidateKitBaseURL checks the base URL used by Kit's embedding route.
+func ValidateKitBaseURL(endpoint string) error {
+	if err := (embedconfig.Deployment{API: embedconfig.APIKit, BaseURL: endpoint, TrustPrivateNetwork: true}).Validate(); err != nil {
+		return fmt.Errorf("invalid Kit endpoint: %w", err)
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/embed") || strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/embeddings") {
+		return errors.New("must be a base URL, without /embed or /embeddings")
+	}
+	return nil
 }
 
 // PreprocessConfig controls message text preprocessing before embedding.
@@ -191,7 +426,22 @@ type SearchConfig struct {
 	KPerSignal        int     `toml:"k_per_signal"`
 	SubjectBoost      float64 `toml:"subject_boost"`
 	MaxPageSizeHybrid *int    `toml:"max_page_size_hybrid"`
+	SQLiteAccelerator string  `toml:"sqlite_accelerator"`
+	ANNNProbe         int     `toml:"ann_nprobe"`
+	ANNOversample     int     `toml:"ann_oversample"`
+	ANNThreads        int     `toml:"ann_threads"`
 }
+
+// DefaultMaxPageSizeHybrid is the hybrid page cap applied when config.toml
+// omits max_page_size_hybrid. Settings suggests the same value when the cap
+// is switched back on, so the two cannot drift apart.
+const (
+	DefaultMaxPageSizeHybrid = 50
+	DefaultSQLiteAccelerator = "auto"
+	DefaultANNNProbe         = 8
+	DefaultANNOversample     = 8
+	MaxANNThreads            = 128
+)
 
 // MaxPageSizeHybridClamp returns the effective per-request limit
 // clamp: zero means "no clamp", a positive value means "clamp to N".
@@ -228,10 +478,21 @@ type EmbedScheduleConfig struct {
 // embedding generations. The zero value means the full corpus.
 type EmbedScopeConfig struct {
 	MessageTypes []string `toml:"message_types"`
+	// Accounts limits embedding to the given account identifiers (the same
+	// syntax the --account flag accepts). Identifiers live in config rather
+	// than source IDs so the file survives archive rebuilds that renumber
+	// sources; the command layer resolves them to SourceIDs against the
+	// open store at startup, where unknown identifiers are a hard error.
+	Accounts []string `toml:"accounts"`
+	// SourceIDs is the resolved form of Accounts (or of a CLI
+	// --account/--collection override), filled in by the command layer
+	// before the scope is used for building, coverage, or fingerprinting.
+	// It is never read from TOML.
+	SourceIDs []int64 `toml:"-"`
 }
 
 func (s EmbedScopeConfig) BuildScope() BuildScope {
-	return NewBuildScope(s.MessageTypes)
+	return NewBuildScope(s.MessageTypes, s.SourceIDs)
 }
 
 // Fingerprint returns the "<model>:<dimension>" identifier for the
@@ -246,6 +507,12 @@ func (e EmbeddingsConfig) Fingerprint() string {
 // GenerationFingerprint returns the full identifier used to compare an
 // index generation against the configured policy. Format:
 // "<model>:<dimension>:<preprocess>:c<max_input_chars>:e<embed_policy>".
+// Non-empty document or query prefixes add a hashed ":t<digest>" segment.
+// Kit generations add ":akit:d<digest>", where the digest names the
+// normalized server destination without storing it, so switching servers
+// with the same model, dimensions, and prefixes stales the old generation.
+// Contextual generations add
+// ":avoyage-contextual:v<context_policy_version>" before any scope segment.
 // Every segment is derived from the effective config (or a code-level
 // version constant), so changing the embedding model/dimension, any
 // preprocessing toggle, the truncation cap, or the embed-worker output
@@ -260,6 +527,10 @@ func (e EmbeddingsConfig) Fingerprint() string {
 // so two cap values produce two different embedding layouts and must
 // not share one generation.
 //
+// Person renderer policy is deliberately excluded: it is part of every
+// person document revision, so changing it rebuilds only the bounded person
+// corpus instead of forcing a paid full-message generation rebuild.
+//
 // embed_policy (the embedPolicyVersion constant) covers worker-side
 // changes that shift the vector layout for the same Preprocess output
 // — most notably the switch from one-vector-per-message-with-truncation
@@ -268,16 +539,108 @@ func (e EmbeddingsConfig) Fingerprint() string {
 // would silently accept new chunked entries from an upgraded worker.
 func (c *Config) GenerationFingerprint() string {
 	fp := fmt.Sprintf("%s:%s:c%d:e%d",
-		c.Embeddings.Fingerprint(), c.Preprocess.Fingerprint(), c.Embeddings.MaxInputChars, embedPolicyVersion)
+		c.Embeddings.Fingerprint(), c.Preprocess.Fingerprint(), c.Embeddings.MaxInputChars,
+		embedPolicyVersion)
+	if c.Embeddings.VectorIdentity != "" {
+		digest := sha256.Sum256([]byte(c.Embeddings.VectorIdentity))
+		fp += ":k" + hex.EncodeToString(digest[:])
+	} else if taskPrefixFingerprint := c.Embeddings.TaskPrefixFingerprint(); taskPrefixFingerprint != "" {
+		fp += ":t" + taskPrefixFingerprint
+	}
+	if c.Embeddings.EffectiveAPIFormat() == APIFormatKit {
+		fp += ":akit:d" + c.Embeddings.destinationFingerprint()
+	}
+	if c.Embeddings.EffectiveAPIFormat() == APIFormatVoyageContextual {
+		fp = fmt.Sprintf("%s:a%s:v%d", fp, APIFormatVoyageContextual, contextPolicyVersion)
+	}
 	if scopeFP := c.Embed.Scope.BuildScope().Fingerprint(); scopeFP != "" {
 		fp = fmt.Sprintf("%s:s%s", fp, scopeFP)
 	}
 	return fp
 }
 
-// Validate returns a descriptive error if the config is unusable.
-// Only called when Enabled is true; disabled configs are not checked.
+// GeminiQueryPrefix is the search query prefix for Gemini embedding models.
+const GeminiQueryPrefix = "task: search result | query: "
+
+var generationPolicyPattern = regexp.MustCompile(`^.+:[0-9]+:p([0-9]+)-[01]{6}:c[0-9]+:e([0-9]+)(:[kt][0-9a-f]{64})?(:akit:d[0-9a-f]{64}|:avoyage-contextual:v([0-9]+))?(:s(mt-[a-z0-9_,-]+(:src-[0-9,]+)?|src-[0-9,]+))?$`)
+
+// NewerGenerationPolicy reports whether a fingerprint has an unknown or newer policy.
+func NewerGenerationPolicy(fingerprint string) bool {
+	match := generationPolicyPattern.FindStringSubmatch(fingerprint)
+	if match == nil {
+		return true
+	}
+	newer := func(value string, current uint64) bool {
+		version, err := strconv.ParseUint(value, 10, 64)
+		return err != nil || version > current
+	}
+	return newer(match[1], preprocessVersion) || newer(match[2], embedPolicyVersion) || (match[5] != "" && newer(match[5], contextPolicyVersion))
+}
+
+// destinationFingerprint hashes the normalized embedding destination so
+// generation identity follows the server without recording its URL.
+func (e EmbeddingsConfig) destinationFingerprint() string {
+	destination := strings.TrimSpace(e.IdentityDestination())
+	if canonical, err := embedconfig.CanonicalEndpoint(destination, true); err == nil {
+		destination = canonical
+	}
+	digest := sha256.Sum256([]byte("embedding-destination-v1:" + destination))
+	return hex.EncodeToString(digest[:])
+}
+
+// TaskPrefixFingerprint identifies document/query task-prefix policy without
+// exposing configured prefix text. Empty policy deliberately has no identity
+// so existing generation fingerprints retain their exact legacy bytes.
+func (e EmbeddingsConfig) TaskPrefixFingerprint() string {
+	if e.DocumentPrefix == "" && e.QueryPrefix == "" {
+		return ""
+	}
+	encoded := fmt.Sprintf("embedding-prefix-v1:%d:%s:%d:%s",
+		len(e.DocumentPrefix), e.DocumentPrefix, len(e.QueryPrefix), e.QueryPrefix)
+	digest := sha256.Sum256([]byte(encoded))
+	return hex.EncodeToString(digest[:])
+}
+
+// AnyLaneEnabled reports whether either the ordinary text-vector lane or the
+// independently consented multimodal lane requires vector infrastructure.
+func (c *Config) AnyLaneEnabled() bool {
+	return c.Enabled || c.Multimodal.Enabled
+}
+
+// MultimodalGenerationFingerprint identifies only model-input policy. It
+// deliberately excludes the API-key environment variable, schedules, and the
+// enabled switch so operational changes cannot force a paid rebuild. Provider
+// API shape, normalized destination, model, media/context policy, and scope all
+// participate.
+func (c *Config) MultimodalGenerationFingerprint() string {
+	endpoint, err := normalizedMultimodalEndpoint(c.Multimodal.Endpoint)
+	if err != nil {
+		endpoint = strings.TrimSpace(c.Multimodal.Endpoint)
+	}
+	head := []string{
+		fmt.Sprintf("provider-api-v%d", multimodalProviderAPIVersion), strings.ToLower(strings.TrimSpace(c.Multimodal.Provider)), endpoint,
+		strings.TrimSpace(c.Multimodal.Model), strconv.Itoa(c.Multimodal.Dimension), fmt.Sprintf("role-map-v%d", multimodalRoleMapVersion),
+		fmt.Sprintf("signature-allowlist-v%d", multimodalSignatureAllowlistVersion), fmt.Sprintf("preprocess-v%d", preprocessVersion),
+	}
+	var context []string
+	if c.Multimodal.Provider == "voyage" {
+		context = []string{fmt.Sprintf("context-v%d", multimodalContextPolicyVersion), strconv.Itoa(c.Multimodal.MaxContextChars)}
+	}
+	tail := []string{fmt.Sprintf("input-v%d", multimodalInputPolicyVersion), fmt.Sprintf("eligibility-v%d", multimodalEligibilityPolicyVersion),
+		strconv.FormatBool(c.Multimodal.configuredImages()), strconv.FormatBool(c.Multimodal.configuredAnimatedGIFs()),
+		strconv.FormatBool(c.Multimodal.configuredVideo()), strconv.FormatBool(c.Multimodal.configuredImageQueries()), c.Multimodal.Scope.BuildScope().Fingerprint()}
+	segments := append(append(head, context...), tail...)
+	digest := sha256.Sum256([]byte(strings.Join(segments, "\x1f")))
+	return "visual-v1-" + hex.EncodeToString(digest[:])
+}
+
+// Validate returns a descriptive error if an enabled vector lane is unusable.
+// Disabled lane-specific settings are retained without activating or
+// validating hosted work.
 func (c *Config) Validate() error {
+	if !c.AnyLaneEnabled() {
+		return nil
+	}
 	// The concrete backend is selected at the command layer from the
 	// database DSN (SQLite → sqlite-vec, PostgreSQL → pgvector); this
 	// field is a declared marker, not the selector. Accept either known
@@ -287,23 +650,116 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("vector.backend: unknown backend %q (supported: \"sqlite-vec\", \"pgvector\")", c.Backend)
 	}
-	if c.Embeddings.Endpoint == "" {
-		return errors.New("vector.embeddings.endpoint: required")
+	if c.Multimodal.Enabled {
+		if err := c.Multimodal.validate(); err != nil {
+			return err
+		}
 	}
-	u, err := url.Parse(c.Embeddings.Endpoint)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return fmt.Errorf("vector.embeddings.endpoint: must be an http or https URL with a host (got %q)", c.Embeddings.Endpoint)
+	if !c.Enabled {
+		return nil
 	}
-	if c.Embeddings.Model == "" {
-		return fmt.Errorf("vector.embeddings.model: required (the index generation fingerprint is %q, which is ambiguous without a model name)", c.Embeddings.Fingerprint())
+	if err := c.Embeddings.Validate(); err != nil {
+		return err
 	}
-	if c.Embeddings.Dimension <= 0 {
-		return fmt.Errorf("vector.embeddings.dimension: must be positive, got %d", c.Embeddings.Dimension)
+	if c.People.Enabled {
+		if _, err := c.SemanticPersonEmbeddingProfile(); err != nil {
+			return err
+		}
 	}
-	if c.Embeddings.BatchSize <= 0 {
-		return fmt.Errorf("vector.embeddings.batch_size: must be positive, got %d", c.Embeddings.BatchSize)
+	switch c.Search.SQLiteAccelerator {
+	case "", "auto", "exact":
+	default:
+		return fmt.Errorf("vector.search.sqlite_accelerator: must be %q or %q, got %q",
+			"auto", "exact", c.Search.SQLiteAccelerator)
+	}
+	if c.Search.ANNNProbe < 0 || c.Search.ANNNProbe > 65_536 {
+		return fmt.Errorf("vector.search.ann_nprobe: zero selects the default; otherwise must be between 1 and 65536, got %d", c.Search.ANNNProbe)
+	}
+	if c.Search.ANNOversample < 0 || c.Search.ANNOversample > 128 {
+		return fmt.Errorf("vector.search.ann_oversample: zero selects the default; otherwise must be between 1 and 128, got %d", c.Search.ANNOversample)
+	}
+	if c.Search.ANNThreads < 0 || c.Search.ANNThreads > MaxANNThreads {
+		return fmt.Errorf("vector.search.ann_threads: zero selects the default; otherwise must be between 1 and %d, got %d", MaxANNThreads, c.Search.ANNThreads)
 	}
 	return nil
+}
+
+// Validate checks the multimodal lane settings without requiring the lane to
+// be enabled. The capability probe runs before enablement and must confirm
+// the provider and pinned destination before it reads or sends a credential.
+func (m MultimodalConfig) Validate() error { return m.validate() }
+
+func (m MultimodalConfig) validate() error {
+	if m.APIKeyEnv != "" && !envutil.ValidName(m.APIKeyEnv) {
+		return fmt.Errorf("vector.multimodal.api_key_env: must be a valid environment variable name, got %q", m.APIKeyEnv)
+	}
+	if m.Dimension != 1024 {
+		return fmt.Errorf("vector.multimodal.dimension: must be 1024, got %d", m.Dimension)
+	}
+	if !m.configuredImages() && !m.configuredAnimatedGIFs() && !m.configuredVideo() {
+		return errors.New("vector.multimodal: at least one document media type must be enabled")
+	}
+	if m.UsesKit() {
+		if err := (embedconfig.Deployment{API: embedconfig.API(m.Provider), BaseURL: m.Endpoint, TrustPrivateNetwork: true}).Validate(); err != nil {
+			return fmt.Errorf("vector.multimodal.endpoint: %w", err)
+		}
+		if strings.TrimSpace(m.Model) == "" {
+			return errors.New("vector.multimodal.model: required")
+		}
+		if m.Provider == "vertex" && !strings.HasPrefix(m.Model, "gemini-embedding-2") {
+			return errors.New("vector.multimodal.model: Vertex visual search requires gemini-embedding-2")
+		}
+		if m.configuredAnimatedGIFs() {
+			return errors.New("vector.multimodal.include_animated_gifs: only Voyage supports animated GIFs")
+		}
+		return nil
+	}
+	if m.Provider != "voyage" {
+		return fmt.Errorf("vector.multimodal.provider: must be voyage, kit, or vertex, got %q", m.Provider)
+	}
+	normalizedEndpoint, err := normalizedMultimodalEndpoint(m.Endpoint)
+	if err != nil {
+		return fmt.Errorf("vector.multimodal.endpoint: %w", err)
+	}
+	if normalizedEndpoint != defaultMultimodalEndpoint {
+		// The docbank transport pins the provider endpoint into the policy
+		// identity that capability manifests and consent cover. A proxy or
+		// alternate origin configured here would be silently ignored, so it
+		// is refused instead.
+		return fmt.Errorf("vector.multimodal.endpoint: only the pinned provider endpoint %s is supported (got %q)",
+			defaultMultimodalEndpoint, m.Endpoint)
+	}
+	if m.Model != "voyage-multimodal-3.5" {
+		return fmt.Errorf("vector.multimodal.model: must be %q, got %q", "voyage-multimodal-3.5", m.Model)
+	}
+	if m.MaxContextChars <= 0 {
+		return fmt.Errorf("vector.multimodal.max_context_chars: must be positive, got %d", m.MaxContextChars)
+	}
+	// Animated GIFs are an image subtype: the runtime media policy only
+	// admits animated media when still images are enabled, so an
+	// animated-only lane would reject every attachment yet still activate.
+	if m.configuredAnimatedGIFs() && !m.configuredImages() {
+		return errors.New("vector.multimodal.include_animated_gifs: requires include_images = true")
+	}
+	return nil
+}
+
+func normalizedMultimodalEndpoint(endpoint string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("must be an HTTPS URL with a host (got %q)", endpoint)
+	}
+	if strings.ToLower(u.Scheme) != "https" {
+		return "", fmt.Errorf("must use HTTPS (got %q)", endpoint)
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("must not contain credentials, query parameters, or a fragment (got %q)", endpoint)
+	}
+	path := strings.TrimRight(u.EscapedPath(), "/")
+	if path != "/v1" {
+		return "", fmt.Errorf("must end at the provider API root /v1 (got %q)", endpoint)
+	}
+	return "https://" + strings.ToLower(u.Host) + path, nil
 }
 
 // ApplyDefaults fills in sensible defaults for any zero-valued fields.
@@ -314,9 +770,15 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Embeddings.BatchSize == 0 {
 		c.Embeddings.BatchSize = 32
+		if c.Embeddings.LocalOnly {
+			c.Embeddings.BatchSize = embedlocal.BatchItems
+		}
 	}
 	if c.Embeddings.Timeout == 0 {
 		c.Embeddings.Timeout = 30 * time.Second
+		if c.Embeddings.LocalOnly {
+			c.Embeddings.Timeout = embedlocal.RequestTimeout
+		}
 	}
 	if c.Embeddings.MaxRetries == 0 {
 		c.Embeddings.MaxRetries = 3
@@ -337,20 +799,46 @@ func (c *Config) ApplyDefaults() {
 		c.Search.SubjectBoost = 2.0
 	}
 	if c.Search.MaxPageSizeHybrid == nil {
-		v := 50
+		v := DefaultMaxPageSizeHybrid
 		c.Search.MaxPageSizeHybrid = &v
+	}
+	if c.Search.SQLiteAccelerator == "" {
+		c.Search.SQLiteAccelerator = DefaultSQLiteAccelerator
+	}
+	if c.Search.ANNNProbe == 0 {
+		c.Search.ANNNProbe = DefaultANNNProbe
+	}
+	if c.Search.ANNOversample == 0 {
+		c.Search.ANNOversample = DefaultANNOversample
+	}
+	if c.Search.ANNThreads == 0 {
+		c.Search.ANNThreads = min(runtime.GOMAXPROCS(0), MaxANNThreads)
+	}
+	c.Multimodal.Provider = strings.ToLower(strings.TrimSpace(c.Multimodal.Provider))
+	if c.Multimodal.Provider == "" {
+		c.Multimodal.Provider = "voyage"
+	}
+	c.Multimodal.Endpoint = strings.TrimSpace(c.Multimodal.Endpoint)
+	if c.Multimodal.Provider == "voyage" && c.Multimodal.Endpoint == "" {
+		c.Multimodal.Endpoint = defaultMultimodalEndpoint
+	}
+	c.Multimodal.APIKeyEnv = strings.TrimSpace(c.Multimodal.APIKeyEnv)
+	endpointIdentity, endpointErr := normalizedMultimodalEndpoint(c.Multimodal.Endpoint)
+	if c.Multimodal.Provider == "voyage" && c.Multimodal.APIKeyEnv == "" && endpointErr == nil && endpointIdentity == defaultMultimodalEndpoint {
+		c.Multimodal.APIKeyEnv = "VOYAGE_API_KEY"
+	}
+	c.Multimodal.Model = strings.TrimSpace(c.Multimodal.Model)
+	if c.Multimodal.Provider == "voyage" && c.Multimodal.Model == "" {
+		c.Multimodal.Model = "voyage-multimodal-3.5"
+	}
+	if c.Multimodal.Dimension == 0 {
+		c.Multimodal.Dimension = 1024
+	}
+	if c.Multimodal.MaxContextChars == 0 {
+		c.Multimodal.MaxContextChars = 4000
 	}
 	// Preprocess booleans are *bool so unset (nil) means "default true"
 	// without overwriting an explicit false from the config file. The
 	// StripQuotesEnabled / StripSignaturesEnabled helpers resolve the
 	// effective value.
-}
-
-// APIKey resolves the API key from the env var named in APIKeyEnv.
-// Returns "" if APIKeyEnv is empty or the variable is unset.
-func (e EmbeddingsConfig) APIKey() string {
-	if e.APIKeyEnv == "" {
-		return ""
-	}
-	return lookupEnv(e.APIKeyEnv)
 }

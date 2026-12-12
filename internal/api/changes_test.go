@@ -51,6 +51,7 @@ func relaxChangeFeedRateLimit(t *testing.T, srv *Server) {
 	t.Cleanup(func() {
 		srv.rateLimiter.Close()
 		srv.changesRateLimiter.Close()
+		srv.mediaSearchRateLimiter.Close()
 	})
 }
 
@@ -116,7 +117,8 @@ func seedMoreChangedMessages(t *testing.T, st *store.Store, prefix string, count
 func setChangesWatermark(t *testing.T, st *store.Store, value string, ids ...int64) {
 	t.Helper()
 	for _, id := range ids {
-		_, err := st.DB().Exec(
+		_, err := st.DB().ExecContext(
+			t.Context(),
 			st.Rebind(`UPDATE messages SET content_changed_at = ? WHERE id = ?`), value, id)
 		require.NoErrorf(t, err, "set content_changed_at for message %d", id)
 	}
@@ -135,7 +137,8 @@ func setChangesWatermarkAt(t *testing.T, st *store.Store, when time.Time, ids ..
 		value = when.UTC().Format(store.SQLiteTimestampLayout)
 	}
 	for _, id := range ids {
-		_, err := st.DB().Exec(
+		_, err := st.DB().ExecContext(
+			t.Context(),
 			st.Rebind(`UPDATE messages SET content_changed_at = ? WHERE id = ?`), value, id)
 		require.NoErrorf(t, err, "set content_changed_at for message %d", id)
 	}
@@ -161,14 +164,15 @@ func seedChangedMessageAtID(t *testing.T, st *store.Store, id int64) int64 {
 			alter = fmt.Sprintf(
 				`ALTER TABLE messages ALTER COLUMN id SET MINVALUE %d RESTART WITH %d`, id, id)
 		}
-		_, err := st.DB().Exec(alter)
+		_, err := st.DB().ExecContext(t.Context(), alter)
 		require.NoErrorf(t, err, "reposition the messages identity sequence to %d", id)
 		got := seedChangedMessages(t, st, 1)[0]
 		require.Equalf(t, id, got, "the seeded message did not land on id %d", id)
 		return id
 	}
 	got := seedChangedMessages(t, st, 1)[0]
-	_, err := st.DB().Exec(
+	_, err := st.DB().ExecContext(
+		t.Context(),
 		st.Rebind(`UPDATE messages SET id = ? WHERE id = ?`), id, got)
 	require.NoErrorf(t, err, "move message %d to id %d", got, id)
 	return id
@@ -178,7 +182,8 @@ func seedChangedMessageAtID(t *testing.T, st *store.Store, id int64) int64 {
 // These are content columns, so the write also bumps the watermark.
 func setChangesMessageTimestamp(t *testing.T, st *store.Store, id int64, col string, value time.Time) {
 	t.Helper()
-	_, err := st.DB().Exec(
+	_, err := st.DB().ExecContext(
+		t.Context(),
 		st.Rebind(fmt.Sprintf(`UPDATE messages SET %s = ? WHERE id = ?`, col)), value, id)
 	require.NoErrorf(t, err, "set messages.%s for message %d", col, id)
 }
@@ -225,7 +230,7 @@ func changesArchiveUID(t *testing.T, srv *Server) string {
 	t.Helper()
 	identifier, ok := srv.store.(ArchiveIdentifier)
 	require.True(t, ok, "the change feed's store must be able to identify its archive")
-	uid, err := identifier.ArchiveUIDContext(context.Background())
+	uid, err := identifier.ArchiveUIDContext(t.Context())
 	require.NoError(t, err, "ArchiveUIDContext")
 	return uid
 }
@@ -234,7 +239,7 @@ func changesArchiveUID(t *testing.T, srv *Server) string {
 // after the row (at, id) — through the same codec the server publishes with.
 func changesCursor(t *testing.T, srv *Server, at time.Time, id int64) string {
 	t.Helper()
-	return encodeChangesCursor(changesArchiveUID(t, srv), store.ChangedMessagesAfter(at, id))
+	return encodeChangesCursor(changesArchiveUID(t, srv), store.ChangedMessagesAfter(at, id), "")
 }
 
 // changesInstantCursor builds the other position the server publishes: the
@@ -243,7 +248,7 @@ func changesCursor(t *testing.T, srv *Server, at time.Time, id int64) string {
 // absent cursor means with at zero.
 func changesInstantCursor(t *testing.T, srv *Server, at time.Time) string {
 	t.Helper()
-	return encodeChangesCursor(changesArchiveUID(t, srv), store.ChangedMessagesFrom(at))
+	return encodeChangesCursor(changesArchiveUID(t, srv), store.ChangedMessagesFrom(at), "")
 }
 
 // changesFarFuture is a cursor no watermark can reach, so a page requested with
@@ -302,14 +307,14 @@ func waitChangesBoundPast(t *testing.T, srv *Server, at time.Time) {
 					"transaction open", at)
 			return
 		}
-		time.Sleep(200 * time.Microsecond)
+		time.Sleep(200 * time.Microsecond) //nolint:kennlint // sleeptest: waits for the database clock and commit bound
 	}
 }
 
 // getChangesPage serves one feed request and decodes a successful response.
 func getChangesPage(t *testing.T, srv *Server, target string) ChangesResponse {
 	t.Helper()
-	w := doGet(srv, target)
+	w := doGet(t.Context(), srv, target)
 	require.Equalf(t, http.StatusOK, w.Code, "GET %s: %s", target, w.Body.String())
 	var resp ChangesResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp), "decode changes response")
@@ -331,6 +336,7 @@ func changedIDs(resp ChangesResponse) []int64 {
 // walked five at a time ends on a full page with nothing after it, and has_more
 // must say so.
 func TestChangesEndpoint_WalksEveryMessageExactlyOnce(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, st := newChangesServer(t)
@@ -380,6 +386,7 @@ func TestChangesEndpoint_WalksEveryMessageExactlyOnce(t *testing.T) {
 // TestChangesCursorRoundTripsSubSecondPrecision; what is checked here is the
 // position the server chose to publish, and that resending it moves the walk on.
 func TestChangesEndpoint_CursorRoundTripsFullPrecision(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, st := newChangesServer(t)
@@ -412,6 +419,7 @@ func TestChangesEndpoint_CursorRoundTripsFullPrecision(t *testing.T) {
 // a change committing after a later transaction's watermark was already
 // returned is missed, and no cursor arithmetic here can recover it.
 func TestChangesEndpoint_ResumeFromEarlierCursorRedelivers(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, st := newChangesServer(t)
@@ -440,11 +448,12 @@ func TestChangesEndpoint_ResumeFromEarlierCursorRedelivers(t *testing.T) {
 // the store returns a zero ServerTime for a non-positive limit, so a handler
 // that forwarded its raw limit would publish "0001-01-01T00:00:00Z" here.
 func TestChangesEndpoint_EmptyArchiveReturnsEchoableCursor(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, _ := newChangesServer(t)
 
-	w := doGet(srv, changesTarget("", 0))
+	w := doGet(t.Context(), srv, changesTarget("", 0))
 	require.Equalf(http.StatusOK, w.Code, "body: %s", w.Body.String())
 
 	var raw map[string]json.RawMessage
@@ -472,6 +481,7 @@ func TestChangesEndpoint_EmptyArchiveReturnsEchoableCursor(t *testing.T) {
 // request's cursor; zero values would replay the whole archive on the next poll
 // of an idle feed.
 func TestChangesEndpoint_EmptyPageEchoesRequestCursor(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, st := newChangesServer(t)
@@ -509,6 +519,7 @@ func TestChangesEndpoint_EmptyPageEchoesRequestCursor(t *testing.T) {
 // cursor, which no cursor policy reaches. That is
 // TestChangesEndpoint_BackwardClockStepLosesChangesBelowTheCursor.
 func TestChangesEndpoint_CursorAboveTheDatabaseClockRecovers(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, st := newChangesServer(t)
@@ -558,6 +569,7 @@ func TestChangesEndpoint_CursorAboveTheDatabaseClockRecovers(t *testing.T) {
 // which hands out auto-generated positive ids, and every positive id sorts
 // above any tiebreak the clamp has ever published.
 func TestChangesEndpoint_ClampedCursorReachesEveryIDAtTheBound(t *testing.T) {
+	t.Parallel()
 	for _, id := range []int64{0, -7} {
 		t.Run(fmt.Sprintf("a row at id %d", id), func(t *testing.T) {
 			require := require.New(t)
@@ -603,6 +615,7 @@ func TestChangesEndpoint_ClampedCursorReachesEveryIDAtTheBound(t *testing.T) {
 // The two subtests are the same failure on either side of the future-cursor
 // clamp, which is why the clamp cannot be blamed for it or fixed to prevent it.
 func TestChangesEndpoint_BackwardClockStepLosesChangesBelowTheCursor(t *testing.T) {
+	t.Parallel()
 	t.Run("the clamp does not recover what the step stranded", func(t *testing.T) {
 		require := require.New(t)
 		assert := assert.New(t)
@@ -686,6 +699,7 @@ func TestChangesEndpoint_BackwardClockStepLosesChangesBelowTheCursor(t *testing.
 // reaching the store returns a zero server_time and no database round trip, so
 // the default has to be applied first.
 func TestChangesEndpoint_ClampsLimit(t *testing.T) {
+	t.Parallel()
 	srv, st := newChangesServer(t)
 	seedChangedMessages(t, st, maxPageSize+1)
 	settleChangesClock(t, srv)
@@ -743,6 +757,7 @@ func changesLimitParam(t *testing.T) *huma.Param {
 // validation failures — the generated Go client refuses to send a request the
 // server would have answered — and contradicts the parameter's own description.
 func TestChangesEndpoint_PublishedLimitRangeMatchesWhatTheServerAccepts(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, st := newChangesServer(t)
@@ -753,7 +768,7 @@ func TestChangesEndpoint_PublishedLimitRangeMatchesWhatTheServerAccepts(t *testi
 	require.NotNil(limit.Schema, "the limit parameter must carry a schema")
 
 	for _, raw := range []int64{0, -1, maxPageSize + 1, 1_000_000} {
-		w := doGet(srv, fmt.Sprintf("/api/v1/messages/changes?limit=%d", raw))
+		w := doGet(t.Context(), srv, fmt.Sprintf("/api/v1/messages/changes?limit=%d", raw))
 		require.Equalf(http.StatusOK, w.Code,
 			"the server clamps limit=%d rather than rejecting it: %s", raw, w.Body.String())
 
@@ -775,6 +790,7 @@ func TestChangesEndpoint_PublishedLimitRangeMatchesWhatTheServerAccepts(t *testi
 // partial one unless the handler looks one row further, and a spurious
 // has_more sends every caught-up consumer round again.
 func TestChangesEndpoint_ExactPageBoundaryReportsNoMorePages(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	srv, st := newChangesServer(t)
 
@@ -795,6 +811,7 @@ func TestChangesEndpoint_ExactPageBoundaryReportsNoMorePages(t *testing.T) {
 // store is consulted, so a client typo is reported as the typo it is whatever
 // backend is configured.
 func TestChangesEndpoint_RejectsMalformedCursor(t *testing.T) {
+	t.Parallel()
 	srv, st := newChangesServer(t)
 	ids := seedChangedMessages(t, st, 3)
 	setChangesWatermark(t, st, subSecondWatermark(st), ids...)
@@ -811,7 +828,7 @@ func TestChangesEndpoint_RejectsMalformedCursor(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			w := doGet(srv, tc.target)
+			w := doGet(t.Context(), srv, tc.target)
 			require.Equalf(t, http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
 			env := decodeErrorEnvelope(t, w)
 			assert.Equal(t, tc.wantCode, env.Error, "error code")
@@ -829,6 +846,7 @@ func TestChangesEndpoint_RejectsMalformedCursor(t *testing.T) {
 // than a 400. It is the surprising half of the cursor contract, so the docs
 // state it and this holds them to it.
 func TestChangesEndpoint_EmptyCursorStartsFromTheBeginning(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, st := newChangesServer(t)
@@ -860,6 +878,7 @@ func TestChangesEndpoint_EmptyCursorStartsFromTheBeginning(t *testing.T) {
 // coupling, not an enforced rule, and the docs say so rather than promising an
 // enforcement this server cannot perform.
 func TestChangesEndpoint_AcceptsAFabricatedCursorForItsOwnArchive(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, st := newChangesServer(t)
@@ -895,6 +914,7 @@ func TestChangesEndpoint_AcceptsAFabricatedCursorForItsOwnArchive(t *testing.T) 
 // would also pass the first half: a cursor sent back to the archive that issued
 // it resumes the walk.
 func TestChangesEndpoint_RejectsACursorFromAnotherArchive(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -915,7 +935,7 @@ func TestChangesEndpoint_RejectsACursorFromAnotherArchive(t *testing.T) {
 	idsB := seedChangedMessages(t, stB, 4)
 	setChangesWatermark(t, stB, subSecondWatermark(stB), idsB...)
 
-	w := doGet(srvB, changesTarget(first.NextCursor, 10))
+	w := doGet(t.Context(), srvB, changesTarget(first.NextCursor, 10))
 	require.Equalf(http.StatusBadRequest, w.Code,
 		"a cursor from another archive must be rejected, not silently honoured: %s",
 		w.Body.String())
@@ -935,6 +955,7 @@ func TestChangesEndpoint_RejectsACursorFromAnotherArchive(t *testing.T) {
 // send back, whatever shape the page took. A page that withheld the cursor would
 // leave the caller with nothing to hold its place but the start of the archive.
 func TestChangesEndpoint_AlwaysPublishesACursor(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, st := newChangesServer(t)
@@ -970,6 +991,7 @@ func TestChangesEndpoint_AlwaysPublishesACursor(t *testing.T) {
 // that never learns a message was hidden or deleted at the source keeps
 // mirroring something the archive no longer shows.
 func TestChangesEndpoint_ReportsDeletedMessages(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, st := newChangesServer(t)
@@ -1010,13 +1032,14 @@ func TestChangesEndpoint_ReportsDeletedMessages(t *testing.T) {
 // defined refusal, not a panic and not an empty 200 that a consumer would read
 // as "nothing changed".
 func TestChangesEndpoint_UnavailableWhenStoreLacksSupport(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv := newTestServerWithEngine(t, &querytest.MockEngine{})
 	require.NotImplements((*ChangedMessageLister)(nil), srv.store,
 		"this test only means something with a store that lacks the feed")
 
-	w := doGet(srv, changesTarget("", 0))
+	w := doGet(t.Context(), srv, changesTarget("", 0))
 
 	require.Equalf(http.StatusServiceUnavailable, w.Code, "body: %s", w.Body.String())
 	env := decodeErrorEnvelope(t, w)
@@ -1074,6 +1097,7 @@ func (s *failingChangedMessageLister) ListChangedMessages(
 // (a PostgreSQL grant) and the database objects behind it, so it belongs in the
 // operator's log and not in a response any API client can read.
 func TestChangesEndpoint_StoreFailureIsA500WithTheDetailOnlyInTheLog(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	logs := &bytes.Buffer{}
@@ -1087,7 +1111,7 @@ func TestChangesEndpoint_StoreFailureIsA500WithTheDetailOnlyInTheLog(t *testing.
 		Logger: slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	})
 
-	w := doGet(srv, changesTarget("", 10))
+	w := doGet(t.Context(), srv, changesTarget("", 10))
 
 	require.Equalf(http.StatusInternalServerError, w.Code, "body: %s", w.Body.String())
 	env := decodeErrorEnvelope(t, w)
@@ -1101,6 +1125,7 @@ func TestChangesEndpoint_StoreFailureIsA500WithTheDetailOnlyInTheLog(t *testing.
 }
 
 func TestChangesEndpoint_MalformedWatermarkIsA500WithoutACursor(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewSQLiteTestStore(t)
@@ -1112,7 +1137,7 @@ func TestChangesEndpoint_MalformedWatermarkIsA500WithoutACursor(t *testing.T) {
 		Logger: testLogger(),
 	})
 
-	w := doGet(srv, changesTarget("", 10))
+	w := doGet(t.Context(), srv, changesTarget("", 10))
 
 	require.Equalf(http.StatusInternalServerError, w.Code, "body: %s", w.Body.String())
 	env := decodeErrorEnvelope(t, w)
@@ -1126,6 +1151,7 @@ func TestChangesEndpoint_MalformedWatermarkIsA500WithoutACursor(t *testing.T) {
 // server, so it answers with the defined refusal and leaves the error log clean
 // for failures an operator can do something about.
 func TestChangesEndpoint_CanceledRequestIsNotReportedAsAServerFault(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	logs := &bytes.Buffer{}
@@ -1138,7 +1164,7 @@ func TestChangesEndpoint_CanceledRequestIsNotReportedAsAServerFault(t *testing.T
 		Logger: slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	})
 
-	w := doGet(srv, changesTarget("", 10))
+	w := doGet(t.Context(), srv, changesTarget("", 10))
 
 	require.Equalf(http.StatusServiceUnavailable, w.Code, "body: %s", w.Body.String())
 	env := decodeErrorEnvelope(t, w)
@@ -1168,6 +1194,7 @@ func (s *unidentifiedChangedMessageLister) ListChangedMessages(
 // cannot serve the feed at all. Falling back to an unbound cursor would trade a
 // visible 503 for silent, undetectable data loss on the next restore.
 func TestChangesEndpoint_UnavailableWhenTheStoreCannotIdentifyItsArchive(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv := NewServerWithOptions(ServerOptions{
@@ -1180,7 +1207,7 @@ func TestChangesEndpoint_UnavailableWhenTheStoreCannotIdentifyItsArchive(t *test
 	require.NotImplements((*ArchiveIdentifier)(nil), srv.store,
 		"and that cannot identify its archive")
 
-	w := doGet(srv, changesTarget("", 10))
+	w := doGet(t.Context(), srv, changesTarget("", 10))
 
 	require.Equalf(http.StatusServiceUnavailable, w.Code, "body: %s", w.Body.String())
 	env := decodeErrorEnvelope(t, w)
@@ -1213,6 +1240,7 @@ func (s *erroringArchiveIdentity) ListChangedMessages(
 // missing feature, so it is a 500 with the cause in the operator's log — and
 // again never a cursor bound to nothing.
 func TestChangesEndpoint_UnreadableArchiveIdentityIsA500WithTheDetailOnlyInTheLog(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	logs := &bytes.Buffer{}
@@ -1226,7 +1254,7 @@ func TestChangesEndpoint_UnreadableArchiveIdentityIsA500WithTheDetailOnlyInTheLo
 		Logger: slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	})
 
-	w := doGet(srv, changesTarget("", 10))
+	w := doGet(t.Context(), srv, changesTarget("", 10))
 
 	require.Equalf(http.StatusInternalServerError, w.Code, "body: %s", w.Body.String())
 	env := decodeErrorEnvelope(t, w)
@@ -1273,6 +1301,7 @@ func (s *blockingArchiveIdentity) ListChangedMessages(
 // The lookup receives the request context directly, so a saturated pool cannot
 // outlive both the client hanging up and the server's request timeout.
 func TestChangesEndpoint_CanceledRequestDoesNotBlockInArchiveIdentity(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -1290,9 +1319,9 @@ func TestChangesEndpoint_CanceledRequestDoesNotBlockInArchiveIdentity(t *testing
 		Logger: testLogger(),
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	req := httptest.NewRequest(http.MethodGet, changesTarget("", 10), nil).WithContext(ctx)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, changesTarget("", 10), nil).WithContext(ctx)
 	w := httptest.NewRecorder()
 	served := make(chan struct{})
 	go func() {
@@ -1326,6 +1355,7 @@ func TestChangesEndpoint_CanceledRequestDoesNotBlockInArchiveIdentity(t *testing
 // TestChangesEndpoint_NoBoundPublishesNull pins the wire value of the state
 // complete_through has no instant for.
 func TestChangesEndpoint_NoBoundPublishesNull(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv := NewServerWithOptions(ServerOptions{
@@ -1340,7 +1370,7 @@ func TestChangesEndpoint_NoBoundPublishesNull(t *testing.T) {
 		Logger: testLogger(),
 	})
 
-	w := doGet(srv, changesTarget("", 10))
+	w := doGet(t.Context(), srv, changesTarget("", 10))
 	require.Equalf(http.StatusOK, w.Code, "body: %s", w.Body.String())
 
 	var raw map[string]json.RawMessage
@@ -1396,6 +1426,7 @@ func seedSparseChangedMessages(t *testing.T, st *store.Store) (email, chat int64
 // how a feed whose every row omits something shipped a client that refused its
 // own server's ordinary 200s.
 func TestChangesEndpoint_PagesSatisfyTheGeneratedClientContract(t *testing.T) {
+	t.Parallel()
 	t.Run("a page of live and sparse rows", func(t *testing.T) {
 		assert := assert.New(t)
 		require := require.New(t)
@@ -1444,7 +1475,7 @@ func TestChangesEndpoint_PagesSatisfyTheGeneratedClientContract(t *testing.T) {
 // into the published client's model rather than this package's.
 func decodeGeneratedChangesPage(t *testing.T, srv *Server, target string) generated.ChangesResponse {
 	t.Helper()
-	w := doGet(srv, target)
+	w := doGet(t.Context(), srv, target)
 	require.Equalf(t, http.StatusOK, w.Code, "GET %s: %s", target, w.Body.String())
 	var page generated.ChangesResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &page),
@@ -1469,8 +1500,9 @@ func decodeGeneratedChangesPage(t *testing.T, srv *Server, target string) genera
 //     non-content — a trigger keying off it would recurse — but it is
 //     necessarily present in every response item as the cursor.
 func TestChangesResponseFieldsAreAllTracked(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
-	exempt := []string{"id", "source_id", "content_changed_at"}
+	exempt := []string{"id", "content_changed_at"}
 
 	for field := range reflect.TypeFor[ChangedMessageJSON]().Fields() {
 		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
@@ -1487,6 +1519,23 @@ func TestChangesResponseFieldsAreAllTracked(t *testing.T) {
 	}
 }
 
+func TestChangesEndpointIncludesListID(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	srv, st := newChangesServer(t)
+	messageID := seedChangedMessages(t, st, 1)[0]
+	_, err := st.DB().ExecContext(t.Context(), st.Rebind(`UPDATE messages SET list_id = ? WHERE id = ?`),
+		"<changes.example.test>", messageID)
+	require.NoError(err)
+	settleChangesClock(t, srv)
+
+	page := decodeGeneratedChangesPage(t, srv, changesTarget("", 10))
+	require.Len(page.Messages, 1)
+	require.NotNil(page.Messages[0].ListID)
+	assert.Equal("<changes.example.test>", *page.Messages[0].ListID)
+}
+
 // TestChangesEndpoint_PublishesHowFarItIsComplete covers the field a consumer
 // needs to tell a quiet archive from a blocked feed.
 //
@@ -1495,6 +1544,7 @@ func TestChangesResponseFieldsAreAllTracked(t *testing.T) {
 // indistinguishable from being caught up — no rows, has_more false — while
 // server_time keeps moving. complete_through is what says which one it is.
 func TestChangesEndpoint_PublishesHowFarItIsComplete(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, st := newChangesServer(t)
@@ -1515,10 +1565,11 @@ func TestChangesEndpoint_PublishesHowFarItIsComplete(t *testing.T) {
 		caughtUpValue, caughtUp.ServerTime)
 
 	// A writer stamps a change and holds its transaction open.
-	tx, err := st.DB().BeginTx(context.Background(), nil)
+	tx, err := st.DB().BeginTx(t.Context(), nil)
 	require.NoError(err, "begin the pending write")
 	defer func() { _ = tx.Rollback() }()
-	_, err = tx.Exec(
+	_, err = tx.ExecContext(
+		t.Context(),
 		st.Rebind(`UPDATE messages SET subject = ? WHERE id = ?`), "pending", ids[0])
 	require.NoError(err, "stamp the pending change")
 
@@ -1545,7 +1596,7 @@ func TestChangesEndpoint_PublishesHowFarItIsComplete(t *testing.T) {
 		if len(resumed.Messages) > 0 || time.Now().After(deadline) {
 			break
 		}
-		time.Sleep(2 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond) //nolint:kennlint // sleeptest: waits for the database clock and commit bound
 	}
 	require.Len(resumed.Messages, 1, "the committed change must arrive")
 	assert.Equal(ids[0], resumed.Messages[0].ID, "the changed message")
@@ -1562,6 +1613,7 @@ func TestChangesEndpoint_PublishesHowFarItIsComplete(t *testing.T) {
 // server, and the cause — a connection sitting inside a transaction — is theirs
 // to fix, not the consumer's.
 func TestChangesEndpoint_StalledFeedIsLogged(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	logs := &bytes.Buffer{}
@@ -1613,6 +1665,7 @@ func TestChangesEndpoint_StalledFeedIsLogged(t *testing.T) {
 // than a server that started a moment ago. The lag is not merely large here; it
 // is undefined, and the log has to say which of the two it is.
 func TestChangesEndpoint_FeedWithNoBoundYetLogsAFiniteLag(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	logs := &bytes.Buffer{}
@@ -1655,6 +1708,7 @@ func TestChangesEndpoint_FeedWithNoBoundYetLogsAFiniteLag(t *testing.T) {
 // So the property is two-sided — the gap is real (a consumer must not treat the
 // bound as a cursor), and following next_cursor closes it completely.
 func TestChangesEndpoint_CompleteThroughIsAReachabilityBoundNotACursor(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, st := newChangesServer(t)
@@ -1706,7 +1760,8 @@ func countMessagesStampedBelow(t *testing.T, st *store.Store, instant time.Time)
 		arg = instant.UTC().Format(store.SQLiteTimestampLayout)
 	}
 	var n int
-	require.NoError(t, st.DB().QueryRow(
+	require.NoError(t, st.DB().QueryRowContext(
+		t.Context(),
 		st.Rebind(`SELECT count(*) FROM messages WHERE content_changed_at < ?`), arg).Scan(&n),
 		"count the committed changes below the bound")
 	return n
@@ -1725,6 +1780,7 @@ func countMessagesStampedBelow(t *testing.T, st *store.Store, instant time.Time)
 // feed delivers, are enumerated in one place: docs/api-server.md's delivery
 // contract.
 func TestChangesEndpoint_FutureCursorClampsToTheCommitBoundNotTheClock(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 
@@ -1771,6 +1827,7 @@ func TestChangesEndpoint_FutureCursorClampsToTheCommitBoundNotTheClock(t *testin
 // replay the whole archive, and clamping to the clock would be the unsafe move
 // this fix removes. Echoing holds the consumer's place until the bound resolves.
 func TestChangesEndpoint_FutureCursorIsEchoedWhenNoBoundIsEstablished(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 
 	serverTime := time.Date(2026, 7, 26, 10, 0, 30, 0, time.UTC)

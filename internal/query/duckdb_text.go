@@ -6,11 +6,41 @@ import (
 	"fmt"
 	"strings"
 
+	"go.kenn.io/msgvault/internal/search"
 	"go.kenn.io/msgvault/internal/store"
 )
 
 // Compile-time interface assertion.
 var _ TextEngine = (*DuckDBEngine)(nil)
+var _ TextSnapshotter = (*DuckDBEngine)(nil)
+var _ TextSnapshotReader = (*DuckDBEngine)(nil)
+
+// TextSnapshotRevision returns the identity for the data source that serves
+// the requested page. Conversation timelines use live SQLite metadata when
+// available, while conversation lists use the committed analytics cache.
+func (e *DuckDBEngine) TextSnapshotRevision(
+	ctx context.Context, scope TextSnapshotScope,
+) (string, error) {
+	if scope.ConversationID != nil && e.sqliteEngine != nil {
+		return e.sqliteEngine.TextSnapshotRevision(ctx, scope)
+	}
+
+	release, err := e.acquireCacheRead(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+
+	return e.textCacheRevision()
+}
+
+func (e *DuckDBEngine) textCacheRevision() (string, error) {
+	state, err := ReadCacheSyncState(e.analyticsDir)
+	if err != nil {
+		return "", fmt.Errorf("read text snapshot revision: %w", err)
+	}
+	return state.Revision(), nil
+}
 
 // textTypeFilter returns a SQL condition restricting to text message types.
 func textTypeFilter() string {
@@ -43,6 +73,33 @@ func (e *DuckDBEngine) buildTextFilterConditions(
 		conditions = append(conditions, "msg.source_id = ?")
 		args = append(args, *filter.SourceID)
 	}
+	if len(filter.ParticipantIDs) > 0 {
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(filter.ParticipantIDs)), ",")
+		conditions = append(conditions, `(
+			EXISTS (
+				SELECT 1 FROM cp
+				WHERE cp.conversation_id = msg.conversation_id
+				  AND cp.participant_id IN (`+placeholders+`)
+			)
+			OR EXISTS (
+				SELECT 1 FROM msg msg_participant
+				WHERE msg_participant.conversation_id = msg.conversation_id
+				  AND (
+					msg_participant.sender_id IN (`+placeholders+`)
+					OR EXISTS (
+						SELECT 1 FROM mr mr_participant
+						WHERE mr_participant.message_id = msg_participant.id
+						  AND mr_participant.participant_id IN (`+placeholders+`)
+					)
+				  )
+			)
+		)`)
+		for range 3 {
+			for _, id := range filter.ParticipantIDs {
+				args = append(args, id)
+			}
+		}
+	}
 	if filter.ContactPhone != "" {
 		conditions = append(conditions, `EXISTS (
 			SELECT 1 FROM p p_filter
@@ -64,11 +121,7 @@ func (e *DuckDBEngine) buildTextFilterConditions(
 				(SELECT mr_fb.participant_id FROM mr mr_fb
 				 WHERE mr_fb.message_id = msg.id AND mr_fb.recipient_type = 'from'
 				 LIMIT 1))
-			  AND COALESCE(
-				NULLIF(TRIM(p_filter.display_name), ''),
-				NULLIF(p_filter.phone_number, ''),
-				p_filter.email_address
-			  ) = ?
+			  AND `+participantNameExpr("p_filter")+` = ?
 		)`)
 		args = append(args, filter.ContactName)
 	}
@@ -122,7 +175,33 @@ func (e *DuckDBEngine) ListConversations(
 		return nil, err
 	}
 	defer release()
+	return e.listConversations(ctx, filter)
+}
 
+// ListConversationsSnapshot holds one committed cache generation while it
+// reads both the page and its revision.
+func (e *DuckDBEngine) ListConversationsSnapshot(
+	ctx context.Context, filter TextFilter,
+) ([]ConversationRow, string, error) {
+	release, err := e.acquireQuerySlot(ctx)
+	if err != nil {
+		if e.useLiveSQL(err) {
+			return e.sqliteEngine.ListConversationsSnapshot(ctx, filter)
+		}
+		return nil, "", err
+	}
+	defer release()
+	revision, err := e.textCacheRevision()
+	if err != nil {
+		return nil, "", err
+	}
+	rows, err := e.listConversations(ctx, filter)
+	return rows, revision, err
+}
+
+func (e *DuckDBEngine) listConversations(
+	ctx context.Context, filter TextFilter,
+) ([]ConversationRow, error) {
 	where, args := e.buildTextFilterConditions(filter)
 
 	// Sort clause.
@@ -157,7 +236,6 @@ func (e *DuckDBEngine) ListConversations(
 			SELECT
 				msg.conversation_id,
 				COUNT(*) AS message_count,
-				-- TODO: use conversation_participants table once exported to Parquet
 				COUNT(DISTINCT COALESCE(msg.sender_id, 0)) AS participant_count,
 				MAX(msg.sent_at) AS last_message_at,
 				COALESCE(SUM(CAST(msg.size_estimate AS BIGINT)), 0) AS total_size,
@@ -268,6 +346,9 @@ func (e *DuckDBEngine) TextAggregate(
 	// SubAggregate already hold a slot when they reach it.
 	release, err := e.acquireQuerySlot(ctx)
 	if err != nil {
+		if e.useLiveSQL(err) {
+			return e.sqliteEngine.TextAggregate(ctx, viewType, opts)
+		}
 		return nil, err
 	}
 	defer release()
@@ -301,7 +382,7 @@ func (e *DuckDBEngine) TextAggregate(
 	// Search filter on key columns.
 	if opts.SearchQuery != "" {
 		searchConds, searchArgs := e.buildAggregateSearchConditions(
-			opts.SearchQuery, def.keyColumns...)
+			search.Parse(opts.SearchQuery), def.keyColumns...)
 		conditions = append(conditions, searchConds...)
 		args = append(args, searchArgs...)
 	}
@@ -323,23 +404,59 @@ func (e *DuckDBEngine) TextAggregate(
 func (e *DuckDBEngine) ListConversationMessages(
 	ctx context.Context, convID int64, filter TextFilter,
 ) ([]MessageSummary, error) {
-	// Use SQLite directly for timeline messages — Parquet doesn't
-	// include message_bodies, and timelines need the full body text.
+	// Use SQLite directly when available so timeline metadata reflects the
+	// live archive. List pages intentionally exclude message_bodies; callers
+	// fetch a selected message detail through GetMessage.
 	if e.sqliteEngine != nil {
 		return e.sqliteEngine.ListConversationMessages(
 			ctx, convID, filter,
 		)
 	}
+	if filter.SearchQuery != "" {
+		// Full message bodies are deliberately absent from Parquet timeline
+		// rows. Without the live SQLite FTS index there is no complete search
+		// result to return.
+		return nil, nil
+	}
 
-	// Fallback to Parquet (snippet only, no body text).
-	// NOTE: search results will only show snippets, not full body
-	// text, since Parquet files do not contain message bodies.
 	release, err := e.acquireQuerySlot(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
+	return e.listConversationMessages(ctx, convID, filter)
+}
 
+// ListConversationMessagesSnapshot reads a live SQLite timeline in one
+// ordered pass. A Parquet-only engine holds one committed cache generation
+// while reading its page and revision.
+func (e *DuckDBEngine) ListConversationMessagesSnapshot(
+	ctx context.Context, convID int64, filter TextFilter,
+) ([]MessageSummary, string, error) {
+	if e.sqliteEngine != nil {
+		return e.sqliteEngine.ListConversationMessagesSnapshot(ctx, convID, filter)
+	}
+	release, err := e.acquireQuerySlot(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	defer release()
+	revision, err := e.textCacheRevision()
+	if err != nil {
+		return nil, "", err
+	}
+	if filter.SearchQuery != "" {
+		return nil, revision, nil
+	}
+	rows, err := e.listConversationMessages(ctx, convID, filter)
+	return rows, revision, err
+}
+
+// listConversationMessages reads the Parquet fallback while its caller holds
+// the DuckDB query slot and committed-cache read lock.
+func (e *DuckDBEngine) listConversationMessages(
+	ctx context.Context, convID int64, filter TextFilter,
+) ([]MessageSummary, error) {
 	where, args := e.buildTextFilterConditions(filter)
 	where += " AND msg.conversation_id = ?"
 	args = append(args, convID)
@@ -360,13 +477,13 @@ func (e *DuckDBEngine) ListConversationMessages(
 			SELECT msg.id
 			FROM msg
 			WHERE %s
-			ORDER BY msg.sent_at %s
+			ORDER BY msg.sent_at %s, msg.id %s
 			LIMIT ? OFFSET ?
 		),
 		msg_sender AS (
 			SELECT mr.message_id,
 				FIRST(p.email_address) AS from_email,
-				FIRST(COALESCE(NULLIF(TRIM(mr.display_name), ''), NULLIF(TRIM(p.display_name), ''), NULLIF(p.phone_number, ''), p.email_address, '')) AS from_name,
+				FIRST(`+recipientNameExpr("mr", "p")+`) AS from_name,
 				FIRST(COALESCE(p.phone_number, '')) AS from_phone
 			FROM mr
 			JOIN p ON p.id = mr.participant_id
@@ -377,7 +494,7 @@ func (e *DuckDBEngine) ListConversationMessages(
 		direct_sender AS (
 			SELECT msg.id AS message_id,
 				COALESCE(p.email_address, '') AS from_email,
-				COALESCE(p.display_name, '') AS from_name,
+				`+directSenderNameExpr("p", "")+` AS from_name,
 				COALESCE(p.phone_number, '') AS from_phone
 			FROM msg
 			JOIN filtered_msgs fm ON fm.id = msg.id
@@ -398,6 +515,7 @@ func (e *DuckDBEngine) ListConversationMessages(
 			msg.sent_at,
 			COALESCE(msg.size_estimate, 0) AS size_estimate,
 			COALESCE(msg.has_attachments, false) AS has_attachments,
+			msg.hidden_text_present,
 			COALESCE(msg.attachment_count, 0) AS attachment_count,
 			msg.deleted_from_source_at,
 			COALESCE(msg.message_type, '') AS message_type,
@@ -407,8 +525,8 @@ func (e *DuckDBEngine) ListConversationMessages(
 		LEFT JOIN msg_sender ms ON ms.message_id = msg.id
 		LEFT JOIN direct_sender ds ON ds.message_id = msg.id
 		LEFT JOIN conv c ON c.id = msg.conversation_id
-		ORDER BY msg.sent_at %s
-	`, e.parquetCTEs(), where, direction, direction)
+		ORDER BY msg.sent_at %s, msg.id %s
+	`, e.archivalParquetCTEs(), where, direction, direction, direction, direction)
 
 	args = append(args, limit, filter.Pagination.Offset)
 
@@ -428,7 +546,7 @@ func (e *DuckDBEngine) ListConversationMessages(
 // chat timeline will show truncated previews for search results rather than
 // the complete message body.
 func (e *DuckDBEngine) TextSearch(
-	ctx context.Context, query string, limit, offset int,
+	ctx context.Context, query string, sourceID *int64, limit, offset int,
 ) ([]MessageSummary, error) {
 	if e.sqliteDB == nil {
 		return nil, nil
@@ -437,48 +555,7 @@ func (e *DuckDBEngine) TextSearch(
 	if match == "" {
 		return nil, nil
 	}
-	if limit == 0 {
-		limit = 50
-	}
-
-	// Use FTS5 MATCH on messages_fts, filtered to text message types.
-	sqlQuery := fmt.Sprintf(`
-		SELECT
-			m.id,
-			COALESCE(m.source_message_id, '') AS source_message_id,
-			COALESCE(m.conversation_id, 0) AS conversation_id,
-			'' AS source_conversation_id,
-			COALESCE(m.subject, '') AS subject,
-			COALESCE(m.snippet, '') AS snippet,
-			COALESCE(p.email_address, '') AS from_email,
-			COALESCE(p.display_name, '') AS from_name,
-			COALESCE(p.phone_number, '') AS from_phone,
-			m.sent_at,
-			COALESCE(m.size_estimate, 0) AS size_estimate,
-			COALESCE(m.has_attachments, 0) AS has_attachments,
-			0 AS attachment_count,
-			m.deleted_from_source_at,
-			COALESCE(m.message_type, '') AS message_type,
-			COALESCE(c.title, '') AS conv_title
-		FROM messages_fts fts
-		JOIN messages m ON m.id = fts.rowid
-		LEFT JOIN participants p ON p.id = m.sender_id
-		LEFT JOIN conversations c ON c.id = m.conversation_id
-		WHERE messages_fts MATCH ?
-		  AND %s
-		  AND %s
-		ORDER BY m.sent_at DESC
-		LIMIT ? OFFSET ?
-	`, textMsgTypeFilter(), store.LiveMessagesWhere("m", true))
-
-	rows, err := e.sqliteDB.QueryContext(ctx, sqlQuery,
-		match, limit, offset)
-	if err != nil {
-		return nil, fmt.Errorf("text search: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	return scanMessageSummaries(rows)
+	return sqliteFTSTextSearch(ctx, e.sqliteDB, match, sourceID, limit, offset)
 }
 
 // GetTextStats returns aggregate stats for text messages.
@@ -487,6 +564,9 @@ func (e *DuckDBEngine) GetTextStats(
 ) (*TotalStats, error) {
 	release, err := e.acquireQuerySlot(ctx)
 	if err != nil {
+		if e.useLiveSQL(err) {
+			return e.sqliteEngine.GetTextStats(ctx, opts)
+		}
 		return nil, err
 	}
 	defer release()
@@ -560,49 +640,6 @@ func (e *DuckDBEngine) GetTextStats(
 	return stats, nil
 }
 
-// scanMessageSummariesWithBody scans rows that include a body_text column
-// as the 17th field. Used by ListConversationMessages for chat timelines.
-func scanMessageSummariesWithBody(rows *sql.Rows) ([]MessageSummary, error) {
-	var results []MessageSummary
-	for rows.Next() {
-		var msg MessageSummary
-		var sentAt sql.NullTime
-		var deletedAt sql.NullTime
-		if err := rows.Scan(
-			&msg.ID,
-			&msg.SourceMessageID,
-			&msg.ConversationID,
-			&msg.SourceConversationID,
-			&msg.Subject,
-			&msg.Snippet,
-			&msg.FromEmail,
-			&msg.FromName,
-			&msg.FromPhone,
-			&sentAt,
-			&msg.SizeEstimate,
-			&msg.HasAttachments,
-			&msg.AttachmentCount,
-			&deletedAt,
-			&msg.MessageType,
-			&msg.ConversationTitle,
-			&msg.BodyText,
-		); err != nil {
-			return nil, fmt.Errorf("scan message: %w", err)
-		}
-		if sentAt.Valid {
-			msg.SentAt = sentAt.Time
-		}
-		if deletedAt.Valid {
-			msg.DeletedAt = &deletedAt.Time
-		}
-		results = append(results, msg)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate messages: %w", err)
-	}
-	return results, nil
-}
-
 // scanMessageSummaries scans rows into MessageSummary slices.
 // Shared by TextSearch and Parquet-based timeline fallback.
 func scanMessageSummaries(rows *sql.Rows) ([]MessageSummary, error) {
@@ -624,6 +661,7 @@ func scanMessageSummaries(rows *sql.Rows) ([]MessageSummary, error) {
 			&sentAt,
 			&msg.SizeEstimate,
 			&msg.HasAttachments,
+			&msg.HiddenTextPresent,
 			&msg.AttachmentCount,
 			&deletedAt,
 			&msg.MessageType,

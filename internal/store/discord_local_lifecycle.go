@@ -103,43 +103,45 @@ var ErrDiscordLocalDeleted = errors.New("local Discord message is terminally del
 
 // MarkDiscordLocalDeleted atomically records provenance and removes all body representations.
 func (s *Store) MarkDiscordLocalDeleted(ctx context.Context, sourceID int64, messageID string) error {
-	return s.withTxContext(ctx, func(tx *loggedTx) error {
-		q := boundQuerier{ctx: ctx, q: tx}
-		var kind string
-		if err := q.QueryRow(s.Rebind(`SELECT source_type FROM sources WHERE id=?`), sourceID).Scan(&kind); err != nil {
-			return err
-		}
-		if kind != "discord_local" {
-			return errors.New("terminal local delete requires local Discord source")
-		}
-		if _, err := q.Exec(s.Rebind(`INSERT INTO discord_local_deletions(source_id,source_message_id,deleted_at) VALUES(?,?,?) ON CONFLICT(source_id,source_message_id) DO NOTHING`), sourceID, messageID, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-			return err
-		}
-		if _, err := q.Exec(s.Rebind(`DELETE FROM discord_local_versions WHERE source_id=? AND source_message_id=?`), sourceID, messageID); err != nil {
-			return err
-		}
-		var id int64
-		err := q.QueryRow(s.Rebind(`SELECT id FROM messages WHERE source_id=? AND source_message_id=?`), sourceID, messageID).Scan(&id)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if _, err = q.Exec(s.Rebind(`UPDATE messages SET deleted_from_source_at=COALESCE(deleted_from_source_at,?),subject=NULL,snippet=NULL WHERE id=?`), time.Now().UTC().Format(time.RFC3339Nano), id); err != nil {
-			return err
-		}
-		for _, table := range []string{"message_bodies", "message_raw"} {
-			if _, err = q.Exec(s.Rebind("DELETE FROM "+table+" WHERE message_id=?"), id); err != nil {
+	return s.WithSourceWriteTxContext(ctx, sourceID, func(ctx context.Context) error {
+		return s.withTxContext(ctx, func(tx *loggedTx) error {
+			q := boundQuerier{ctx: ctx, q: tx}
+			var kind string
+			if err := q.QueryRow(s.Rebind(`SELECT source_type FROM sources WHERE id=?`), sourceID).Scan(&kind); err != nil {
 				return err
 			}
-		}
-		if s.fts5Available {
-			if err = s.dialect.InvalidateFTSForMessage(q, id); err != nil {
+			if kind != "discord_local" {
+				return errors.New("terminal local delete requires local Discord source")
+			}
+			if _, err := q.Exec(s.Rebind(`INSERT INTO discord_local_deletions(source_id,source_message_id,deleted_at) VALUES(?,?,?) ON CONFLICT(source_id,source_message_id) DO NOTHING`), sourceID, messageID, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 				return err
 			}
-		}
-		return nil
+			if _, err := q.Exec(s.Rebind(`DELETE FROM discord_local_versions WHERE source_id=? AND source_message_id=?`), sourceID, messageID); err != nil {
+				return err
+			}
+			var id int64
+			err := q.QueryRow(s.Rebind(`SELECT id FROM messages WHERE source_id=? AND source_message_id=?`), sourceID, messageID).Scan(&id)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if _, err = q.Exec(s.Rebind(`UPDATE messages SET deleted_from_source_at=COALESCE(deleted_from_source_at,?),subject=NULL,snippet=NULL WHERE id=?`), time.Now().UTC().Format(time.RFC3339Nano), id); err != nil {
+				return err
+			}
+			for _, table := range []string{"message_bodies", "message_raw"} {
+				if _, err = q.Exec(s.Rebind("DELETE FROM "+table+" WHERE message_id=?"), id); err != nil {
+					return err
+				}
+			}
+			if s.IsPostgreSQL() || s.FTS5Available() {
+				if err = s.dialect.InvalidateFTSForMessage(q, id); err != nil {
+					return err
+				}
+			}
+			return s.bumpDerivedDataRevisionContext(ctx, tx)
+		})
 	})
 }
 

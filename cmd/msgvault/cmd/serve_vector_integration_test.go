@@ -15,6 +15,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/testutil"
+	"go.kenn.io/msgvault/internal/testutil/dbtest"
 )
 
 // TestRunServeServesHealthWhileVectorInitBlocked verifies the daemon starts
@@ -23,10 +25,15 @@ import (
 // seam is overridden to block until daemon shutdown, so a passing test
 // proves the API listener comes up independently of vector maintenance.
 func TestRunServeServesHealthWhileVectorInitBlocked(t *testing.T) {
+	cfg := testConfigValue()
+
+	assert := assert.New(t)
+	require := require.New(t)
 	oldCfg := cfg
 	dataDir := t.TempDir()
 	c := lifecycleTestConfig(dataDir)
 	c.Server.APIPort = freeTCPPort(t)
+	c.Analytics.AutoBuildCache = false
 	c.Vector.ApplyDefaults()
 	c.Vector.Enabled = true
 	c.Vector.Embeddings.Endpoint = "http://localhost:11434/v1/embeddings"
@@ -34,6 +41,25 @@ func TestRunServeServesHealthWhileVectorInitBlocked(t *testing.T) {
 	c.Vector.Embeddings.Dimension = 768
 	cfg = c
 	t.Cleanup(func() { cfg = oldCfg })
+
+	// An existing archive starts with sampled statistics. Startup maintenance
+	// must repair them even while vector initialization remains blocked. The
+	// fixture holds more rows than the sample limit, so only a full ANALYZE
+	// can replace the sampled statistics.
+	t.Cleanup(store.OverrideSampledAnalysisLimitForTest(100))
+	s := testutil.NewSQLiteTestStoreAt(t, c.DatabaseDSN())
+	fixture := &dbtest.TestDB{DB: s.DB(), T: t}
+	source := fixture.AddSource(dbtest.SourceOpts{Identifier: "account@example.com"})
+	conversation := fixture.AddConversation(dbtest.ConversationOpts{SourceID: source})
+	for range 400 {
+		fixture.AddMessage(dbtest.MessageOpts{SourceID: source, ConversationID: conversation})
+	}
+	_, err := s.DB().ExecContext(t.Context(), "PRAGMA analysis_limit=100; ANALYZE messages")
+	require.NoError(err)
+	var stat string
+	require.NoError(s.DB().QueryRowContext(t.Context(), "SELECT stat FROM sqlite_stat1 WHERE idx='idx_messages_source'").Scan(&stat))
+	require.NotEqual("400 400", stat)
+	sampled := stat
 
 	// The seam blocks until the daemon shuts down (ctx cancelled), so
 	// health is polled while vector init is guaranteed still pending. It
@@ -44,14 +70,23 @@ func TestRunServeServesHealthWhileVectorInitBlocked(t *testing.T) {
 		return nil, ctx.Err()
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	cmd := &cobra.Command{Use: "serve"}
-	cmd.SetContext(ctx)
+	cmd.SetContext(testInvocationContext(ctx, cfg, invocationOptions{}))
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- runServe(cmd, nil)
 	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-errCh:
+			require.NoError(err, "runServe")
+		case <-time.After(10 * time.Second):
+			require.FailNow("runServe did not stop after context cancellation")
+		}
+	})
 
 	// Health must answer 200 while the vector init seam is still blocked.
 	waitForServeHealth(t, cfg.Server.APIPort, errCh)
@@ -63,8 +98,12 @@ func TestRunServeServesHealthWhileVectorInitBlocked(t *testing.T) {
 			Status string `json:"status"`
 		} `json:"vector"`
 	}
-	require.Eventually(t, func() bool {
-		resp, err := http.Get(healthURL) //nolint:gosec // local test server
+	require.Eventually(func() bool {
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, healthURL, nil)
+		if err != nil {
+			return false
+		}
+		resp, err := http.DefaultClient.Do(request)
 		if err != nil {
 			return false
 		}
@@ -74,22 +113,18 @@ func TestRunServeServesHealthWhileVectorInitBlocked(t *testing.T) {
 		}
 		return json.NewDecoder(resp.Body).Decode(&health) == nil
 	}, 10*time.Second, 25*time.Millisecond, "health must answer while vector init is blocked")
-	require.NotNil(t, health.Vector)
-	assert.Equal(t, "initializing", health.Vector.Status)
+	require.NotNil(health.Vector)
+	assert.Equal("initializing", health.Vector.Status)
 
-	// Shut down via context cancellation (which also unblocks the seam)
-	// and confirm a clean exit.
-	cancel()
-
-	select {
-	case err := <-errCh:
-		require.NoError(t, err, "runServe")
-	case <-time.After(10 * time.Second):
-		require.FailNow(t, "runServe did not stop after context cancellation")
-	}
+	require.Eventually(func() bool {
+		return s.DB().QueryRowContext(t.Context(), "SELECT stat FROM sqlite_stat1 WHERE idx='idx_messages_source'").Scan(&stat) == nil && stat != sampled
+	}, serveLifecycleTestTimeout, 25*time.Millisecond, "daemon startup must replace sampled message statistics")
 }
 
-func TestRunServeGivesAnalyticsInitializationGatePriorityOverVector(t *testing.T) {
+func TestRunServeStartsVectorWhileAnalyticsInitializationBlocked(t *testing.T) {
+	cfg := testConfigValue()
+
+	require := require.New(t)
 	oldCfg := cfg
 	dataDir := t.TempDir()
 	c := lifecycleTestConfig(dataDir)
@@ -118,44 +153,35 @@ func TestRunServeGivesAnalyticsInitializationGatePriorityOverVector(t *testing.T
 		return nil, ctx.Err()
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	cmd := &cobra.Command{Use: "serve"}
-	cmd.SetContext(ctx)
+	cmd.SetContext(testInvocationContext(ctx, cfg, invocationOptions{}))
 	errCh := make(chan error, 1)
 	go func() { errCh <- runServe(cmd, nil) }()
 
 	select {
 	case <-analyticsStarted:
 	case err := <-errCh:
-		require.NoError(t, err, "runServe exited before analytics initialization")
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "analytics initialization did not start")
+		require.NoError(err, "runServe exited before analytics initialization")
+	case <-time.After(serveLifecycleTestTimeout):
+		require.FailNow("analytics initialization did not start")
 	}
 	waitForServeHealth(t, c.Server.APIPort, errCh)
-	assert.Never(t, func() bool {
-		select {
-		case <-vectorStarted:
-			return true
-		default:
-			return false
-		}
-	}, 250*time.Millisecond, 10*time.Millisecond,
-		"vector initialization must wait while analytics holds the operation gate")
-
-	close(releaseAnalytics)
 	select {
 	case <-vectorStarted:
 	case err := <-errCh:
-		require.NoError(t, err, "runServe exited before vector initialization")
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "vector initialization did not start after analytics released the gate")
+		require.NoError(err, "runServe exited before vector initialization")
+	case <-time.After(serveLifecycleTestTimeout):
+		require.FailNow("vector initialization did not start while analytics initialization was blocked")
 	}
+
+	close(releaseAnalytics)
 	cancel()
 	select {
 	case err := <-errCh:
-		require.NoError(t, err, "runServe")
+		require.NoError(err, "runServe")
 	case <-time.After(10 * time.Second):
-		require.FailNow(t, "runServe did not stop after context cancellation")
+		require.FailNow("runServe did not stop after context cancellation")
 	}
 }

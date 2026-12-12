@@ -3,6 +3,7 @@ package query
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -14,7 +15,76 @@ import (
 	"go.kenn.io/msgvault/internal/testutil/ptr"
 )
 
+func TestSearchPipeOR(t *testing.T) {
+	t.Parallel()
+	requirements := require.New(t)
+	assertions := assert.New(t)
+	env := newTestEnv(t)
+	_, err := env.DB.ExecContext(t.Context(), `UPDATE message_bodies SET body_text = CASE message_id WHEN 1 THEN 'alpha beta' WHEN 2 THEN 'gamma' ELSE 'ordinary body' END`)
+	requirements.NoError(err)
+	env.EnableFTS()
+	t.Run("empty FTS term", func(t *testing.T) {
+		assertMessageIDs(t, env.MustSearch(search.ParseOR("!!! | subject:final"), 100, 0), []int64{5})
+	})
+	t.Run("parent AccountAddrs", func(t *testing.T) {
+		require := require.New(t)
+		db := dbtest.NewTestDB(t, "../store/schema.sql")
+		source := db.AddSource(dbtest.SourceOpts{Identifier: "test@example.com"})
+		conversation := db.AddConversation(dbtest.ConversationOpts{SourceID: source})
+		_, err := db.DB.ExecContext(t.Context(), `INSERT INTO messages (source_id, conversation_id, source_message_id, message_type, subject, account_address, account_path)
+			VALUES (?, ?, 'work@example.org', 'email', 'invoice', 'work@example.org', 'inbound'), (?, ?, 'other@example.org', 'email', 'invoice', 'other@example.org', 'inbound')`, source, conversation, source, conversation)
+		require.NoError(err)
+		q := search.ParseOR("account:other@example.org | subject:invoice")
+		q.AccountAddrs = []string{"work@example.org"}
+		rows, err := NewSQLiteEngine(db.DB).SearchFast(t.Context(), q, MessageFilter{}, 100, 0)
+		require.NoError(err)
+		require.Len(rows, 1)
+		assert.Equal(t, []string{"work@example.org"}, []string{rows[0].SourceMessageID})
+	})
+	q := search.ParseOR("alpha beta | gamma")
+	rows := env.MustSearch(q, 100, 0)
+	assertMessageIDs(t, rows, []int64{1, 2})
+	_, err = env.DB.ExecContext(t.Context(), `DELETE FROM messages_fts WHERE rowid = 3`)
+	requirements.NoError(err)
+	rows = env.MustSearch(search.ParseOR("from:alice@example.com | gamma"), 100, 0)
+	assertMessageIDs(t, rows, []int64{1, 2, 3})
+	q.AccountIDs = []int64{999}
+	assertions.Empty(env.MustSearch(q, 100, 0))
+	q.AccountIDs = []int64{1}
+	assertMessageIDs(t, env.MustSearch(q, 100, 0), []int64{1, 2})
+	env.MarkDeletedByID(2)
+	q.DeletionScope = search.DeletionScopeActive
+	assertMessageIDs(t, env.MustSearch(q, 100, 0), []int64{1})
+	q.DeletionScope = search.DeletionScopeDeleted
+	assertMessageIDs(t, env.MustSearch(q, 100, 0), []int64{2})
+	q.DeletionScope = search.DeletionScopeAny
+	targets, err := env.Engine.GetDeletionTargetsBySearch(env.Ctx, q, MessageFilter{}, DeletionSearchDeep)
+	requirements.NoError(err)
+	ids := make([]int64, len(targets))
+	for i, target := range targets {
+		ids[i] = target.MessageID
+	}
+	assertions.ElementsMatch([]int64{1}, ids)
+}
+
+func TestSearchPipeORDateOrder(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	dbtest.SkipIfPostgres(t, "SQLite fixtures require SQLite")
+	db := dbtest.NewTestDB(t, "../store/schema.sql")
+	source := db.AddSource(dbtest.SourceOpts{Identifier: "work@example.org"})
+	conversation := db.AddConversation(dbtest.ConversationOpts{SourceID: source, Title: "Staging"})
+	_, err := db.DB.ExecContext(t.Context(), `INSERT INTO messages (source_id, conversation_id, source_message_id, message_type, subject, sent_at)
+		VALUES (?, ?, 'message-1', 'email', 'first', '2026-01-01'), (?, ?, 'message-2', 'email', 'second', '2026-01-02')`, source, conversation, source, conversation)
+	require.NoError(err)
+	rows, err := NewSQLiteEngine(db.DB).SearchFast(t.Context(), search.ParseOR("subject:first | subject:second"), MessageFilter{}, 100, 0)
+	require.NoError(err)
+	require.Len(rows, 2)
+	assert.Equal(t, []string{"message-2", "message-1"}, []string{rows[0].SourceMessageID, rows[1].SourceMessageID})
+}
+
 func TestSearch_Filters(t *testing.T) {
+	t.Parallel()
 	after := ptr.Date(2024, 2, 1)
 	before := ptr.Date(2024, 3, 1)
 	largerThan := int64(2500)
@@ -23,6 +93,7 @@ func TestSearch_Filters(t *testing.T) {
 		name      string
 		query     *search.Query
 		wantCount int
+		setup     func(*testEnv)
 		validator func(MessageSummary) bool
 		validDesc string
 	}{
@@ -71,6 +142,27 @@ func TestSearch_Filters(t *testing.T) {
 			wantCount: 1,
 		},
 		{
+			name:      "ConversationIDFilter",
+			query:     &search.Query{ConversationIDs: []int64{1, 104}},
+			wantCount: 4,
+			setup: func(env *testEnv) {
+				_, err := env.DB.ExecContext(t.Context(), `
+					INSERT INTO conversations (
+						id, source_id, source_conversation_id, conversation_type, title
+					) VALUES
+						(104, 1, 'thread104', 'email_thread', 'Included thread'),
+						(105, 1, 'thread105', 'email_thread', 'Excluded thread');
+					UPDATE messages SET conversation_id = 104 WHERE id = 4;
+					UPDATE messages SET conversation_id = 105 WHERE id = 5;
+				`)
+				require.NoError(t, err, "seed conversation filter scope")
+			},
+			validator: func(m MessageSummary) bool {
+				return m.ConversationID == 1 || m.ConversationID == 104
+			},
+			validDesc: "ConversationID is in requested scope",
+		},
+		{
 			name:      "SizeFilter",
 			query:     &search.Query{LargerThan: new(largerThan)},
 			wantCount: 1,
@@ -87,6 +179,9 @@ func TestSearch_Filters(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newTestEnv(t)
+			if tc.setup != nil {
+				tc.setup(env)
+			}
 			results := assertSearchCount(t, env, tc.query, tc.wantCount)
 			if tc.validator != nil {
 				assertAllResults(t, results, tc.validDesc, tc.validator)
@@ -96,6 +191,7 @@ func TestSearch_Filters(t *testing.T) {
 }
 
 func TestSearch_CaseInsensitiveFallback(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	if env.Engine.hasFTSTable(env.Ctx) {
@@ -114,6 +210,7 @@ func TestSearch_CaseInsensitiveFallback(t *testing.T) {
 }
 
 func TestSearch_SubjectTermsCaseInsensitive(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	if env.Engine.hasFTSTable(env.Ctx) {
@@ -125,6 +222,7 @@ func TestSearch_SubjectTermsCaseInsensitive(t *testing.T) {
 }
 
 func TestSearch_WithFTS(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.EnableFTS()
 
@@ -136,6 +234,7 @@ func TestSearch_WithFTS(t *testing.T) {
 }
 
 func TestSearch_MessageTypeFilter(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	env := newTestEnv(t)
@@ -153,9 +252,9 @@ func TestSearch_MessageTypeFilter(t *testing.T) {
 		FromID:  aliceID,
 		ToIDs:   []int64{bobID},
 	})
-	_, err := env.DB.Exec(`UPDATE messages SET message_type = 'sms' WHERE id = ?`, smsID)
+	_, err := env.DB.ExecContext(t.Context(), `UPDATE messages SET message_type = 'sms' WHERE id = ?`, smsID)
 	require.NoError(err, "set sms message_type")
-	_, err = env.DB.Exec(`UPDATE messages SET message_type = 'email' WHERE id = ?`, emailID)
+	_, err = env.DB.ExecContext(t.Context(), `UPDATE messages SET message_type = 'email' WHERE id = ?`, emailID)
 	require.NoError(err, "set email message_type")
 
 	results := env.MustSearch(search.Parse("message_type:sms"), 100, 0)
@@ -170,10 +269,71 @@ func TestSearch_MessageTypeFilter(t *testing.T) {
 	assert.Equal("sms", results[0].MessageType)
 }
 
+// TestSearch_ListIDFilters catches Search dropping list: predicates after FTS
+// candidate selection. It exercises case folding, literal LIKE escaping, and
+// repeated-operator AND semantics against real message rows.
+func TestSearch_ListIDFilters(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	aliceID := env.MustLookupParticipant("alice@example.com")
+	bobID := env.MustLookupParticipant("bob@company.org")
+	matchingID := env.AddMessage(dbtest.MessageOpts{
+		Subject: "shared list announcement", SentAt: "2024-04-10 10:00:00", FromID: aliceID, ToIDs: []int64{bobID},
+	})
+	announceOnlyID := env.AddMessage(dbtest.MessageOpts{
+		Subject: "shared list digest", SentAt: "2024-04-11 10:00:00", FromID: aliceID, ToIDs: []int64{bobID},
+	})
+	literalID := env.AddMessage(dbtest.MessageOpts{
+		Subject: "literal list marker", SentAt: "2024-04-12 10:00:00", FromID: aliceID, ToIDs: []int64{bobID},
+	})
+	unicodeID := env.AddMessage(dbtest.MessageOpts{
+		Subject: "unicode list marker", SentAt: "2024-04-13 10:00:00", FromID: aliceID, ToIDs: []int64{bobID},
+	})
+	_, err := env.DB.ExecContext(t.Context(), `UPDATE messages SET list_id = CASE id
+		WHEN ? THEN '<Announce.Shared.example.org>'
+		WHEN ? THEN '<announce.example.net>'
+		WHEN ? THEN '<Ops%_Team\Archive.example.org>'
+		WHEN ? THEN '<ÉCOLE.example.org>'
+	END WHERE id IN (?, ?, ?, ?)`,
+		matchingID, announceOnlyID, literalID, unicodeID, matchingID, announceOnlyID, literalID, unicodeID)
+	require.NoError(t, err, "seed list ids")
+	env.EnableFTS()
+
+	assertIDs := func(q *search.Query, want ...int64) {
+		t.Helper()
+		results := env.MustSearch(q, 100, 0)
+		got := make([]int64, len(results))
+		for i, result := range results {
+			got[i] = result.ID
+		}
+		assert.ElementsMatch(t, want, got)
+	}
+
+	assertIDs(&search.Query{ListIDs: []string{"ANNOUNCE"}}, matchingID, announceOnlyID)
+	assertIDs(&search.Query{ListIDs: []string{"announce", "shared"}}, matchingID)
+	assertIDs(&search.Query{ListIDs: []string{"ops%_team"}}, literalID)
+	assertIDs(&search.Query{ListIDs: []string{"ops%_team\\archive"}}, literalID)
+	assertIDs(&search.Query{ListIDs: []string{"école"}}, unicodeID)
+
+	before := env.MustSearch(&search.Query{TextTerms: []string{"shared"}}, 100, 0)
+	after := env.MustSearch(&search.Query{TextTerms: []string{"shared"}, ListIDs: []string{"announce"}}, 100, 0)
+	beforeIDs := make([]int64, len(before))
+	afterIDs := make([]int64, len(after))
+	for i, result := range before {
+		beforeIDs[i] = result.ID
+	}
+	for i, result := range after {
+		afterIDs[i] = result.ID
+	}
+	assert.Equal(t, []int64{announceOnlyID, matchingID}, beforeIDs)
+	assert.Equal(t, beforeIDs, afterIDs, "List-Id narrowing preserves canonical search order")
+}
+
 // TestSearch_WithFTS_SpecialChars verifies that FTS5 special characters in
 // search terms don't cause syntax errors. Without quoting, these characters
 // are interpreted as FTS5 operators (- = NOT, : = column filter, () = grouping).
 func TestSearch_WithFTS_SpecialChars(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.EnableFTS()
 
@@ -197,12 +357,13 @@ func TestSearch_WithFTS_SpecialChars(t *testing.T) {
 }
 
 func TestHasFTSTable(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	assert.False(t, env.Engine.hasFTSTable(env.Ctx),
 		"expected hasFTSTable to return false for test DB without FTS")
 
-	_, err := env.DB.Exec(`
+	_, err := env.DB.ExecContext(t.Context(), `
 		CREATE VIRTUAL TABLE messages_fts USING fts5(subject, snippet);
 	`)
 	if err != nil {
@@ -238,6 +399,7 @@ func (ftsModuleMissingDialect) FTSLivenessSQL() string {
 // only HasFTSTableSQL's sqlite_master COUNT) and this test fails —
 // hasFTSTable returns true and Search would JOIN messages_fts and error.
 func TestHasFTSTable_LivenessProbeFailureFallsBack(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.EnableFTS() // creates a real, queryable messages_fts table
 
@@ -260,9 +422,10 @@ func TestHasFTSTable_LivenessProbeFailureFallsBack(t *testing.T) {
 }
 
 func TestHasFTSTable_ErrorDoesNotCache(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
-	_, err := env.DB.Exec(`
+	_, err := env.DB.ExecContext(t.Context(), `
 		CREATE VIRTUAL TABLE messages_fts USING fts5(subject, snippet);
 	`)
 	if err != nil {
@@ -271,7 +434,7 @@ func TestHasFTSTable_ErrorDoesNotCache(t *testing.T) {
 
 	env.Engine = NewSQLiteEngine(env.DB)
 
-	canceledCtx, cancel := context.WithCancel(context.Background())
+	canceledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
 
 	firstResult := env.Engine.hasFTSTable(canceledCtx)
@@ -280,7 +443,7 @@ func TestHasFTSTable_ErrorDoesNotCache(t *testing.T) {
 		t.Skip("SQLite driver does not error on canceled context; cannot test error-retry behavior")
 	}
 
-	validCtx := context.Background()
+	validCtx := t.Context()
 	secondResult := env.Engine.hasFTSTable(validCtx)
 
 	assert.True(t, secondResult,
@@ -290,7 +453,43 @@ func TestHasFTSTable_ErrorDoesNotCache(t *testing.T) {
 	assert.True(t, thirdResult, "hasFTSTable cached result is false, expected true")
 }
 
+func TestHasFTSTable_RespectsStoreSearchReadinessWithoutCachingFalse(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	env := newTestEnv(t)
+	env.EnableFTS()
+
+	// Empty messages_fts to simulate an archive where messages_fts exists but
+	// deferred backfill has not finished yet.
+	_, err := env.DB.ExecContext(env.Ctx, `DELETE FROM messages_fts`)
+	require.NoError(err)
+
+	var ready atomic.Bool
+	env.Engine.SetFTSSearchReady(ready.Load)
+
+	assert.False(env.Engine.hasFTSTable(env.Ctx), "hasFTSTable must stay false while store search readiness is false")
+	// Search must use the subject/snippet fallback and find matching messages
+	// even though messages_fts is empty.
+	fallbackResults, err := env.Engine.Search(env.Ctx, &search.Query{TextTerms: []string{"World"}}, 100, 0)
+	require.NoError(err)
+	assert.NotEmpty(fallbackResults, "subject/snippet fallback must find messages while messages_fts is unpopulated")
+
+	// Once backfill finishes and readiness flips true, the same engine instance
+	// must switch to FTS5 without caching false.
+	_, err = env.DB.ExecContext(env.Ctx, `INSERT INTO messages_fts (rowid, subject, body) VALUES (1, 'Hello World', 'DeferredFTSSwitchBodyNeedle')`)
+	require.NoError(err)
+	ready.Store(true)
+
+	assert.True(env.Engine.hasFTSTable(env.Ctx), "hasFTSTable must return true once store search readiness becomes true")
+	ftsResults, err := env.Engine.Search(env.Ctx, &search.Query{TextTerms: []string{"DeferredFTSSwitchBodyNeedle"}}, 100, 0)
+	require.NoError(err)
+	require.Len(ftsResults, 1, "body-only FTS query must succeed on the same engine once readiness flips true")
+	assert.Equal(int64(1), ftsResults[0].ID)
+}
+
 func TestSearchWithDomainFilter(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	q := &search.Query{FromAddrs: []string{"@example.com"}}
@@ -302,24 +501,10 @@ func TestSearchWithDomainFilter(t *testing.T) {
 	})
 }
 
-func TestSearchMixedExactAndDomainFilter(t *testing.T) {
-	env := newTestEnv(t)
-
-	q := &search.Query{FromAddrs: []string{"alice@example.com", "@other.com"}}
-	results := env.MustSearch(q, 100, 0)
-
-	require.NotEmpty(t, results, "Expected at least one result")
-	assertAllResults(t, results, "FromEmail matches alice@example.com or @other.com", func(m MessageSummary) bool {
-		return m.FromEmail == "alice@example.com" || strings.HasSuffix(m.FromEmail, "@other.com")
-	})
-	assertAnyResult(t, results, "FromEmail equals alice@example.com", func(m MessageSummary) bool {
-		return m.FromEmail == "alice@example.com"
-	})
-}
-
 // TestSearchFastCountMatchesSearch verifies that SearchFastCount returns the same
 // count as the number of results from Search for various query types.
 func TestSearchFastCountMatchesSearch(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	tests := []struct {
@@ -366,6 +551,7 @@ func TestSearchFastCountMatchesSearch(t *testing.T) {
 // =============================================================================
 
 func TestMergeFilterIntoQuery(t *testing.T) {
+	t.Parallel()
 	sourceID42 := int64(42)
 	sourceID1 := int64(1)
 
@@ -396,10 +582,10 @@ func TestMergeFilterIntoQuery(t *testing.T) {
 			expected: &search.Query{AccountIDs: []int64{sourceID42}},
 		},
 		{
-			name:     "SenderAppends",
+			name:     "SenderRemainsSeparate",
 			initial:  &search.Query{FromAddrs: []string{"alice@example.com"}},
 			filter:   MessageFilter{Sender: "bob@example.com"},
-			expected: &search.Query{FromAddrs: []string{"alice@example.com", "bob@example.com"}},
+			expected: &search.Query{FromAddrs: []string{"alice@example.com"}},
 		},
 		{
 			name:     "RecipientAppends",
@@ -423,7 +609,7 @@ func TestMergeFilterIntoQuery(t *testing.T) {
 			name:     "Domain",
 			initial:  &search.Query{},
 			filter:   MessageFilter{Domain: "example.com"},
-			expected: &search.Query{FromAddrs: []string{"@example.com"}},
+			expected: &search.Query{},
 		},
 		{
 			name: "MultipleFilters",
@@ -441,7 +627,7 @@ func TestMergeFilterIntoQuery(t *testing.T) {
 			},
 			expected: &search.Query{
 				TextTerms:     []string{"search", "term"},
-				FromAddrs:     []string{"alice@example.com", "bob@example.com", "@domain.com"},
+				FromAddrs:     []string{"alice@example.com"},
 				ToAddrs:       []string{"carol@example.com"},
 				Labels:        []string{"starred"},
 				HasAttachment: new(true),
@@ -460,14 +646,34 @@ func TestMergeFilterIntoQuery(t *testing.T) {
 	}
 }
 
-func TestMergeFilterIntoQuery_DoesNotMutateOriginal(t *testing.T) {
-	q := &search.Query{FromAddrs: []string{"original@example.com"}}
-	filter := MessageFilter{Sender: "added@example.com"}
+func TestMergeFilterIntoQuery_ConversationID(t *testing.T) {
+	t.Parallel()
+	conversationID := int64(42)
+	original := &search.Query{ConversationIDs: []int64{7, 42}}
 
-	_ = MergeFilterIntoQuery(q, filter)
+	merged := MergeFilterIntoQuery(original, MessageFilter{ConversationID: &conversationID})
 
-	require.Len(t, q.FromAddrs, 1, "Original query was mutated")
-	assert.Equal(t, "original@example.com", q.FromAddrs[0], "Original query was mutated")
+	assert.Equal(t, []int64{42}, merged.ConversationIDs,
+		"drill-down conversation must scope the merged search")
+	assert.Equal(t, []int64{7, 42}, original.ConversationIDs,
+		"merge must not mutate the original query")
+}
+
+func TestMergeFilterIntoQuery_ConflictingConversationIDMatchesNothing(t *testing.T) {
+	t.Parallel()
+	conversationID := int64(42)
+	original := &search.Query{ConversationIDs: []int64{7, 8}}
+
+	merged := MergeFilterIntoQuery(original, MessageFilter{ConversationID: &conversationID})
+
+	require.NotNil(t, merged.ConversationIDs,
+		"a conflicting scope must remain distinguishable from no scope")
+	assert.Empty(t, merged.ConversationIDs, "conflicting scopes must match nothing")
+	conditions, _ := appendConversationFilter(
+		nil, nil, "m.conversation_id", merged.ConversationIDs,
+	)
+	assert.Equal(t, []string{"1=0"}, conditions,
+		"an explicit empty scope must become a match-nothing condition")
 }
 
 // TestMergeFilterIntoQuery_EmptySourceIDsClearsAccountScope verifies that
@@ -476,6 +682,7 @@ func TestMergeFilterIntoQuery_DoesNotMutateOriginal(t *testing.T) {
 // applied SourceIDs when len > 0, so an explicit empty slice silently
 // fell through and let the original query's AccountIDs leak through.
 func TestMergeFilterIntoQuery_EmptySourceIDsClearsAccountScope(t *testing.T) {
+	t.Parallel()
 	q := &search.Query{AccountIDs: []int64{1, 2, 3}}
 	filter := MessageFilter{SourceIDs: []int64{}} // non-nil, len=0
 
@@ -488,6 +695,7 @@ func TestMergeFilterIntoQuery_EmptySourceIDsClearsAccountScope(t *testing.T) {
 // flip-side: a nil SourceIDs slice is "no override", and the original
 // query's AccountIDs survive unchanged.
 func TestMergeFilterIntoQuery_NilSourceIDsPreservesAccountScope(t *testing.T) {
+	t.Parallel()
 	q := &search.Query{AccountIDs: []int64{1, 2, 3}}
 	filter := MessageFilter{} // SourceIDs is nil
 
@@ -496,18 +704,19 @@ func TestMergeFilterIntoQuery_NilSourceIDsPreservesAccountScope(t *testing.T) {
 }
 
 func TestMergeFilterIntoQuery_SliceAliasingMutation(t *testing.T) {
+	t.Parallel()
 	backing := make([]string, 1, 10)
 	backing[0] = "original@example.com"
 
-	q := &search.Query{FromAddrs: backing[:1]}
-	filter := MessageFilter{Sender: "added@example.com"}
+	q := &search.Query{ToAddrs: backing[:1]}
+	filter := MessageFilter{Recipient: "added@example.com"}
 
 	merged := MergeFilterIntoQuery(q, filter)
 
-	require.Len(t, merged.FromAddrs, 2)
+	require.Len(t, merged.ToAddrs, 2)
 
-	require.Len(t, q.FromAddrs, 1, "Original query was mutated via slice aliasing")
-	assert.Equal(t, "original@example.com", q.FromAddrs[0], "Original FromAddrs[0] was changed")
+	q.ToAddrs = append(q.ToAddrs, "later@example.com")
+	assert.Equal(t, "added@example.com", merged.ToAddrs[1], "Appending to the original query changed the merged recipient")
 }
 
 // TestSearchByDomains_HidesDeleted verifies SearchByDomains applies the
@@ -516,52 +725,125 @@ func TestMergeFilterIntoQuery_SliceAliasingMutation(t *testing.T) {
 // hidden too. Without the predicate this MCP-facing surface would surface
 // rows that every other read path suppresses.
 func TestSearchByDomains_HidesDeleted(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	env := newTestEnv(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
-	all, err := env.Engine.SearchByDomains(ctx, []string{"example.com"}, nil, nil, 100, 0)
+	all, err := env.Engine.SearchByDomains(ctx, []string{"example.com"}, nil, nil, 100, 0, nil)
 	require.NoError(err, "SearchByDomains baseline")
-	require.Len(all, 5, "baseline result count")
+	require.Len(all.Messages, 5, "baseline result count")
 
 	// Dedup-soft-delete one message — must always be hidden.
 	env.MarkDedupLoserByID(1)
 	// Source-delete another — also hidden by the full live-message predicate.
 	env.MarkDeletedByID(2)
 
-	results, err := env.Engine.SearchByDomains(ctx, []string{"example.com"}, nil, nil, 100, 0)
+	results, err := env.Engine.SearchByDomains(ctx, []string{"example.com"}, nil, nil, 100, 0, nil)
 	require.NoError(err, "SearchByDomains after deletes")
-	assert.Len(results, 3, "after deletes")
-	for _, r := range results {
+	assert.Len(results.Messages, 3, "after deletes")
+	for _, r := range results.Messages {
 		assert.NotEqual(int64(1), r.ID, "dedup-loser message 1 leaked into results")
 		assert.NotEqual(int64(2), r.ID, "source-deleted message 2 leaked into results")
 	}
 }
 
-func TestSearch_HideDeleted(t *testing.T) {
-	assert := assert.New(t)
+func TestSearchByDomains_SourceFilter(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	env := newTestEnv(t)
+	ctx := t.Context()
+
+	own, err := env.Engine.SearchByDomains(ctx, []string{"example.com"}, nil, nil, 100, 0, []int64{1})
+	require.NoError(err)
+	require.Len(own.Messages, 5, "the fixture's own source keeps every match")
+	other, err := env.Engine.SearchByDomains(ctx, []string{"example.com"}, nil, nil, 100, 0, []int64{999})
+	require.NoError(err)
+	require.Empty(other.Messages, "another source filters every match out")
+}
+
+// TestSearchByDomains_HasMore verifies the engine probes one row past the
+// page, so a page that ends exactly on the last match reports no more.
+func TestSearchByDomains_HasMore(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	ctx := t.Context()
+
+	for _, tc := range []struct {
+		name          string
+		limit, offset int
+		wantLen       int
+		wantHasMore   bool
+	}{
+		{"partial page", 2, 0, 2, true},
+		{"exactly the remaining matches", 5, 0, 5, false},
+		{"exactly full last page", 2, 3, 2, false},
+		{"past the end", 2, 9, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := env.Engine.SearchByDomains(ctx, []string{"example.com"}, nil, nil, tc.limit, tc.offset, nil)
+			require.NoError(t, err)
+			assert.Len(t, got.Messages, tc.wantLen)
+			assert.Equal(t, tc.wantHasMore, got.HasMore)
+		})
+	}
+}
+
+func TestSearch_DeletionScope(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
-	// Mark message 1 as deleted
+	// Source deletion is selectable; dedup-hidden rows are never searchable.
 	env.MarkDeletedByID(1)
+	env.MarkDedupLoserByID(2)
 
-	// Search without HideDeleted: all messages returned
-	q := &search.Query{}
-	all := env.MustSearch(q, 100, 0)
-	assert.Len(all, 5, "Search without HideDeleted")
-
-	// Search with HideDeleted: deleted message excluded
-	q = &search.Query{HideDeleted: true}
-	filtered := env.MustSearch(q, 100, 0)
-	assert.Len(filtered, 4, "Search with HideDeleted")
+	tests := []struct {
+		name        string
+		scope       search.DeletionScope
+		hideDeleted bool
+		wantIDs     []int64
+	}{
+		{name: "zero_value_keeps_hide_deleted_off", wantIDs: []int64{1, 3, 4, 5}},
+		{name: "zero_value_keeps_hide_deleted_on", hideDeleted: true, wantIDs: []int64{3, 4, 5}},
+		{name: "active", scope: search.DeletionScopeActive, wantIDs: []int64{3, 4, 5}},
+		{name: "deleted", scope: search.DeletionScopeDeleted, wantIDs: []int64{1}},
+		{name: "any", scope: search.DeletionScopeAny, wantIDs: []int64{1, 3, 4, 5}},
+		{name: "unknown_fails_closed_to_active", scope: search.DeletionScope("bogus"), wantIDs: []int64{3, 4, 5}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			results := env.MustSearch(&search.Query{
+				DeletionScope: tt.scope,
+				HideDeleted:   tt.hideDeleted,
+			}, 100, 0)
+			gotIDs := make([]int64, 0, len(results))
+			for _, result := range results {
+				gotIDs = append(gotIDs, result.ID)
+			}
+			require.ElementsMatch(t, tt.wantIDs, gotIDs)
+		})
+	}
 
 	// MergeFilterIntoQuery carries HideDeletedFromSource → HideDeleted
 	baseQ := &search.Query{}
 	filter := MessageFilter{HideDeletedFromSource: true}
 	merged := MergeFilterIntoQuery(baseQ, filter)
-	assert.True(merged.HideDeleted,
+	require.True(t, merged.HideDeleted,
 		"MergeFilterIntoQuery should set HideDeleted from HideDeletedFromSource")
 	results := env.MustSearch(merged, 100, 0)
-	assert.Len(results, 4, "Search via merged query")
+	require.Len(t, results, 3, "Search via merged query")
+}
+
+func TestSearchFilenameLiteralFilters(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	id := env.AddMessage(dbtest.MessageOpts{Subject: "shared plan", SentAt: "2026-01-01 10:00:00"})
+	other := env.AddMessage(dbtest.MessageOpts{Subject: "shared plan", SentAt: "2026-02-01 10:00:00"})
+	_, err := env.DB.ExecContext(t.Context(), `INSERT INTO attachments(message_id,filename,mime_type,size,storage_path,content_hash) VALUES (?, 'Budget%_Plan.PDF','application/pdf',10,'synthetic',NULL),(?,'界.csv','text/csv',10,'synthetic',NULL),(?,'BudgetXXPlan.pdf','application/pdf',10,'synthetic',NULL),(?,'界.csv','text/csv',10,'synthetic',NULL)`, id, id, other, other)
+	require.NoError(t, err)
+	env.EnableFTS()
+	rows := env.MustSearch(search.Parse(`shared filename:budget%_ filename:界`), 1, 0)
+	require.Len(t, rows, 1)
+	assert.Equal(t, id, rows[0].ID)
 }

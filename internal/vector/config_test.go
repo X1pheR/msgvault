@@ -11,47 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestConfig_DefaultsAndParse(t *testing.T) {
-	assert := assert.New(t)
-	input := `
-enabled = true
-backend = "sqlite-vec"
-db_path = "/tmp/vectors.db"
-
-[embeddings]
-endpoint = "http://mac-studio.tailnet:8080/v1"
-api_key_env = "MSGVAULT_EMBED_KEY"
-model = "nomic-embed-text-v1.5"
-dimension = 768
-batch_size = 32
-timeout = "15s"
-max_retries = 2
-max_input_chars = 16000
-
-[preprocess]
-strip_quotes = true
-strip_signatures = true
-
-[search]
-rrf_k = 60
-k_per_signal = 100
-subject_boost = 2.0
-max_page_size_hybrid = 50
-
-[embed.schedule]
-cron = "*/5 * * * *"
-run_after_sync = true
-`
-	var c Config
-	_, err := toml.Decode(input, &c)
-	require.NoError(t, err, "decode")
-	assert.True(c.Enabled, "Enabled should be true")
-	assert.Equal("sqlite-vec", c.Backend)
-	assert.Equal(768, c.Embeddings.Dimension)
-	assert.Equal(15*time.Second, c.Embeddings.Timeout)
-	assert.Equal(60, c.Search.RRFK)
-}
-
 func TestConfig_Validate(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -67,11 +26,32 @@ func TestConfig_Validate(t *testing.T) {
 		{"Hostless", func(c *Config) { c.Embeddings.Endpoint = "http:///v1" }, "endpoint"},
 		{"HTTPS_OK", func(c *Config) { c.Embeddings.Endpoint = "https://host:8080/v1" }, ""},
 		{"PgvectorBackend_OK", func(c *Config) { c.Backend = "pgvector" }, ""},
+		{"OpenAIAPIFormat_OK", func(c *Config) { c.Embeddings.APIFormat = APIFormatOpenAI }, ""},
+		{"KitAPIFormat_OK", func(c *Config) { c.Embeddings.APIFormat = APIFormatKit }, ""},
+		{"VoyageContextualAPIFormat_OK", func(c *Config) {
+			c.Embeddings.APIFormat = APIFormatVoyageContextual
+			c.Embeddings.Model = "voyage-context-4"
+		}, ""},
+		{"VoyageContextualModelMismatch", func(c *Config) {
+			c.Embeddings.APIFormat = APIFormatVoyageContextual
+			c.Embeddings.Model = "another-model"
+		}, "voyage-context-4"},
+		{"UnknownAPIFormat", func(c *Config) { c.Embeddings.APIFormat = "mystery" }, "api_format"},
 		{"ZeroDim", func(c *Config) { c.Embeddings.Dimension = 0 }, "dimension"},
 		{"NegativeDim", func(c *Config) { c.Embeddings.Dimension = -1 }, "dimension"},
 		{"UnknownBackend", func(c *Config) { c.Backend = "mystery" }, "backend"},
 		{"ZeroBatch", func(c *Config) { c.Embeddings.BatchSize = 0 }, "batch_size"},
 		{"MissingModel", func(c *Config) { c.Embeddings.Model = "" }, "model"},
+		{"DocumentPrefixTooLarge", func(c *Config) {
+			c.Embeddings.DocumentPrefix = strings.Repeat("x", maxEmbeddingTaskPrefixUTF8Bytes+1)
+		}, "document_prefix"},
+		{"QueryPrefixTooLarge", func(c *Config) {
+			c.Embeddings.QueryPrefix = strings.Repeat("x", maxEmbeddingTaskPrefixUTF8Bytes+1)
+		}, "query_prefix"},
+		{"PrefixLimitOK", func(c *Config) {
+			c.Embeddings.DocumentPrefix = strings.Repeat("x", maxEmbeddingTaskPrefixUTF8Bytes)
+			c.Embeddings.QueryPrefix = strings.Repeat("x", maxEmbeddingTaskPrefixUTF8Bytes)
+		}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -84,6 +64,27 @@ func TestConfig_Validate(t *testing.T) {
 			}
 			require.Error(t, err, "expected error containing %q", tt.wantErr)
 			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}
+
+func TestEmbeddingsConfigValidateRejectsCredentialBearingEndpointComponents(t *testing.T) {
+	tests := []struct {
+		name     string
+		endpoint string
+	}{
+		{name: "userinfo", endpoint: "https://user:password@host.example/v1"},
+		{name: "query", endpoint: "https://host.example/v1?api_key=secret"},
+		{name: "fragment", endpoint: "https://host.example/v1#secret"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := validConfig().Embeddings
+			cfg.Endpoint = tt.endpoint
+			err := cfg.Validate()
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "password")
+			assert.NotContains(t, err.Error(), "secret")
 		})
 	}
 }
@@ -244,12 +245,57 @@ func TestApplyDefaults_OverridesZeroValues(t *testing.T) {
 	assert.Equal(60, c.Search.RRFK)
 	assert.Equal(100, c.Search.KPerSignal)
 	assert.InDelta(2.0, c.Search.SubjectBoost, 1e-9)
+	assert.Equal("auto", c.Search.SQLiteAccelerator)
+	assert.Equal(8, c.Search.ANNNProbe)
+	assert.Equal(8, c.Search.ANNOversample)
+	assert.GreaterOrEqual(c.Search.ANNThreads, 1)
+	assert.LessOrEqual(c.Search.ANNThreads, 128)
 	if assert.NotNil(c.Search.MaxPageSizeHybrid, "Search.MaxPageSizeHybrid should be set") {
 		assert.Equal(50, *c.Search.MaxPageSizeHybrid)
 	}
 	// Preprocess pointer must not be clobbered.
 	assert.False(c.Preprocess.StripQuotesEnabled(), "user explicitly set false")
 	assert.True(c.Preprocess.StripSignaturesEnabled(), "unset → default")
+}
+
+func TestConfigValidateSQLiteAcceleratorSearchSettings(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+		want   string
+	}{
+		{name: "mode", mutate: func(c *Config) { c.Search.SQLiteAccelerator = "surprise" }, want: "sqlite_accelerator"},
+		{name: "nprobe", mutate: func(c *Config) { c.Search.ANNNProbe = -1 }, want: "ann_nprobe"},
+		{name: "oversample", mutate: func(c *Config) { c.Search.ANNOversample = -1 }, want: "ann_oversample"},
+		{name: "threads", mutate: func(c *Config) { c.Search.ANNThreads = 129 }, want: "ann_threads"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := validConfig()
+			c.ApplyDefaults()
+			tc.mutate(&c)
+			err := c.Validate()
+			require.Error(t, err)
+			assert.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func TestConfigValidateSQLiteAcceleratorZeroValuesUseDefaults(t *testing.T) {
+	c := validConfig()
+	c.Search = SearchConfig{}
+	require.NoError(t, c.Validate())
+}
+
+func TestConfigGenerationFingerprintIgnoresSQLiteAcceleratorTuning(t *testing.T) {
+	c := validConfig()
+	c.ApplyDefaults()
+	want := c.GenerationFingerprint()
+	c.Search.SQLiteAccelerator = "exact"
+	c.Search.ANNNProbe = 17
+	c.Search.ANNOversample = 19
+	c.Search.ANNThreads = 3
+	assert.Equal(t, want, c.GenerationFingerprint())
 }
 
 // TestApplyDefaults_PreservesExplicitMaxPageSizeHybridZero guards the
@@ -280,6 +326,33 @@ func TestEmbeddingsConfig_ETAWindowExplicit(t *testing.T) {
 	c.Embeddings.ETAWindow = 25
 	c.ApplyDefaults()
 	require.Equal(t, 25, c.Embeddings.ETAWindow, "ETAWindow explicit")
+}
+
+// TestEmbeddingsConfig_APIFormatDefaultsToOpenAI catches a zero-value
+// configuration selecting no usable embedding request contract.
+func TestEmbeddingsConfig_APIFormatDefaultsToOpenAI(t *testing.T) {
+	cfg := Config{}
+	cfg.ApplyDefaults()
+	assert.Equal(t, APIFormatOpenAI, cfg.Embeddings.EffectiveAPIFormat())
+}
+
+// TestGenerationFingerprint_ChangesForVoyageContextual catches contextual
+// vectors being mixed into an existing OpenAI-compatible generation.
+func TestGenerationFingerprint_ChangesForVoyageContextual(t *testing.T) {
+	openAI := validConfig()
+	contextual := openAI
+	contextual.Embeddings.APIFormat = APIFormatVoyageContextual
+	assert.NotEqual(t, openAI.GenerationFingerprint(), contextual.GenerationFingerprint())
+	assert.Contains(t, contextual.GenerationFingerprint(), fmt.Sprintf(":v%d", contextPolicyVersion))
+}
+
+// TestGenerationFingerprint_ExplicitOpenAIPreservesLegacyBytes catches an
+// explicit OpenAI mode unnecessarily staling an existing default generation.
+func TestGenerationFingerprint_ExplicitOpenAIPreservesLegacyBytes(t *testing.T) {
+	implicit := validConfig()
+	explicit := implicit
+	explicit.Embeddings.APIFormat = APIFormatOpenAI
+	assert.Equal(t, implicit.GenerationFingerprint(), explicit.GenerationFingerprint())
 }
 
 // TestSearchConfig_PointerSemantics_FromTOML rounds out the
@@ -418,20 +491,46 @@ func TestConfig_GenerationFingerprint_IncludesMaxInputChars(t *testing.T) {
 		"GenerationFingerprint should change when MaxInputChars goes 6000→0")
 }
 
-// TestConfig_GenerationFingerprint_IncludesEmbedPolicyVersion pins the
-// trailing :e<embedPolicyVersion> segment. The embed worker switched
-// from one-vector-per-message-with-truncation to N-vectors-per-message-
-// via-ChunkText; without this segment an active generation seeded
-// under the old single-vector policy would silently accept new chunked
-// entries from an upgraded worker, mixing two incompatible vector
-// layouts inside one generation.
-func TestConfig_GenerationFingerprint_IncludesEmbedPolicyVersion(t *testing.T) {
-	base := Config{
-		Embeddings: EmbeddingsConfig{Model: "m", Dimension: 8, MaxInputChars: 6000},
+func TestConfig_GenerationFingerprint_IncludesEmbeddingPrefixes(t *testing.T) {
+	check := assert.New(t)
+	const base = `
+[embeddings]
+model = "nomic-embed-text"
+dimension = 768
+max_input_chars = 2000
+`
+	decode := func(t *testing.T, suffix string) Config {
+		t.Helper()
+		var cfg Config
+		_, err := toml.Decode(base+suffix, &cfg)
+		require.NoError(t, err)
+		return cfg
 	}
-	got := base.GenerationFingerprint()
-	suffix := fmt.Sprintf(":e%d", embedPolicyVersion)
-	assert.True(t, strings.HasSuffix(got, suffix), "GenerationFingerprint() = %q, want suffix %q", got, suffix)
+
+	unprefixed := decode(t, "")
+	documentPrefixed := decode(t, `document_prefix = "search_document: "`)
+	queryPrefixed := decode(t, `query_prefix = "search_query: "`)
+	bothPrefixed := decode(t, `
+document_prefix = "search_document: "
+query_prefix = "search_query: "
+`)
+
+	check.NotEqual(unprefixed.GenerationFingerprint(), documentPrefixed.GenerationFingerprint())
+	check.NotEqual(unprefixed.GenerationFingerprint(), queryPrefixed.GenerationFingerprint())
+	check.NotEqual(documentPrefixed.GenerationFingerprint(), bothPrefixed.GenerationFingerprint())
+	check.NotEqual(queryPrefixed.GenerationFingerprint(), bothPrefixed.GenerationFingerprint())
+}
+
+func TestConfig_GenerationFingerprint_EmbeddingPrefixEncodingIsUnambiguous(t *testing.T) {
+	left := Config{Embeddings: EmbeddingsConfig{
+		Model: "m", Dimension: 8, MaxInputChars: 2000,
+		DocumentPrefix: "a\x1fb", QueryPrefix: "c",
+	}}
+	right := left
+	right.Embeddings.DocumentPrefix = "a"
+	right.Embeddings.QueryPrefix = "b\x1fc"
+
+	assert.NotEqual(t, left.GenerationFingerprint(), right.GenerationFingerprint())
 }
 
 func TestConfig_GenerationFingerprint_IncludesEmbedScope(t *testing.T) {
@@ -447,4 +546,308 @@ func TestConfig_GenerationFingerprint_IncludesEmbedScope(t *testing.T) {
 		"GenerationFingerprint should change when embedding is scoped")
 	assert.Contains(t, scoped.GenerationFingerprint(), ":smt-mms,sms",
 		"scope fingerprint should normalize and sort message types")
+}
+
+// TestConfig_GenerationFingerprint_IncludesEmbedScopeSources pins the account
+// dimension: resolved source IDs fold into the generation fingerprint, so an
+// account-scoped build never shares a generation with a full-corpus one.
+func TestConfig_GenerationFingerprint_IncludesEmbedScopeSources(t *testing.T) {
+	base := Config{
+		Embeddings: EmbeddingsConfig{Model: "m", Dimension: 8, MaxInputChars: 6000},
+	}
+	baseline := base.GenerationFingerprint()
+
+	scoped := base
+	scoped.Embed.Scope.SourceIDs = []int64{7, 3, 7}
+
+	assert.NotEqual(t, baseline, scoped.GenerationFingerprint(),
+		"GenerationFingerprint should change when embedding is scoped to accounts")
+	assert.Contains(t, scoped.GenerationFingerprint(), ":ssrc-3,7",
+		"scope fingerprint should normalize and sort source IDs")
+
+	combined := base
+	combined.Embed.Scope.MessageTypes = []string{"email"}
+	combined.Embed.Scope.SourceIDs = []int64{3}
+	assert.Contains(t, combined.GenerationFingerprint(), ":smt-email:src-3",
+		"message types and source IDs compose in one scope fingerprint")
+}
+
+func TestConfig_MultimodalEnabledWithoutTextVectors(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	var cfg Config
+	_, err := toml.Decode(`[multimodal]
+enabled = true
+provider = "voyage"
+model = "voyage-multimodal-3.5"
+dimension = 1024
+`, &cfg)
+	require.NoError(err)
+	cfg.ApplyDefaults()
+
+	assert.False(cfg.Enabled)
+	assert.True(cfg.AnyLaneEnabled())
+	require.NoError(cfg.Validate())
+	assert.True(cfg.Multimodal.ImagesEnabled())
+	assert.True(cfg.Multimodal.VideoEnabled())
+	assert.True(cfg.Multimodal.ImageQueriesEnabled())
+	assert.False(cfg.Multimodal.AnimatedGIFsEnabled(),
+		"animated GIF stays opt-in; probed authority is still required at runtime")
+}
+
+func TestMultimodalDefaultsPreserveExplicitOptOuts(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	var cfg Config
+	_, err := toml.Decode(`[multimodal]
+enabled = true
+include_images = false
+include_video = true
+allow_image_queries = false
+`, &cfg)
+	require.NoError(err)
+	cfg.ApplyDefaults()
+
+	assert.False(cfg.Multimodal.ImagesEnabled())
+	assert.True(cfg.Multimodal.VideoEnabled())
+	assert.False(cfg.Multimodal.ImageQueriesEnabled())
+	assert.Equal("voyage", cfg.Multimodal.Provider)
+	assert.Equal("https://api.voyageai.com/v1", cfg.Multimodal.Endpoint)
+	assert.Equal("VOYAGE_API_KEY", cfg.Multimodal.APIKeyEnv)
+	assert.Equal("voyage-multimodal-3.5", cfg.Multimodal.Model)
+	assert.Equal(1024, cfg.Multimodal.Dimension)
+	assert.Equal(4000, cfg.Multimodal.MaxContextChars)
+}
+
+func TestMultimodalValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr string
+	}{
+		{name: "valid"},
+		{name: "provider", mutate: func(c *Config) { c.Multimodal.Provider = "other" }, wantErr: "provider"},
+		{name: "endpoint", mutate: func(c *Config) { c.Multimodal.Endpoint = "file:///tmp/provider" }, wantErr: "endpoint"},
+		{name: "proxy endpoint", mutate: func(c *Config) { c.Multimodal.Endpoint = "https://proxy.example.test/v1" }, wantErr: "pinned provider endpoint"},
+		{name: "model", mutate: func(c *Config) { c.Multimodal.Model = "voyage-4-large" }, wantErr: "model"},
+		{name: "dimension", mutate: func(c *Config) { c.Multimodal.Dimension = 768 }, wantErr: "dimension"},
+		{name: "context cap", mutate: func(c *Config) { c.Multimodal.MaxContextChars = -1 }, wantErr: "max_context_chars"},
+		{name: "key env", mutate: func(c *Config) { c.Multimodal.APIKeyEnv = "BAD-NAME" }, wantErr: "api_key_env"},
+		{name: "no document media", mutate: func(c *Config) {
+			c.Multimodal.IncludeImages = new(false)
+			c.Multimodal.IncludeAnimatedGIFs = new(false)
+			c.Multimodal.IncludeVideo = new(false)
+		}, wantErr: "media type"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{Multimodal: MultimodalConfig{Enabled: true}}
+			cfg.ApplyDefaults()
+			if tt.mutate != nil {
+				tt.mutate(&cfg)
+			}
+			err := cfg.Validate()
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestMultimodalFingerprintChangesForPolicyAndScope(t *testing.T) {
+	base := Config{Multimodal: MultimodalConfig{Enabled: true}}
+	base.ApplyDefaults()
+	baseline := base.MultimodalGenerationFingerprint()
+	assert.Equal(t, "visual-v1-2fbd4d25c1f7aea0203e4ae4b535355b5149e0a8b54be698b6215695abfa2643", baseline)
+
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{name: "endpoint", mutate: func(c *Config) { c.Multimodal.Endpoint = "https://voyage.example.test/v1" }},
+		{name: "model", mutate: func(c *Config) { c.Multimodal.Model = "replacement-model" }},
+		{name: "dimension", mutate: func(c *Config) { c.Multimodal.Dimension = 2048 }},
+		{name: "context", mutate: func(c *Config) { c.Multimodal.MaxContextChars++ }},
+		{name: "images", mutate: func(c *Config) { c.Multimodal.IncludeImages = new(false) }},
+		{name: "video", mutate: func(c *Config) { c.Multimodal.IncludeVideo = new(false) }},
+		{name: "image queries", mutate: func(c *Config) { c.Multimodal.AllowImageQueries = new(false) }},
+		{name: "scope", mutate: func(c *Config) { c.Multimodal.Scope.MessageTypes = []string{"MMS", "beeper"} }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			changed := base
+			tt.mutate(&changed)
+			assert.NotEqual(t, baseline, changed.MultimodalGenerationFingerprint())
+		})
+	}
+
+	equivalentEndpoint := base
+	equivalentEndpoint.Multimodal.Endpoint = "HTTPS://API.VOYAGEAI.COM/v1/"
+	assert.Equal(t, baseline, equivalentEndpoint.MultimodalGenerationFingerprint(),
+		"endpoint identity should normalize scheme, host, and trailing slash")
+
+	operationalOnly := base
+	operationalOnly.Multimodal.APIKeyEnv = "ROTATED_VOYAGE_KEY"
+	operationalOnly.Multimodal.Schedule.Cron = "*/5 * * * *"
+	operationalOnly.Multimodal.Schedule.RunAfterSync = true
+	assert.Equal(t, baseline, operationalOnly.MultimodalGenerationFingerprint(),
+		"credentials and scheduling do not change model input policy")
+}
+
+func TestVoyageKeyDoesNotEnableMultimodal(t *testing.T) {
+	assert := assert.New(t)
+	var cfg Config
+	cfg.ApplyDefaults()
+
+	assert.Equal("VOYAGE_API_KEY", cfg.Multimodal.APIKeyEnv)
+	assert.False(cfg.Multimodal.Enabled)
+	assert.False(cfg.AnyLaneEnabled())
+	assert.False(cfg.Multimodal.ImagesEnabled())
+}
+
+func TestMultimodalValidateCoversDisabledLaneForProbe(t *testing.T) {
+	require := require.New(t)
+	var cfg Config
+	// The probe runs before the lane is enabled, so Config.Validate skips
+	// these settings. The exported MultimodalConfig.Validate must still
+	// refuse a foreign destination, keeping its credential off Voyage.
+	_, err := toml.Decode(`[multimodal]
+enabled = false
+endpoint = "https://gateway.internal.example/v1"
+api_key_env = "INTERNAL_GATEWAY_KEY"
+`, &cfg)
+	require.NoError(err)
+	cfg.ApplyDefaults()
+	require.NoError(cfg.Validate(), "disabled lanes stay out of Config.Validate")
+	err = cfg.Multimodal.Validate()
+	require.Error(err)
+	require.Contains(err.Error(), "pinned provider endpoint")
+}
+
+func TestMultimodalRejectsAnimatedGIFsWithoutImages(t *testing.T) {
+	require := require.New(t)
+	var cfg Config
+	// The runtime media policy only admits animated media when still images
+	// are enabled; an animated-only lane would reject every attachment yet
+	// still validate and activate.
+	_, err := toml.Decode(`[multimodal]
+enabled = true
+include_images = false
+include_video = false
+include_animated_gifs = true
+`, &cfg)
+	require.NoError(err)
+	cfg.ApplyDefaults()
+	err = cfg.Validate()
+	require.Error(err)
+	require.Contains(err.Error(), "include_animated_gifs")
+}
+
+func TestKitMultimodalConfig(t *testing.T) {
+	for _, tt := range []struct {
+		name, api, endpoint string
+		valid               bool
+	}{
+		{"kit", "kit", "https://embed.example.com/v1", true},
+		{"vertex", "vertex", "https://us-central1-aiplatform.googleapis.com/v1/projects/project-a/locations/us-central1/publishers/google/models", true},
+		{"missing endpoint", "kit", "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{Multimodal: MultimodalConfig{Enabled: true, Provider: tt.api, Endpoint: tt.endpoint, Model: "model", Dimension: 1024}}
+			if tt.api == "vertex" {
+				cfg.Multimodal.Model = "gemini-embedding-2"
+			}
+			cfg.ApplyDefaults()
+			if tt.valid {
+				require.NoError(t, cfg.Validate())
+			} else {
+				require.ErrorContains(t, cfg.Validate(), "endpoint")
+			}
+		})
+	}
+	invalidModel := Config{Multimodal: MultimodalConfig{Enabled: true, Provider: "vertex", Endpoint: "https://aiplatform.googleapis.com/v1/projects/project-a/locations/global/publishers/google/models", Model: "text-embedding-005", Dimension: 1024}}
+	invalidModel.ApplyDefaults()
+	require.ErrorContains(t, invalidModel.Validate(), "gemini-embedding-2")
+	cfg := Config{Multimodal: MultimodalConfig{Provider: "kit"}}
+	cfg.ApplyDefaults()
+	assert.Empty(t, cfg.Multimodal.Endpoint)
+	assert.Empty(t, cfg.Multimodal.Model)
+	assert.Equal(t, 1024, cfg.Multimodal.Dimension)
+	assert.Empty(t, cfg.Multimodal.APIKeyEnv)
+	cfg.Multimodal.Endpoint = "https://embed.example.com/v1"
+	cfg.Multimodal.Model = "model"
+	cfg.Multimodal.IncludeAnimatedGIFs = new(true)
+	require.ErrorContains(t, cfg.Multimodal.Validate(), "animated_gifs")
+}
+
+func TestKitVisualFingerprintIgnoresContext(t *testing.T) {
+	cfg := Config{Multimodal: MultimodalConfig{Provider: "vertex", Endpoint: "https://example.com/v1", Model: "gemini-embedding-2", Dimension: 1024}}
+	cfg.ApplyDefaults()
+	before := cfg.MultimodalGenerationFingerprint()
+	cfg.Multimodal.MaxContextChars++
+	assert.Equal(t, before, cfg.MultimodalGenerationFingerprint())
+}
+
+func TestKitTextFormatFingerprint(t *testing.T) {
+	cfg := validConfig()
+	openAI := cfg.GenerationFingerprint()
+	cfg.Embeddings.APIFormat = APIFormatOpenAI
+	cfg.Embeddings.Endpoint = "http://other.example:8080/v1"
+	assert.Equal(t, openAI, cfg.GenerationFingerprint(), "openai fingerprints stay endpoint-independent")
+
+	cfg.Embeddings.APIFormat = APIFormatKit
+	cfg.Embeddings.Endpoint = "http://server-a.example:8080/v1"
+	serverA := cfg.GenerationFingerprint()
+	assert.True(t, strings.HasPrefix(serverA, openAI+":akit:d"), serverA)
+	assert.NotContains(t, serverA, "server-a.example")
+
+	cfg.Embeddings.Endpoint = "HTTP://Server-A.example:8080/v1/"
+	assert.Equal(t, serverA, cfg.GenerationFingerprint(), "normalized destination")
+
+	cfg.Embeddings.Endpoint = "http://server-b.example:8080/v1"
+	assert.NotEqual(t, serverA, cfg.GenerationFingerprint(), "switching servers stales the generation")
+
+	cfg.Embeddings.Endpoint = "https://server.example/tenant/a%2Fb/v1"
+	escaped := cfg.GenerationFingerprint()
+	cfg.Embeddings.Endpoint = "https://server.example/tenant/a/b/v1"
+	assert.NotEqual(t, escaped, cfg.GenerationFingerprint(), "escaped path separators distinguish destinations")
+}
+
+func TestKitTextRejectsEmbeddingRequestURLs(t *testing.T) {
+	for _, endpoint := range []string{"https://server.example/v1/embed", "https://server.example/v1/embeddings/"} {
+		t.Run(endpoint, func(t *testing.T) {
+			cfg := validConfig().Embeddings
+			cfg.APIFormat, cfg.Endpoint = APIFormatKit, endpoint
+			assert.Error(t, cfg.Validate())
+		})
+	}
+}
+
+func TestGenerationPolicyRecognizesStoredFormats(t *testing.T) {
+	cfg := validConfig()
+	known := cfg.GenerationFingerprint()
+	cfg.Embeddings.APIFormat = APIFormatKit
+	kit := cfg.GenerationFingerprint()
+	cfg.Embeddings.APIFormat = APIFormatVoyageContextual
+	contextual := cfg.GenerationFingerprint()
+	for _, tc := range []struct {
+		name        string
+		fingerprint string
+		want        bool
+	}{
+		{"current", known, false},
+		{"kit", kit, false},
+		{"contextual", contextual, false},
+		{"scope", known + ":smt-email,sms:src-3,7", false},
+		{"future preprocessing flag", strings.Replace(known, "p1-111111", "p1-1111111", 1), true},
+		{"future worker", strings.Replace(known, ":e1", ":e2", 1), true},
+		{"unknown suffix", known + ":zfuture:dabc", true},
+		{"unknown API", known + ":akit2:dabc", true},
+		{"unrecognized", "old:4", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.want, NewerGenerationPolicy(tc.fingerprint)) })
+	}
 }

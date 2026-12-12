@@ -9,8 +9,146 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/msgvault/internal/search"
+	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/vector"
+	"go.kenn.io/msgvault/internal/vector/hybrid"
 )
+
+func TestVectorFilterMessageIDsBeforeRanking(t *testing.T) {
+	f := seedThree(t)
+	pure, err := f.b.Search(f.ctx, f.gen, unitVec(4, 0), 10,
+		vector.Filter{MessageIDs: []int64{2}})
+	require.NoError(t, err)
+	require.Len(t, pure, 1)
+	assert.Equal(t, int64(2), pure[0].MessageID)
+
+	fused, _, err := f.b.FusedSearch(f.ctx, vector.FusedRequest{
+		FTSTerms: []string{"quantum"}, QueryVec: unitVec(4, 0), Generation: f.gen,
+		KPerSignal: 10, Limit: 10, RRFK: 60, Filter: vector.Filter{MessageIDs: []int64{2}},
+	})
+	require.NoError(t, err)
+	require.Len(t, fused, 1)
+	assert.Equal(t, int64(2), fused[0].MessageID)
+
+	var args []any
+	bind := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+	clauses := buildPGFilterClauses(vector.Filter{MessageIDs: []int64{7, 11}}, bind)
+	require.Len(t, clauses, 1)
+	assert.Equal(t, "m.id = ANY($1::bigint[])", clauses[0])
+	assert.Equal(t, []any{`{7,11}`}, args)
+
+	tooMany := make([]int64, vector.MaxFilterMessageIDs+1)
+	_, err = f.b.Search(f.ctx, f.gen, unitVec(4, 0), 10, vector.Filter{MessageIDs: tooMany})
+	require.ErrorIs(t, err, vector.ErrFilterTooLarge)
+	_, _, err = f.b.FusedSearch(f.ctx, vector.FusedRequest{
+		FTSTerms: []string{"quantum"}, Generation: f.gen, KPerSignal: 10, Limit: 10,
+		Filter: vector.Filter{MessageIDs: tooMany},
+	})
+	require.ErrorIs(t, err, vector.ErrFilterTooLarge)
+}
+
+// TestVectorFilterListIDsBeforeRanking catches semantic and fused candidate
+// queries admitting messages whose List-Id does not satisfy every literal term.
+func TestVectorFilterListIDsBeforeRanking(t *testing.T) {
+	f := seedThree(t)
+	_, err := f.db.ExecContext(f.ctx, `UPDATE messages SET list_id = CASE id
+		WHEN 1 THEN '<Announce.Shared.example.org>'
+		WHEN 2 THEN '<ÉCOLE.example.org>'
+		WHEN 3 THEN '<Ops%_Team\Archive.example.org>'
+	END WHERE id IN (1, 2, 3)`)
+	require.NoError(t, err, "seed list ids")
+
+	filter := vector.Filter{ListIDSubstrings: []string{"ANNOUNCE", "shared"}}
+	pure, err := f.b.Search(f.ctx, f.gen, unitVec(4, 0), 10, filter)
+	require.NoError(t, err)
+	require.Len(t, pure, 1)
+	assert.Equal(t, int64(1), pure[0].MessageID)
+
+	fused, _, err := f.b.FusedSearch(f.ctx, vector.FusedRequest{
+		QueryVec: unitVec(4, 0), Generation: f.gen, KPerSignal: 10, Limit: 10, RRFK: 60, Filter: filter,
+	})
+	require.NoError(t, err)
+	require.Len(t, fused, 1)
+	assert.Equal(t, int64(1), fused[0].MessageID)
+
+	exactFilter := vector.Filter{ListID: "<école.example.org>"}
+	exact, err := f.b.Search(f.ctx, f.gen, unitVec(4, 0), 10, exactFilter)
+	require.NoError(t, err)
+	require.Len(t, exact, 1)
+	assert.Equal(t, int64(2), exact[0].MessageID)
+
+	exactFused, _, err := f.b.FusedSearch(f.ctx, vector.FusedRequest{
+		QueryVec: unitVec(4, 0), Generation: f.gen, KPerSignal: 10, Limit: 10, RRFK: 60, Filter: exactFilter,
+	})
+	require.NoError(t, err)
+	require.Len(t, exactFused, 1)
+	assert.Equal(t, int64(2), exactFused[0].MessageID)
+
+	exactGroups := vector.Filter{ListIDExactGroups: [][]string{
+		{"<Announce.Shared.example.org>", "<ÉCOLE.example.org>"},
+		{"<ANNOUNCE.SHARED.EXAMPLE.ORG>", "<missing.example.org>"},
+	}}
+	groupHits, err := f.b.Search(f.ctx, f.gen, unitVec(4, 0), 10, exactGroups)
+	require.NoError(t, err)
+	require.Len(t, groupHits, 1)
+	assert.Equal(t, int64(1), groupHits[0].MessageID)
+
+	groupFused, _, err := f.b.FusedSearch(f.ctx, vector.FusedRequest{
+		QueryVec: unitVec(4, 0), Generation: f.gen, KPerSignal: 10, Limit: 10, RRFK: 60, Filter: exactGroups,
+	})
+	require.NoError(t, err)
+	require.Len(t, groupFused, 1)
+	assert.Equal(t, int64(1), groupFused[0].MessageID)
+
+	literal, err := f.b.Search(f.ctx, f.gen, unitVec(4, 0), 10,
+		vector.Filter{ListIDSubstrings: []string{"ops%_team"}})
+	require.NoError(t, err)
+	require.Len(t, literal, 1)
+	assert.Equal(t, int64(3), literal[0].MessageID)
+
+	backslash, err := f.b.Search(f.ctx, f.gen, unitVec(4, 0), 10,
+		vector.Filter{ListIDSubstrings: []string{"ops%_team\\archive"}})
+	require.NoError(t, err)
+	require.Len(t, backslash, 1)
+	assert.Equal(t, int64(3), backslash[0].MessageID)
+	backslashFused, _, err := f.b.FusedSearch(f.ctx, vector.FusedRequest{
+		QueryVec: unitVec(4, 0), Generation: f.gen, KPerSignal: 10, Limit: 10, RRFK: 60,
+		Filter: vector.Filter{ListIDSubstrings: []string{"ops%_team\\archive"}},
+	})
+	require.NoError(t, err)
+	require.Len(t, backslashFused, 1)
+	assert.Equal(t, int64(3), backslashFused[0].MessageID)
+
+	unicodeFilter := vector.Filter{ListIDSubstrings: []string{"école"}}
+	unicode, err := f.b.Search(f.ctx, f.gen, unitVec(4, 0), 10, unicodeFilter)
+	require.NoError(t, err)
+	require.Len(t, unicode, 1)
+	assert.Equal(t, int64(2), unicode[0].MessageID)
+
+	unicodeFused, _, err := f.b.FusedSearch(f.ctx, vector.FusedRequest{
+		QueryVec: unitVec(4, 0), Generation: f.gen, KPerSignal: 10, Limit: 10, RRFK: 60, Filter: unicodeFilter,
+	})
+	require.NoError(t, err)
+	require.Len(t, unicodeFused, 1)
+	assert.Equal(t, int64(2), unicodeFused[0].MessageID)
+}
+
+func TestBuildPGFilterClausesExactListID(t *testing.T) {
+	var args []any
+	bind := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+
+	clauses := buildPGFilterClauses(vector.Filter{ListID: "<Dev@Example.Test>"}, bind)
+
+	require.Equal(t, []string{"LOWER(m.list_id) = LOWER($1)"}, clauses)
+	assert.Equal(t, []any{"<Dev@Example.Test>"}, args)
+}
 
 func TestBuildPGFilterClausesMessageTypes(t *testing.T) {
 	var args []any
@@ -22,8 +160,37 @@ func TestBuildPGFilterClausesMessageTypes(t *testing.T) {
 	clauses := buildPGFilterClauses(vector.Filter{MessageTypes: []string{"sms", "mms"}}, bind)
 
 	require.Len(t, clauses, 1)
-	assert.Equal(t, "m.message_type = ANY($1::text[])", clauses[0])
+	assert.Equal(t, "(m.message_type = ANY($1::text[]))", clauses[0])
 	assert.Equal(t, []any{`{"sms","mms"}`}, args)
+}
+
+func TestBuildPGFilterClausesConversationIDs(t *testing.T) {
+	var args []any
+	bind := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+
+	clauses := buildPGFilterClauses(vector.Filter{ConversationIDs: []int64{7, 11}}, bind)
+
+	require.Len(t, clauses, 1)
+	assert.Equal(t, "m.conversation_id = ANY($1::bigint[])", clauses[0])
+	assert.Equal(t, []any{`{7,11}`}, args)
+}
+
+func TestBuildPGFilterClausesLegacyEmail(t *testing.T) {
+	var args []any
+	bind := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+
+	clauses := buildPGFilterClauses(vector.Filter{MessageTypes: []string{"email"}}, bind)
+
+	require.Len(t, clauses, 1)
+	assert.Contains(t, clauses[0], "m.message_type IS NULL")
+	assert.Contains(t, clauses[0], "m.message_type = ''")
+	assert.Equal(t, []any{"email"}, args)
 }
 
 func TestBackendSearchStructuredFilters(t *testing.T) {
@@ -86,6 +253,16 @@ func TestBackendSearchStructuredFilters(t *testing.T) {
 		{
 			name:   "to group",
 			filter: vector.Filter{ToGroups: [][]int64{{200}}},
+			want:   []int64{2},
+		},
+		{
+			name:   "recipient any group",
+			filter: vector.Filter{RecipientAnyGroups: [][]int64{{300}}},
+			want:   []int64{3},
+		},
+		{
+			name:   "exact sender group",
+			filter: vector.Filter{SenderExactGroups: [][]int64{{100}}},
 			want:   []int64{2},
 		},
 		{
@@ -175,4 +352,83 @@ func hitMessageIDs(hits []vector.Hit) []int64 {
 		out[i] = h.MessageID
 	}
 	return out
+}
+
+func TestVectorFilenameFilterBeforeRanking(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+
+	f := seedThree(t)
+	_, err := f.db.ExecContext(f.ctx, `INSERT INTO attachments(message_id,filename) VALUES (2,'Budget%_Plan.PDF'),(2,'界.csv'),(1,'BudgetXXPlan.pdf'),(1,'界.csv')`)
+	require.NoError(err)
+	filter, err := hybrid.BuildFilter(f.ctx, f.db, (&store.PostgreSQLDialect{}).Rebind, search.Parse(`filename:budget%_ filename:界`))
+	require.NoError(err)
+	hits, err := f.b.Search(f.ctx, f.gen, unitVec(4, 0), 1, filter)
+	require.NoError(err)
+	require.Len(hits, 1)
+	assert.Equal(int64(2), hits[0].MessageID)
+	fused, _, err := f.b.FusedSearch(f.ctx, vector.FusedRequest{QueryVec: unitVec(4, 0), Generation: f.gen, KPerSignal: 10, Limit: 1, RRFK: 60, Filter: filter})
+	require.NoError(err)
+	require.Len(fused, 1)
+	assert.Equal(int64(2), fused[0].MessageID)
+
+	lexical, _, err := f.b.FusedSearch(f.ctx, vector.FusedRequest{FTSTerms: []string{"quantum"}, Generation: f.gen, KPerSignal: 10, Limit: 1, RRFK: 60, Filter: filter})
+	require.NoError(err)
+	assert.Empty(lexical, "filename filters apply to the lexical leg before fusion")
+}
+
+func TestVectorSenderTermsBeforeRanking(t *testing.T) {
+	assert, require := assert.New(t), require.New(t)
+	f := seedThree(t)
+	_, err := f.db.ExecContext(f.ctx, `CREATE TABLE participants(id BIGINT PRIMARY KEY,email_address TEXT,phone_number TEXT,display_name TEXT);
+ ALTER TABLE message_recipients ADD COLUMN display_name TEXT;
+ ALTER TABLE message_recipients ADD COLUMN email_address TEXT;
+ INSERT INTO participants(id,email_address,phone_number,display_name) VALUES(1000,'alex@example.com',NULL,'Élodie Kim');
+ INSERT INTO message_recipients(message_id,participant_id,recipient_type,display_name) VALUES(1,1000,'from','Álvaro Header'),(2,1000,'from','Other');`)
+	require.NoError(err)
+	filter := vector.Filter{SenderTerms: []string{"kim", "header"}}
+	hits, err := f.b.Search(f.ctx, f.gen, unitVec(4, 0), 10, filter)
+	require.NoError(err)
+	ids := make([]int64, 0, len(hits))
+	for _, hit := range hits {
+		ids = append(ids, hit.MessageID)
+	}
+	assert.ElementsMatch([]int64{1}, ids)
+	fused, _, err := f.b.FusedSearch(f.ctx, vector.FusedRequest{QueryVec: unitVec(4, 0), Generation: f.gen, KPerSignal: 10, Limit: 10, RRFK: 60, Filter: filter})
+	require.NoError(err)
+	ids = ids[:0]
+	for _, hit := range fused {
+		ids = append(ids, hit.MessageID)
+	}
+	assert.ElementsMatch([]int64{1}, ids)
+}
+
+func TestVectorRelayedSenderDomain(t *testing.T) {
+	b, ctx, db := newBackendForTest(t)
+	gen := seedAndEmbed(t, b, db, map[int64][]float32{1: unitVec(4, 0), 2: unitVec(4, 0)})
+	_, err := db.ExecContext(ctx, `CREATE TABLE participants(id BIGINT PRIMARY KEY,email_address TEXT,domain TEXT);
+ ALTER TABLE message_recipients ADD COLUMN email_address TEXT;
+ INSERT INTO participants VALUES(10,NULL,NULL),(11,'other@github.com','github.com');
+ INSERT INTO message_recipients(message_id,participant_id,recipient_type,email_address,is_relayed) VALUES(1,10,'from','notifications@github.com',TRUE),(2,11,'from',NULL,FALSE)`)
+	require.NoError(t, err)
+	hits, err := b.Search(ctx, gen, unitVec(4, 0), 10, vector.Filter{SenderDomain: "GitHub.com"})
+	require.NoError(t, err)
+	var ids []int64
+	for _, hit := range hits {
+		ids = append(ids, hit.MessageID)
+	}
+	assert.ElementsMatch(t, []int64{1, 2}, ids)
+}
+
+func TestExactSenderExcludesRelayedEmail(t *testing.T) {
+	b, ctx, db := newBackendForTest(t)
+	gen := seedAndEmbed(t, b, db, map[int64][]float32{1: unitVec(4, 0), 2: unitVec(4, 0)})
+	_, err := db.ExecContext(ctx, `UPDATE messages SET sender_id = 10, message_type = CASE id WHEN 1 THEN 'whatsapp' ELSE 'email' END;
+ INSERT INTO message_recipients(message_id,participant_id,recipient_type,is_relayed) VALUES(2,10,'from',TRUE)`)
+	require.NoError(t, err)
+	hits, err := b.Search(ctx, gen, unitVec(4, 0), 10, vector.Filter{SenderExactGroups: [][]int64{{10}}})
+	require.NoError(t, err)
+	if assert.Len(t, hits, 1) {
+		assert.Equal(t, int64(1), hits[0].MessageID)
+	}
 }

@@ -3,7 +3,6 @@
 package pgvector
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -25,7 +24,7 @@ import (
 func TestCoverageSplit_EmbeddedBlankMissing(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	db := openPGTestDB(t) // skips when MSGVAULT_TEST_DB is unset
 	b, err := Open(ctx, Options{DB: db, Dimension: 8})
@@ -79,11 +78,15 @@ func TestCoverageSplit_EmbeddedBlankMissing(t *testing.T) {
 
 	embeddedCount, err := b.EmbeddedMessageCount(ctx, gen)
 	require.NoError(err, "EmbeddedMessageCount")
+	coverage, err := b.EmbeddingCoverage(ctx, gen, vector.BuildScope{})
+	require.NoError(err, "EmbeddingCoverage")
 	blank := max(stamped-embeddedCount, 0)
 
 	assert.Equal(int64(5), live, "live = all 5 messages")
 	assert.Equal(int64(4), stamped, "stamped = 4 (2 embedded + 2 blank)")
 	assert.Equal(int64(2), embeddedCount, "embedded = 2 (distinct message_ids with a vector)")
+	assert.Equal(vector.EmbeddingCoverage{Live: 5, Stamped: 4, Embedded: 2}, coverage,
+		"the single-statement split matches the separately computed counts")
 	assert.Equal(int64(2), blank, "blank = stamped - embedded = 2")
 	assert.Equal(int64(1), missing, "missing = 1 (never stamped)")
 
@@ -94,13 +97,13 @@ func TestCoverageSplit_EmbeddedBlankMissing(t *testing.T) {
 func TestCoverageSplit_ScopedEmbeddedHoldsInvariant(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	db := openPGTestDB(t) // skips when MSGVAULT_TEST_DB is unset
 	b, err := Open(ctx, Options{
 		DB:         db,
 		Dimension:  8,
-		BuildScope: vector.NewBuildScope([]string{"sms"}),
+		BuildScope: vector.NewBuildScope([]string{"sms"}, nil),
 	})
 	require.NoError(err, "Open backend")
 	t.Cleanup(func() { _ = b.Close() })
@@ -154,10 +157,45 @@ func TestCoverageSplit_ScopedEmbeddedHoldsInvariant(t *testing.T) {
 		"invariant: live == embedded + blank + missing")
 }
 
+func TestStats_SourceScopeExcludesOutOfScopePendingMessages(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	ctx := t.Context()
+	db := openPGTestDB(t)
+	b, err := Open(ctx, Options{
+		DB:         db,
+		Dimension:  8,
+		BuildScope: vector.NewBuildScope(nil, []int64{1}),
+	})
+	require.NoError(err, "Open backend")
+	t.Cleanup(func() { _ = b.Close() })
+
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO messages (id, source_id, embed_gen) VALUES
+			(1, 1, NULL),
+			(2, 2, NULL)
+		ON CONFLICT (id) DO UPDATE SET
+			source_id = EXCLUDED.source_id,
+			embed_gen = NULL,
+			deleted_at = NULL,
+			deleted_from_source_at = NULL`)
+	require.NoError(err, "seed in-scope and out-of-scope messages")
+
+	gen, err := b.CreateGeneration(ctx, "test-model", 8, "fp")
+	require.NoError(err, "CreateGeneration")
+	_, err = db.ExecContext(ctx, `UPDATE messages SET embed_gen = $1 WHERE id = 1`, int64(gen))
+	require.NoError(err, "stamp in-scope message")
+
+	stats, err := b.Stats(ctx, gen)
+	require.NoError(err, "Stats")
+	assert.Equal(int64(0), stats.PendingCount,
+		"an unstamped out-of-scope message must not make a source-scoped generation pending")
+}
+
 func TestFilteredCoverageRequiresLiveGenerationStampAndVector(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	db := openPGTestDB(t)
 	b, err := Open(ctx, Options{DB: db, Dimension: 8})
 	require.NoError(err)
@@ -190,4 +228,79 @@ func TestFilteredCoverageRequiresLiveGenerationStampAndVector(t *testing.T) {
 
 	_, err = b.EmbeddedMessageCountForIDs(ctx, gen, make([]int64, vector.FilteredCoverageBatchSize+1))
 	assert.ErrorIs(err, vector.ErrCoverageBatchTooLarge)
+}
+
+// TestActivateGeneration_RefusesEmptySourceScope mirrors the sqlitevec
+// empty-scope activation guard for PostgreSQL, where the guard is folded
+// into the gated promote UPDATE atomically: a source scope matching no live
+// messages must refuse a non-forced activation and leave the serving
+// generation active. force remains the operator override.
+func TestActivateGeneration_RefusesEmptySourceScope(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	ctx := t.Context()
+
+	db := openPGTestDB(t) // skips when MSGVAULT_TEST_DB is unset
+	b, err := Open(ctx, Options{
+		DB:         db,
+		Dimension:  8,
+		BuildScope: vector.NewBuildScope(nil, []int64{99}),
+	})
+	require.NoError(err, "Open backend")
+	t.Cleanup(func() { _ = b.Close() })
+
+	// The archive's only live message belongs to source 1; the scoped
+	// source 99 has none (added but never synced).
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO messages (id, source_id) VALUES (1, 1) ON CONFLICT DO NOTHING`)
+	require.NoError(err, "insert out-of-scope message")
+
+	serving, err := b.CreateGeneration(ctx, "test-model", 8, "fp-serving")
+	require.NoError(err, "CreateGeneration serving")
+	require.NoError(b.ActivateGeneration(ctx, serving, true), "force-activate serving generation")
+
+	empty, err := b.CreateGeneration(ctx, "test-model", 8, "fp-empty")
+	require.NoError(err, "CreateGeneration empty-scope build")
+
+	err = b.ActivateGeneration(ctx, empty, false)
+	require.ErrorIs(err, vector.ErrRefuseActivateEmptyScope,
+		"an empty source scope must be refused, not activated as an empty index")
+
+	active, err := b.ActiveGeneration(ctx)
+	require.NoError(err, "ActiveGeneration")
+	assert.Equal(serving, active.ID, "the serving generation must remain active")
+
+	require.NoError(b.ActivateGeneration(ctx, empty, true), "force overrides the guard")
+}
+
+func TestEmbeddingCoverageDuringReplacement(t *testing.T) {
+	b, ctx, db := newBackendForTest(t)
+	_, err := db.ExecContext(ctx, `INSERT INTO messages (id) VALUES (2), (3), (4), (5)`)
+	require.NoError(t, err)
+	active, err := b.CreateGeneration(ctx, "active", 4, "active")
+	require.NoError(t, err)
+	require.NoError(t, b.Upsert(ctx, active, []vector.Chunk{
+		{MessageID: 1, Vector: unitVec(4, 0)},
+		{MessageID: 2, Vector: unitVec(4, 1)},
+		{MessageID: 4, Vector: unitVec(4, 2)},
+	}))
+	_, err = db.ExecContext(ctx, `UPDATE messages SET embed_gen = $1 WHERE id IN (1, 2, 3)`, int64(active))
+	require.NoError(t, err)
+	require.NoError(t, b.ActivateGeneration(ctx, active, true))
+	building, err := b.CreateGeneration(ctx, "building", 4, "building")
+	require.NoError(t, err)
+	require.NoError(t, b.Upsert(ctx, building, []vector.Chunk{{MessageID: 1, Vector: unitVec(4, 0)}}))
+	_, err = db.ExecContext(ctx, `UPDATE messages SET embed_gen = $1 WHERE id IN (1, 3)`, int64(building))
+	require.NoError(t, err)
+
+	coverage, err := b.EmbeddingCoverage(ctx, active, vector.BuildScope{})
+	require.NoError(t, err)
+	assert.Equal(t, vector.EmbeddingCoverage{Live: 5, Stamped: 2, Embedded: 2}, coverage)
+	coverage, err = b.EmbeddingCoverage(ctx, building, vector.BuildScope{})
+	require.NoError(t, err)
+	assert.Equal(t, vector.EmbeddingCoverage{Live: 5, Stamped: 2, Embedded: 1}, coverage)
+	require.NoError(t, b.RetireGeneration(ctx, building, false))
+	coverage, err = b.EmbeddingCoverage(ctx, active, vector.BuildScope{})
+	require.NoError(t, err)
+	assert.Equal(t, vector.EmbeddingCoverage{Live: 5, Stamped: 2, Embedded: 2}, coverage)
 }

@@ -69,6 +69,7 @@ func (c *diagnosticRawBatchClient) GetMessagesRawBatchWithErrors(context.Context
 }
 
 func TestGetMessagesRawBatchWithDiagnosticsUsesMissingRawForLegacyNil(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	client := &legacyRawBatchClient{
@@ -78,7 +79,7 @@ func TestGetMessagesRawBatchWithDiagnosticsUsesMissingRawForLegacyNil(t *testing
 	require.False(hasDiagnostics)
 	syncer := New(client, nil, nil)
 
-	results, err := syncer.getMessagesRawBatchWithDiagnostics(context.Background(), []string{"Archive|10"})
+	results, err := syncer.getMessagesRawBatchWithDiagnostics(t.Context(), []string{"Archive|10"})
 
 	require.NoError(err)
 	require.Len(results, 1)
@@ -88,6 +89,7 @@ func TestGetMessagesRawBatchWithDiagnosticsUsesMissingRawForLegacyNil(t *testing
 }
 
 func TestGetMessagesRawBatchWithDiagnosticsPreservesClientError(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	errFetch := errors.New("fetch failed")
@@ -98,7 +100,7 @@ func TestGetMessagesRawBatchWithDiagnosticsPreservesClientError(t *testing.T) {
 	}
 	syncer := New(client, nil, nil)
 
-	results, err := syncer.getMessagesRawBatchWithDiagnostics(context.Background(), []string{"Archive|10"})
+	results, err := syncer.getMessagesRawBatchWithDiagnostics(t.Context(), []string{"Archive|10"})
 
 	require.NoError(err)
 	require.Len(results, 1)

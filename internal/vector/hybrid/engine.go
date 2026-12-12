@@ -7,9 +7,13 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 	"unicode"
 
+	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/search"
+	"go.kenn.io/msgvault/internal/sourcescope"
+	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/vector"
 )
 
@@ -39,18 +43,44 @@ type SearchRequest struct {
 
 // ResultMeta returns engine-level metadata alongside the hit list.
 type ResultMeta struct {
-	Generation    vector.Generation
-	PoolSaturated bool
-	ReturnedCount int
+	Generation           vector.Generation
+	PoolSaturated        bool
+	CandidatePoolOmitted bool
+	Accelerator          string
+	ReturnedCount        int
 	// QueryVector is the embedding of FreeText used for this search.
 	// Callers use it to score within-message chunks without re-embedding.
 	QueryVector []float32
+	// QueryEmbeddingDuration and RetrievalDuration are bounded phase timings
+	// for structured diagnostics; they contain no query or vector data.
+	// FailedPhase names the phase ("generation", "embedding", "retrieval")
+	// that returned an error so callers preserve timings on timeout/cancel.
+	QueryEmbeddingDuration time.Duration
+	RetrievalDuration      time.Duration
+	FailedPhase            string
 }
 
 // EmbeddingClient embeds free-text queries. The engine uses it once per
 // Search call.
 type EmbeddingClient interface {
+	EmbedQuery(ctx context.Context, text string) ([]float32, error)
+}
+
+type legacyEmbeddingClient interface {
 	Embed(ctx context.Context, inputs []string) ([][]float32, error)
+}
+
+type legacyQueryAdapter struct{ client legacyEmbeddingClient }
+
+func (a legacyQueryAdapter) EmbedQuery(ctx context.Context, text string) ([]float32, error) {
+	vectors, err := a.client.Embed(ctx, []string{text})
+	if err != nil {
+		return nil, err
+	}
+	if len(vectors) != 1 {
+		return nil, fmt.Errorf("embedder returned %d vectors, want 1", len(vectors))
+	}
+	return vectors[0], nil
 }
 
 // Config captures engine tuning knobs.
@@ -81,8 +111,14 @@ type Engine struct {
 
 // NewEngine wires a backend, main DB handle, embedding client, and
 // configuration into an Engine.
-func NewEngine(backend vector.Backend, mainDB *sql.DB, client EmbeddingClient, cfg Config) *Engine {
-	return &Engine{backend: backend, mainDB: mainDB, client: client, cfg: cfg}
+func NewEngine(backend vector.Backend, mainDB *sql.DB, client any, cfg Config) *Engine {
+	queryClient, ok := client.(EmbeddingClient)
+	if !ok {
+		if legacy, legacyOK := client.(legacyEmbeddingClient); legacyOK {
+			queryClient = legacyQueryAdapter{client: legacy}
+		}
+	}
+	return &Engine{backend: backend, mainDB: mainDB, client: queryClient, cfg: cfg}
 }
 
 // EmbedQuery embeds free text for within-message chunk scoring.
@@ -91,25 +127,57 @@ func (e *Engine) EmbedQuery(ctx context.Context, text string) ([]float32, error)
 	if text == "" {
 		return nil, errors.New("empty query")
 	}
-	vecs, err := e.client.Embed(ctx, []string{text})
+	vec, err := e.client.EmbedQuery(ctx, text)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return nil, fmt.Errorf("embed query: %w: %w", vector.ErrEmbeddingTimeout, err)
-		}
-		return nil, fmt.Errorf("embed query: %w", err)
+		return nil, embedQueryError(err)
 	}
-	if len(vecs) != 1 {
-		return nil, fmt.Errorf("embedder returned %d vectors, want 1", len(vecs))
+	return vec, nil
+}
+
+// embedQueryError classifies a query-embedding failure. A deadline maps to
+// ErrEmbeddingTimeout so HTTP/MCP can return a transient 503 instead of a
+// generic 500: the handler timeout (default 60s) often fires before a cold
+// local embedding endpoint responds. Any other failure except a canceled
+// request maps to ErrEmbeddingUnavailable so callers can tell an endpoint
+// outage from a retrieval or database error.
+func embedQueryError(err error) error {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("embed query: %w: %w", vector.ErrEmbeddingTimeout, err)
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("embed query: %w", err)
+	default:
+		return fmt.Errorf("embed query: %w: %w", vector.ErrEmbeddingUnavailable, err)
 	}
-	return vecs[0], nil
 }
 
 // BuildFilter resolves a parsed Gmail-syntax query into a vector.Filter
 // against the engine's main DB. Convenience wrapper around the
 // package-level BuildFilter so callers that already hold an *Engine
 // don't need to plumb a *sql.DB separately.
-func (e *Engine) BuildFilter(ctx context.Context, q *search.Query) (vector.Filter, error) {
-	return BuildFilter(ctx, e.mainDB, e.cfg.Rebind, q)
+func (e *Engine) BuildFilter(
+	ctx context.Context,
+	q *search.Query,
+	structured ...query.MessageFilter,
+) (vector.Filter, error) {
+	filter, err := BuildFilter(ctx, store.ReadDBContext(ctx, e.mainDB), e.cfg.Rebind, q)
+	if err != nil {
+		return vector.Filter{}, err
+	}
+	for _, exact := range structured {
+		if err := ApplyMessageFilter(ctx, store.ReadDBContext(ctx, e.mainDB), e.cfg.Rebind, &filter, exact); err != nil {
+			return vector.Filter{}, err
+		}
+	}
+	if sourcescope.Restricted(ctx) {
+		ids := sourcescope.IDs(ctx)
+		if len(ids) == 0 {
+			filter.SourceIDs = []int64{noMatchSentinel}
+		} else {
+			intersectSourceIDs(&filter, ids)
+		}
+	}
+	return filter, nil
 }
 
 // Search runs hybrid or vector mode. Resolves the active generation
@@ -117,7 +185,7 @@ func (e *Engine) BuildFilter(ctx context.Context, q *search.Query) (vector.Filte
 // family of sentinel errors:
 //
 //   - ErrIndexStale: an active generation exists but its fingerprint
-//     differs from the configured model+dimension.
+//     differs from the configured embedding settings.
 //   - ErrIndexBuilding: no active yet, but a build is in progress.
 //   - ErrNotEnabled: no generation at all (vector search unused).
 //
@@ -129,48 +197,61 @@ func (e *Engine) Search(ctx context.Context, req SearchRequest) ([]vector.FusedH
 	if req.Mode != ModeVector && req.Mode != ModeHybrid {
 		return nil, ResultMeta{}, fmt.Errorf("unknown mode %q", req.Mode)
 	}
+	if err := vector.ValidateFilter(req.Filter); err != nil {
+		return nil, ResultMeta{}, err
+	}
 
 	active, err := vector.ResolveActiveForFingerprint(ctx, e.backend, e.cfg.ExpectedFingerprint)
 	if err != nil {
-		return nil, ResultMeta{}, err
+		return nil, ResultMeta{FailedPhase: "generation"}, err
 	}
 	if err := e.validateBuildScope(req.Filter); err != nil {
-		return nil, ResultMeta{}, err
+		return nil, ResultMeta{Generation: active, FailedPhase: "generation"}, err
 	}
 
 	if req.FreeText == "" {
 		return nil, ResultMeta{}, errors.New("empty query")
 	}
 
-	vecs, err := e.client.Embed(ctx, []string{req.FreeText})
+	embeddingStarted := time.Now()
+	queryVec, err := e.client.EmbedQuery(ctx, req.FreeText)
+	embeddingDuration := time.Since(embeddingStarted)
 	if err != nil {
-		// Surface deadline-exceeded distinctly so HTTP/MCP can map it
-		// to a transient 503 instead of a generic 500. The handler
-		// timeout (default 60s) often fires before a cold local
-		// embedding endpoint responds, and "deadline exceeded" wrapped
-		// inside an opaque error gives clients no way to know whether
-		// to retry.
-		if errors.Is(err, context.DeadlineExceeded) {
-			return nil, ResultMeta{}, fmt.Errorf("embed query: %w: %w", vector.ErrEmbeddingTimeout, err)
-		}
-		return nil, ResultMeta{}, fmt.Errorf("embed query: %w", err)
+		return nil, ResultMeta{
+			Generation:             active,
+			QueryEmbeddingDuration: embeddingDuration,
+			FailedPhase:            "embedding",
+		}, embedQueryError(err)
 	}
-	if len(vecs) != 1 {
-		return nil, ResultMeta{}, fmt.Errorf("embedder returned %d vectors, want 1", len(vecs))
-	}
-	queryVec := vecs[0]
-
 	if req.Mode == ModeVector {
-		hits, err := e.backend.Search(ctx, active.ID, queryVec, req.Limit, req.Filter)
+		retrievalStarted := time.Now()
+		var hits []vector.Hit
+		var searchMeta vector.SearchMetadata
+		if backend, ok := e.backend.(vector.MetadataSearchingBackend); ok {
+			hits, searchMeta, err = backend.SearchWithMetadata(ctx, active.ID, queryVec, req.Limit, req.Filter)
+		} else {
+			hits, err = e.backend.Search(ctx, active.ID, queryVec, req.Limit, req.Filter)
+			searchMeta.PoolSaturated = len(hits) >= req.Limit
+		}
+		retrievalDuration := time.Since(retrievalStarted)
 		if err != nil {
-			return nil, ResultMeta{}, fmt.Errorf("vector search: %w", err)
+			return nil, ResultMeta{
+				Generation:             active,
+				Accelerator:            searchMeta.Accelerator,
+				QueryEmbeddingDuration: embeddingDuration,
+				RetrievalDuration:      retrievalDuration,
+				FailedPhase:            "retrieval",
+			}, fmt.Errorf("vector search: %w", err)
 		}
 		fused := vectorHitsToFused(hits)
 		return fused, ResultMeta{
-			Generation:    active,
-			ReturnedCount: len(fused),
-			PoolSaturated: len(fused) >= req.Limit,
-			QueryVector:   queryVec,
+			Generation:             active,
+			ReturnedCount:          len(fused),
+			PoolSaturated:          searchMeta.PoolSaturated,
+			Accelerator:            searchMeta.Accelerator,
+			QueryVector:            queryVec,
+			QueryEmbeddingDuration: embeddingDuration,
+			RetrievalDuration:      retrievalDuration,
 		}, nil
 	}
 
@@ -208,15 +289,27 @@ func (e *Engine) Search(ctx context.Context, req SearchRequest) ([]vector.FusedH
 		SubjectTerms: req.SubjectTerms,
 		Filter:       req.Filter,
 	}
-	hits, saturated, err := fb.FusedSearch(ctx, fReq)
+	retrievalStarted := time.Now()
+	hits, searchMeta, err := fb.FusedSearch(ctx, fReq)
+	retrievalDuration := time.Since(retrievalStarted)
 	if err != nil {
-		return nil, ResultMeta{}, fmt.Errorf("fused search: %w", err)
+		return nil, ResultMeta{
+			Generation:             active,
+			Accelerator:            searchMeta.Accelerator,
+			QueryEmbeddingDuration: embeddingDuration,
+			RetrievalDuration:      retrievalDuration,
+			FailedPhase:            "retrieval",
+		}, fmt.Errorf("fused search: %w", err)
 	}
 	return hits, ResultMeta{
-		Generation:    active,
-		ReturnedCount: len(hits),
-		PoolSaturated: saturated,
-		QueryVector:   queryVec,
+		Generation:             active,
+		ReturnedCount:          len(hits),
+		PoolSaturated:          searchMeta.PoolSaturated,
+		CandidatePoolOmitted:   searchMeta.CandidatePoolOmitted,
+		Accelerator:            searchMeta.Accelerator,
+		QueryVector:            queryVec,
+		QueryEmbeddingDuration: embeddingDuration,
+		RetrievalDuration:      retrievalDuration,
 	}, nil
 }
 
@@ -228,7 +321,11 @@ func (e *Engine) validateBuildScope(filter vector.Filter) error {
 // embedding index. A non-empty build scope only covers those message types, so
 // callers must make the query scope explicit and compatible before running ANN.
 func ValidateBuildScope(buildScope vector.BuildScope, filter vector.Filter) error {
-	scope := vector.NewBuildScope(buildScope.MessageTypes)
+	// Only the message-type dimension is validated. A source-scoped index
+	// simply has no vectors for out-of-scope accounts and hybrid search
+	// degrades to the BM25 signal for them — rejecting those queries would
+	// break ordinary unfiltered search against a partially-embedded corpus.
+	scope := vector.NewBuildScope(buildScope.MessageTypes, nil)
 	if scope.IsEmpty() {
 		return nil
 	}
@@ -240,7 +337,7 @@ func ValidateBuildScope(buildScope vector.BuildScope, filter vector.Filter) erro
 		return fmt.Errorf("%w: index is scoped to message_type=%s, query requested message_type=%s",
 			vector.ErrIndexScopeMismatch,
 			strings.Join(scope.MessageTypes, ","),
-			strings.Join(vector.NewBuildScope(filter.MessageTypes).MessageTypes, ","))
+			strings.Join(vector.NewBuildScope(filter.MessageTypes, nil).MessageTypes, ","))
 	}
 	return nil
 }

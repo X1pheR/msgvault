@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -139,7 +140,7 @@ func (d *loggedDB) QueryContext(
 	query = d.rebind(query)
 	reqID := RequestIDFromContext(ctx)
 	start := time.Now()
-	rows, err := d.DB.QueryContext(ctx, query, args...) //nolint:rowserrcheck // caller owns rows.Err
+	rows, err := ReadDBContext(ctx, d.DB).QueryContext(ctx, query, args...) //nolint:rowserrcheck // caller owns rows.Err
 	if err != nil {
 		logStmtWith("query", reqID, query, args, err, time.Since(start))
 		return nil, err
@@ -167,7 +168,7 @@ func (d *loggedDB) QueryRowContext(
 ) *sql.Row {
 	query = d.rebind(query)
 	start := time.Now()
-	row := d.DB.QueryRowContext(ctx, query, args...)
+	row := ReadDBContext(ctx, d.DB).QueryRowContext(ctx, query, args...)
 	logStmtWith("queryrow", RequestIDFromContext(ctx), query, args, nil, time.Since(start))
 	return row
 }
@@ -186,7 +187,11 @@ func (d *loggedDB) ExecContext(
 ) (sql.Result, error) {
 	query = d.rebind(query)
 	start := time.Now()
-	res, err := d.DB.ExecContext(ctx, query, args...)
+	var executor contextQuerier = d.DB
+	if tx := writableSnapshot(ctx, d.DB); tx != nil {
+		executor = tx.Tx
+	}
+	res, err := executor.ExecContext(ctx, query, args...)
 	elapsed := time.Since(start)
 	rowsAffected := int64(-1)
 	if err == nil && res != nil {
@@ -216,7 +221,7 @@ func (d *loggedDB) BeginTx(
 	if err != nil {
 		return nil, err
 	}
-	return &loggedTx{Tx: tx, rebind: d.rebind}, nil
+	return &loggedTx{Tx: tx, rebind: d.rebind, ctx: ctx}, nil
 }
 
 // loggedTx mirrors loggedDB for *sql.Tx: it embeds the raw
@@ -225,7 +230,42 @@ func (d *loggedDB) BeginTx(
 type loggedTx struct {
 	*sql.Tx
 
+	// manualConn is set only for a genuine manual-BEGIN transaction. Its owner
+	// retains sole responsibility for COMMIT/ROLLBACK and closing the connection.
+	manualConn *sql.Conn
+
 	rebind func(string) string
+	// ctx is the context BeginTx received; Commit does its own database work
+	// under it.
+	ctx context.Context
+	// attribution records the locks withAttributionTxContext took before the
+	// sync fence; nil for every other transaction.
+	attribution *attributionLockState
+	// evidenceErasePending records whether deleted-message evidence erasure was
+	// still pending before this transaction opened its snapshot.
+	evidenceErasePending bool
+	// isolateJoinedCalls runs each store call that joins this transaction in
+	// its own savepoint. PostgreSQL aborts the whole transaction on any failed
+	// statement, while SQLite needs to roll back earlier writes in a failed call.
+	isolateJoinedCalls bool
+	// accountCatalogChanged is set when this transaction wrote account
+	// attribution; Commit then bumps the catalog revision once.
+	accountCatalogChanged bool
+
+	// Set only after this transaction successfully fences a running sync run.
+	syncGenerationFenced bool
+
+	// conversationPolicyShared is set when this transaction holds the shared
+	// conversation policy fence until it ends, so nested writes reuse it.
+	conversationPolicyShared bool
+}
+
+// callerTransaction never opens a connection or changes transaction ownership.
+func (t *loggedTx) callerTransaction() ConversationPolicyTx {
+	if t.manualConn != nil {
+		return t.manualConn
+	}
+	return t.Tx
 }
 
 // Exec rebinds before delegating. Transaction-scoped queries are
@@ -237,11 +277,36 @@ func (t *loggedTx) Exec(
 	return t.ExecContext(context.Background(), query, args...)
 }
 
+// inSavepoint runs fn in a savepoint when the transaction isolates joined
+// calls, rolling fn's writes back if it fails, and runs fn directly otherwise.
+func (t *loggedTx) inSavepoint(ctx context.Context, fn func() error) error {
+	if !t.isolateJoinedCalls {
+		return fn()
+	}
+	if _, err := t.Tx.ExecContext(ctx, `SAVEPOINT msgvault_call`); err != nil {
+		return fmt.Errorf("open call savepoint: %w", err)
+	}
+	if err := fn(); err != nil {
+		if _, rbErr := t.Tx.ExecContext(context.WithoutCancel(ctx), `ROLLBACK TO SAVEPOINT msgvault_call`); rbErr != nil {
+			if errors.Is(rbErr, sql.ErrTxDone) && t.ctx.Err() != nil {
+				return err
+			}
+			return errors.Join(err, fmt.Errorf("roll back call savepoint: %w", rbErr))
+		}
+		_, _ = t.Tx.ExecContext(context.WithoutCancel(ctx), `RELEASE SAVEPOINT msgvault_call`)
+		return err
+	}
+	if _, err := t.Tx.ExecContext(ctx, `RELEASE SAVEPOINT msgvault_call`); err != nil {
+		return fmt.Errorf("release call savepoint: %w", err)
+	}
+	return nil
+}
+
 // ExecContext rebinds before delegating.
 func (t *loggedTx) ExecContext(
 	ctx context.Context, query string, args ...any,
 ) (sql.Result, error) {
-	return t.Tx.ExecContext(ctx, t.rebind(query), args...)
+	return t.callerTransaction().ExecContext(ctx, t.rebind(query), args...)
 }
 
 // Query rebinds and returns *loggedRows so transactional
@@ -261,7 +326,7 @@ func (t *loggedTx) QueryContext(
 	query = t.rebind(query)
 	reqID := RequestIDFromContext(ctx)
 	start := time.Now()
-	rows, err := t.Tx.QueryContext(ctx, query, args...) //nolint:rowserrcheck // caller owns rows.Err
+	rows, err := t.callerTransaction().QueryContext(ctx, query, args...) //nolint:rowserrcheck // caller owns rows.Err
 	if err != nil {
 		logStmtWith("query", reqID, query, args, err, time.Since(start))
 		return nil, err
@@ -286,7 +351,7 @@ func (t *loggedTx) QueryRow(
 func (t *loggedTx) QueryRowContext(
 	ctx context.Context, query string, args ...any,
 ) *sql.Row {
-	return t.Tx.QueryRowContext(ctx, t.rebind(query), args...)
+	return t.callerTransaction().QueryRowContext(ctx, t.rebind(query), args...)
 }
 
 // loggedRows wraps *sql.Rows so the timing log emitted for a
@@ -314,11 +379,13 @@ func (t *loggedTx) QueryRowContext(
 type loggedRows struct {
 	*sql.Rows
 
-	query     string
-	args      []any
-	reqID     string
-	start     time.Time
-	finalized bool
+	query      string
+	args       []any
+	reqID      string
+	start      time.Time
+	finalized  bool
+	rowsErr    error
+	rowsErrSet bool
 }
 
 // Next delegates to the embedded *sql.Rows but, on the first
@@ -333,8 +400,19 @@ func (r *loggedRows) Next() bool {
 	if r.Rows.Next() {
 		return true
 	}
-	r.finalize(nil)
+	r.rowsErr = r.Rows.Err()
+	r.rowsErrSet = true
+	r.finalize(r.rowsErr)
 	return false
+}
+
+// Err returns the row error captured when iteration finished. Keeping that
+// result avoids a second Rows.Err call racing the context-close goroutine.
+func (r *loggedRows) Err() error {
+	if r.rowsErrSet {
+		return r.rowsErr
+	}
+	return r.Rows.Err()
 }
 
 // Close finalizes timing for the early-exit path (caller broke
@@ -344,25 +422,26 @@ func (r *loggedRows) Next() bool {
 // times.
 func (r *loggedRows) Close() error {
 	err := r.Rows.Close()
-	r.finalize(err)
+	if !r.rowsErrSet {
+		r.rowsErr = r.Rows.Err()
+		r.rowsErrSet = true
+	}
+	logErr := err
+	if logErr == nil {
+		logErr = r.rowsErr
+	}
+	r.finalize(logErr)
 	return err
 }
 
-// finalize emits the timing log line exactly once. closeErr is
-// the error returned by Rows.Close on the explicit-Close path
-// and nil on the end-of-scan path; either way, when no close
-// error is present we still consult Rows.Err() so iteration
-// failures (context cancellation, driver scan errors) get
-// logged as "sql error" instead of as a successful query.
-func (r *loggedRows) finalize(closeErr error) {
+// finalize emits the timing log line exactly once. logErr comes from
+// Rows.Close or Rows.Err so iteration failures are logged as "sql error"
+// instead of as a successful query.
+func (r *loggedRows) finalize(logErr error) {
 	if r.finalized {
 		return
 	}
 	r.finalized = true
-	logErr := closeErr
-	if logErr == nil {
-		logErr = r.Err()
-	}
 	logStmtWith("query", r.reqID, r.query, r.args, logErr, time.Since(r.start))
 }
 

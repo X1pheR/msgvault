@@ -2,12 +2,14 @@ package query
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"strings"
 	"time"
 
+	"go.kenn.io/msgvault/internal/filemeta"
 	"go.kenn.io/msgvault/internal/identityindex"
+	"go.kenn.io/msgvault/internal/personscope"
 )
 
 const maxFileSearchLimit = 500
@@ -31,12 +33,52 @@ var fileMIMEFamilies = map[FileMIMEFamily]struct{}{
 	FileMIMEText: {}, FileMIMEDocument: {}, FileMIMEArchive: {}, FileMIMEOther: {},
 }
 
+// PersonFileDirection selects how an attachment's owning message relates to
+// the requested person. A person search may select several directions; the
+// resulting population is their union.
+type PersonFileDirection = personscope.Direction
+
+const (
+	PersonFileFromPerson = personscope.FromPerson
+	PersonFileToPerson   = personscope.ToPerson
+	PersonFileGroup      = personscope.Group
+)
+
+// PersonFileRole is the exact message edge that matched a member of the
+// requested person's identity cluster.
+type PersonFileRole = personscope.Role
+
+const (
+	PersonFileRoleFrom               = personscope.RoleFrom
+	PersonFileRoleTo                 = personscope.RoleTo
+	PersonFileRoleCC                 = personscope.RoleCC
+	PersonFileRoleBCC                = personscope.RoleBCC
+	PersonFileRoleConversationMember = personscope.RoleConversationMember
+)
+
+// PersonFileScope is an internal, already-resolved person constraint. The API
+// supplies every current member of the identity cluster so linking or
+// splitting identities changes membership without moving attachment rows.
+type PersonFileScope = personscope.Scope
+
+// PersonFileProvenance retains all matched cluster members and exact roles on
+// an attachment's owning message. Keep this as a named public shape so the
+// generated client contract remains stable while the shared resolver types
+// stay internal to the retrieval lanes.
+type PersonFileProvenance struct {
+	ParticipantIDs []int64               `json:"participant_ids"`
+	Roles          []PersonFileRole      `json:"roles" enum:"from,to,cc,bcc,conversation_member"`
+	Directions     []PersonFileDirection `json:"directions" enum:"from_person,to_person,group"`
+}
+
 type FileSearchRequest struct {
 	Explore       ExploreRequest   `json:"explore"`
 	FilenameQuery string           `json:"filename_query,omitempty"`
 	MIMEFamilies  []FileMIMEFamily `json:"mime_families,omitempty"`
+	AttachmentIDs []int64          `json:"attachment_ids,omitempty"`
 	Sort          SortSpec         `json:"sort"`
 	Page          PageSpec         `json:"page"`
+	Person        *PersonFileScope `json:"-"`
 }
 
 type FileGroupRequest struct {
@@ -49,23 +91,25 @@ type FileGroupRequest struct {
 }
 
 type FileRow struct {
-	ID                 int64          `json:"id"`
-	Key                string         `json:"key"`
-	EntryKey           string         `json:"entry_key"`
-	MessageID          int64          `json:"message_id"`
-	ConversationID     int64          `json:"conversation_id"`
-	OccurredAt         time.Time      `json:"occurred_at"`
-	SourceID           int64          `json:"source_id"`
-	SourceType         string         `json:"source_type"`
-	SourceIdentifier   string         `json:"source_identifier"`
-	ContainingTitle    string         `json:"containing_title"`
-	Filename           string         `json:"filename"`
-	MimeType           string         `json:"mime_type"`
-	MIMEFamily         FileMIMEFamily `json:"mime_family"`
-	Size               int64          `json:"size_bytes"`
-	ParticipantIDs     []int64        `json:"participant_ids,omitempty"`
-	ParticipantLabels  []string       `json:"participant_labels,omitempty"`
-	ParticipantDomains []string       `json:"participant_domains,omitempty"`
+	SenderLabel        string                `json:"sender_label,omitempty"`
+	ID                 int64                 `json:"id"`
+	Key                string                `json:"key"`
+	EntryKey           string                `json:"entry_key"`
+	MessageID          int64                 `json:"message_id"`
+	ConversationID     int64                 `json:"conversation_id"`
+	OccurredAt         time.Time             `json:"occurred_at"`
+	SourceID           int64                 `json:"source_id"`
+	SourceType         string                `json:"source_type"`
+	SourceIdentifier   string                `json:"source_identifier"`
+	ContainingTitle    string                `json:"containing_title"`
+	Filename           string                `json:"filename"`
+	MimeType           string                `json:"mime_type"`
+	MIMEFamily         FileMIMEFamily        `json:"mime_family"`
+	Size               int64                 `json:"size_bytes"`
+	ParticipantIDs     []int64               `json:"participant_ids,omitempty"`
+	ParticipantLabels  []string              `json:"participant_labels,omitempty"`
+	ParticipantDomains []string              `json:"participant_domains,omitempty"`
+	PersonProvenance   *PersonFileProvenance `json:"person_provenance,omitzero" nullable:"false"`
 }
 
 type FileSearchResponse struct {
@@ -94,6 +138,9 @@ func (e *DuckDBEngine) SearchFiles(ctx context.Context, request FileSearchReques
 	if err := validateFileMIMEFamilies(request.MIMEFamilies); err != nil {
 		return nil, err
 	}
+	if err := validatePersonFileScope(request.Person); err != nil {
+		return nil, err
+	}
 	release, err := e.acquireQuerySlot(ctx)
 	if err != nil {
 		return nil, err
@@ -109,6 +156,20 @@ func (e *DuckDBEngine) SearchFiles(ctx context.Context, request FileSearchReques
 	}
 	exploreConditions, exploreArgs := buildExploreConditions(explore)
 	fileConditions, fileArgs := buildFileConditions(request.FilenameQuery, request.MIMEFamilies)
+	if len(request.AttachmentIDs) > 0 {
+		if len(request.AttachmentIDs) > maxFileSearchLimit {
+			return nil, fmt.Errorf("%w: too many attachment IDs", ErrInvalidExploreRequest)
+		}
+		placeholders := make([]string, len(request.AttachmentIDs))
+		for i, id := range request.AttachmentIDs {
+			if id <= 0 {
+				return nil, fmt.Errorf("%w: attachment IDs must be positive", ErrInvalidExploreRequest)
+			}
+			placeholders[i] = "?"
+			fileArgs = append(fileArgs, id)
+		}
+		fileConditions += " AND attachment_id IN (" + strings.Join(placeholders, ",") + ")"
+	}
 	limit := request.Page.Limit
 	if limit == 0 {
 		limit = 100
@@ -116,7 +177,18 @@ func (e *DuckDBEngine) SearchFiles(ctx context.Context, request FileSearchReques
 	args := append(append([]any{}, exploreArgs...), fileArgs...)
 	args = append(args, limit, request.Page.Offset)
 	var queryText string
-	if !e.exploreFastPathDisabled && !exploreConditionsTouchParticipantLists(explore) {
+	if request.Person != nil {
+		personCTEs, personArgs := personFileMatchCTEs(*request.Person)
+		if !e.exploreFastPathDisabled {
+			queryText = buildPersonFileSearchFastSQL(personCTEs, exploreConditions, fileConditions, order)
+		} else {
+			queryText = personFileSearchSQL(
+				personFilePopulationSQL(personCTEs, exploreConditions, fileConditions), order,
+			)
+		}
+		args = append(append(personArgs, exploreArgs...), fileArgs...)
+		args = append(args, limit, request.Page.Offset)
+	} else if !e.exploreFastPathDisabled {
 		queryText = buildFileSearchFastSQL(exploreConditions, fileConditions, order)
 		args = append(args, exploreArgs...) // total-count scan
 		args = append(args, fileArgs...)
@@ -132,12 +204,20 @@ func (e *DuckDBEngine) SearchFiles(ctx context.Context, request FileSearchReques
 	for rows.Next() {
 		var row FileRow
 		var rawSnippet, participantIDsJSON, participantLabelsJSON, participantDomainsJSON string
-		if err := rows.Scan(
+		var personParticipantIDsJSON string
+		var personFrom, personTo, personCC, personBCC, personGroup bool
+		scanTargets := []any{
 			&row.ID, &row.Key, &row.EntryKey, &row.MessageID, &row.ConversationID,
 			&row.OccurredAt, &row.SourceID, &row.SourceType, &row.SourceIdentifier,
 			&row.ContainingTitle, &rawSnippet, &row.Filename, &row.MimeType, &row.MIMEFamily, &row.Size,
-			&participantIDsJSON, &participantLabelsJSON, &participantDomainsJSON, &response.TotalCount,
-		); err != nil {
+			&participantIDsJSON, &participantLabelsJSON, &participantDomainsJSON, &row.SenderLabel,
+		}
+		if request.Person != nil {
+			scanTargets = append(scanTargets, &personParticipantIDsJSON,
+				&personFrom, &personTo, &personCC, &personBCC, &personGroup)
+		}
+		scanTargets = append(scanTargets, &response.TotalCount)
+		if err := rows.Scan(scanTargets...); err != nil {
 			return nil, fmt.Errorf("scan analytical file: %w", err)
 		}
 		if err := json.Unmarshal([]byte(participantIDsJSON), &row.ParticipantIDs); err != nil {
@@ -148,6 +228,33 @@ func (e *DuckDBEngine) SearchFiles(ctx context.Context, request FileSearchReques
 		}
 		if err := json.Unmarshal([]byte(participantDomainsJSON), &row.ParticipantDomains); err != nil {
 			return nil, fmt.Errorf("decode file participant domains: %w", err)
+		}
+		if request.Person != nil {
+			provenance := PersonFileProvenance{}
+			if err := json.Unmarshal([]byte(personParticipantIDsJSON), &provenance.ParticipantIDs); err != nil {
+				return nil, fmt.Errorf("decode person file participant IDs: %w", err)
+			}
+			if personFrom {
+				provenance.Roles = append(provenance.Roles, PersonFileRoleFrom)
+				provenance.Directions = append(provenance.Directions, PersonFileFromPerson)
+			}
+			if personTo {
+				provenance.Roles = append(provenance.Roles, PersonFileRoleTo)
+			}
+			if personCC {
+				provenance.Roles = append(provenance.Roles, PersonFileRoleCC)
+			}
+			if personBCC {
+				provenance.Roles = append(provenance.Roles, PersonFileRoleBCC)
+			}
+			if personTo || personCC || personBCC {
+				provenance.Directions = append(provenance.Directions, PersonFileToPerson)
+			}
+			if personGroup {
+				provenance.Roles = append(provenance.Roles, PersonFileRoleConversationMember)
+				provenance.Directions = append(provenance.Directions, PersonFileGroup)
+			}
+			row.PersonProvenance = &provenance
 		}
 		if row.ContainingTitle == rawSnippet {
 			row.ContainingTitle = FlattenSnippet(row.ContainingTitle)
@@ -177,8 +284,9 @@ func (e *DuckDBEngine) GroupFiles(ctx context.Context, request FileGroupRequest)
 	if err := validateFileMIMEFamilies(request.MIMEFamilies); err != nil {
 		return nil, err
 	}
-	spec, err := fileGroupExpressions(request.Dimension, e.identityActivityPath(),
-		e.parquetPath(identityindex.DatasetPeople), e.parquetPath(datasetParticipants))
+	spec, err := fileGroupExpressions(request.Dimension,
+		e.parquetPath(identityindex.DatasetPeople), e.parquetPath(datasetParticipants),
+		e.parquetPath(datasetParticipantClusters), e.parquetPath(datasetPersonDisplayNames))
 	if err != nil {
 		return nil, err
 	}
@@ -214,9 +322,7 @@ func (e *DuckDBEngine) GroupFiles(ctx context.Context, request FileGroupRequest)
 	GROUP BY ` + spec.groupBy + `
 ), counted AS (
 	SELECT *, COUNT(*) OVER () AS total_count FROM grouped
-)
-SELECT group_key, group_label, group_count, estimated_bytes, latest_at, total_count
-FROM counted ORDER BY ` + order + ` LIMIT ? OFFSET ?`
+` + analyticalGroupPageSQL(spec.pageLabel, order, "")
 	args = append(args, limit, request.Page.Offset)
 	rows, err := e.db.QueryContext(ctx, queryText, args...)
 	if err != nil {
@@ -248,6 +354,28 @@ func validateFileMIMEFamilies(families []FileMIMEFamily) error {
 	return nil
 }
 
+func validatePersonFileScope(scope *PersonFileScope) error {
+	if scope == nil {
+		return nil
+	}
+	for _, participantID := range scope.ParticipantIDs {
+		if participantID <= 0 {
+			return fmt.Errorf("%w: person file participant IDs must be positive", ErrInvalidExploreRequest)
+		}
+	}
+	if len(scope.Directions) == 0 {
+		return fmt.Errorf("%w: person file directions are required", ErrInvalidExploreRequest)
+	}
+	for _, direction := range scope.Directions {
+		switch direction {
+		case PersonFileFromPerson, PersonFileToPerson, PersonFileGroup:
+		default:
+			return fmt.Errorf("%w: unknown person file direction %q", ErrInvalidExploreRequest, direction)
+		}
+	}
+	return nil
+}
+
 func filteredFilePopulationSQL(
 	explore ExploreRequest,
 	filenameQuery string,
@@ -256,6 +384,142 @@ func filteredFilePopulationSQL(
 	conditions, args := buildExploreConditions(explore)
 	fileConditions, fileArgs := buildFileConditions(filenameQuery, mimeFamilies)
 	return filePopulationSQL(conditions, fileConditions), append(args, fileArgs...)
+}
+
+// personFileMatchCTEs adds an exact, message-level person relation. It seeds
+// role matching from attachment-bearing messages, then reads the same exported
+// base facts as analytical_entries: explicit envelope roles, direct sender IDs,
+// and conversation roster membership. The GROUP BY guarantees one match row
+// per message even when several linked aliases or roles match.
+func personFileMatchCTEs(scope PersonFileScope) (string, []any) {
+	participantRows := make([]string, len(scope.ParticipantIDs))
+	args := make([]any, len(scope.ParticipantIDs))
+	for i, participantID := range scope.ParticipantIDs {
+		participantRows[i] = "(CAST(? AS BIGINT))"
+		args[i] = participantID
+	}
+	personIDRows := "VALUES " + strings.Join(participantRows, ",")
+	if len(participantRows) == 0 {
+		personIDRows = "SELECT CAST(NULL AS BIGINT) WHERE FALSE"
+	}
+	selectedDirections := make([]string, 0, len(scope.Directions))
+	for _, direction := range scope.Directions {
+		switch direction {
+		case PersonFileFromPerson:
+			selectedDirections = append(selectedDirections, "has_from")
+		case PersonFileToPerson:
+			selectedDirections = append(selectedDirections, "(has_to OR has_cc OR has_bcc)")
+		case PersonFileGroup:
+			selectedDirections = append(selectedDirections, "has_group")
+		}
+	}
+	directChatDirectionEvidence := `(m.is_from_me
+	OR m.sender_id IS NOT NULL
+	OR EXISTS (
+		SELECT 1 FROM message_recipients known_from
+		WHERE known_from.message_id = m.id
+		  AND lower(known_from.recipient_type) = 'from'
+	))`
+	rosterConversationCondition := "lower(coalesce(c.conversation_type, '')) IN ('group_chat', 'channel')"
+	if scope.IncludeUnclassifiedRosterRows {
+		rosterConversationCondition = "(lower(coalesce(c.conversation_type, '')) <> 'direct_chat' OR NOT " + directChatDirectionEvidence + ")"
+	}
+
+	return `attachment_message_ids AS MATERIALIZED (
+	SELECT message_id FROM attachments GROUP BY message_id
+), person_ids(participant_id) AS (
+	` + personIDRows + `
+), person_edges AS (
+	SELECT mr.message_id, mr.participant_id, lower(mr.recipient_type) AS role
+	FROM attachment_message_ids ami
+	JOIN message_recipients mr ON mr.message_id = ami.message_id
+	JOIN person_ids p ON p.participant_id = mr.participant_id
+	WHERE lower(mr.recipient_type) IN ('from', 'to', 'cc', 'bcc')
+
+	UNION ALL
+
+	SELECT m.id AS message_id, m.sender_id AS participant_id, 'from' AS role
+	FROM attachment_message_ids ami
+	JOIN messages m ON m.id = ami.message_id
+	JOIN person_ids p ON p.participant_id = m.sender_id
+
+	UNION ALL
+
+	SELECT m.id AS message_id, cp.participant_id, 'to' AS role
+	FROM attachment_message_ids ami
+	JOIN messages m ON m.id = ami.message_id
+	JOIN conversations c ON c.id = m.conversation_id
+	JOIN conversation_participants cp ON cp.conversation_id = m.conversation_id
+	JOIN person_ids p ON p.participant_id = cp.participant_id
+	WHERE lower(coalesce(c.conversation_type, '')) = 'direct_chat'
+	  AND ` + directChatDirectionEvidence + `
+	  AND NOT EXISTS (
+		SELECT 1 FROM person_ids sender_person
+		WHERE sender_person.participant_id = m.sender_id
+		   OR (
+			m.sender_id IS NULL
+			AND EXISTS (
+				SELECT 1 FROM message_recipients mr_from
+				WHERE mr_from.message_id = m.id
+				  AND lower(mr_from.recipient_type) = 'from'
+				  AND mr_from.participant_id = sender_person.participant_id
+			)
+		   )
+	  )
+
+	UNION ALL
+
+	SELECT m.id AS message_id, cp.participant_id, 'conversation_member' AS role
+	FROM attachment_message_ids ami
+	JOIN messages m ON m.id = ami.message_id
+	JOIN conversations c ON c.id = m.conversation_id
+	JOIN conversation_participants cp ON cp.conversation_id = m.conversation_id
+	JOIN person_ids p ON p.participant_id = cp.participant_id
+	WHERE ` + rosterConversationCondition + `
+), person_matches_unfiltered AS (
+	SELECT message_id,
+		list_sort(list_distinct(list(participant_id))) AS person_participant_ids,
+		bool_or(role = 'from') AS has_from,
+		bool_or(role = 'to') AS has_to,
+		bool_or(role = 'cc') AS has_cc,
+		bool_or(role = 'bcc') AS has_bcc,
+		bool_or(role = 'conversation_member') AS has_group
+	FROM person_edges
+	GROUP BY message_id
+), person_matches AS (
+	SELECT * FROM person_matches_unfiltered
+	WHERE ` + strings.Join(selectedDirections, " OR ") + `
+)
+`, args
+}
+
+// personFilePopulationSQL retains the legacy single-pass query for
+// equivalence tests.
+func personFilePopulationSQL(personCTEs, exploreConditions, fileConditions string) string {
+	return "WITH " + personCTEs + `, selected AS (
+	SELECT analytical_entries.*, person_matches.person_participant_ids,
+		person_matches.has_from, person_matches.has_to, person_matches.has_cc,
+		person_matches.has_bcc, person_matches.has_group
+	FROM analytical_entries
+	JOIN person_matches USING (message_id)
+	WHERE ` + exploreConditions + `
+	  AND NOT internally_deleted
+), classified AS (
+	SELECT
+		a.attachment_id, a.message_id, COALESCE(a.size, 0)::BIGINT AS size,
+		COALESCE(a.filename, '') AS filename, COALESCE(a.mime_type, '') AS mime_type,
+		` + sqlFileMIMEFamilyExpr() + ` AS mime_family,
+		s.*
+	FROM selected s JOIN attachments a ON a.message_id = s.message_id
+), filtered AS (
+	SELECT * FROM classified WHERE ` + fileConditions + `
+), file_population AS (
+	SELECT *,
+		list_sort(list_distinct(list_concat(participant_ids, conversation_participant_ids))) AS file_participant_ids,
+		list_sort(list_distinct(list_concat(participant_domains, conversation_participant_domains))) AS file_participant_domains
+	FROM filtered
+)
+`
 }
 
 // buildFileConditions renders the attachment-level predicates (filename
@@ -294,14 +558,10 @@ func buildFileConditions(filenameQuery string, mimeFamilies []FileMIMEFamily) (s
 // (file, canonical) row, so the file is never double-counted (attachment_id
 // carries per-file uniqueness).
 //
-// Participant labels resolve through hash joins rather than the correlated
-// relationship_people lookup entry grouping uses: file groups can key on
-// canonicals that dataset lacks — a person whose only activity is
-// conversation-roster membership on non-chat messages has no people-list
-// rows but still receives file attributions here — so a base-participants
-// lookup backstops the people-dataset label before the constant fallback.
+// Draft-only and non-chat roster-only participants have no sent-activity
+// directory row. Resolve their shared cluster label after pagination.
 func fileGroupExpressions(
-	dimension, activityGlob, peopleGlob, participantsGlob string,
+	dimension, peopleGlob, participantsGlob, clustersGlob, personDisplayNamesGlob string,
 ) (groupExpressions, error) {
 	simple := func(key string) groupExpressions {
 		return groupExpressions{key: key, label: key, groupBy: key, source: "file_population"}
@@ -314,24 +574,17 @@ func fileGroupExpressions(
 		}, nil
 	case "participant":
 		return groupExpressions{
-			key: "CAST(person_id AS VARCHAR)", label: "any_value(person_label)", groupBy: "person_id",
+			key: "CAST(person_id AS VARCHAR)", label: sqlIndexedPersonGroupLabelExpr(peopleGlob), groupBy: "person_id",
+			pageLabel: "COALESCE(group_label, " + sqlPersonGroupLabelExpr(participantsGlob, clustersGlob, personDisplayNamesGlob) + ", 'Unknown person #' || group_key)",
 			cte: `
 , participant_files AS (
 	SELECT DISTINCT f.attachment_id, a.canonical_id AS person_id, f.occurred_at, f.size
 	FROM file_population f
-	JOIN read_parquet('` + activityGlob + `',
-		hive_partitioning=true, union_by_name=true) a ON a.message_id = f.message_id
+	JOIN relationship_activity_expanded a ON a.message_id = f.message_id
 	WHERE a.canonical_id IS NOT NULL
 	  AND (a.is_direct OR a.is_conversation_member)
-), participant_file_labels AS (
-	SELECT pf.*, COALESCE(dp.display_label,
-		NULLIF(` + sqlAnalyticalEntriesParticipantLabel("pb") + `, ''),
-		'Unknown person #' || CAST(pf.person_id AS VARCHAR)) AS person_label
-	FROM participant_files pf
-	LEFT JOIN read_parquet('` + peopleGlob + `') dp ON dp.canonical_id = pf.person_id
-	LEFT JOIN read_parquet('` + participantsGlob + `') pb ON pb.id = pf.person_id
 )`,
-			source: "participant_file_labels",
+			source: "participant_files",
 		}, nil
 	case "domain":
 		return groupExpressions{
@@ -340,20 +593,26 @@ func fileGroupExpressions(
 , domain_files AS (
 	SELECT DISTINCT f.attachment_id, a.participant_domain AS group_value, f.occurred_at, f.size
 	FROM file_population f
-	JOIN read_parquet('` + activityGlob + `',
-		hive_partitioning=true, union_by_name=true) a ON a.message_id = f.message_id
+	JOIN relationship_activity_expanded a ON a.message_id = f.message_id
 	WHERE a.participant_domain <> ''
 )`,
 			source: "domain_files",
 		}, nil
 	case messageTypeDimension:
 		return simple(sqlMessageTypeGroupExpr()), nil
+	case "mailing_list":
+		return groupExpressions{
+			key: "MIN(list_id)", label: "MIN(list_id)", groupBy: "LOWER(list_id)",
+			source: "file_population", whereSuffix: " WHERE list_id IS NOT NULL AND list_id <> ''",
+		}, nil
 	case "kind":
 		return simple("'file'"), nil
 	case "year":
 		return simple("strftime(occurred_at, '%Y')"), nil
 	case timeGranularityMonth:
 		return simple("strftime(occurred_at, '%Y-%m')"), nil
+	case timeGranularityDay:
+		return simple("strftime(occurred_at, '%Y-%m-%d')"), nil
 	default:
 		return groupExpressions{}, fmt.Errorf("%w: unknown file group dimension %q", ErrInvalidExploreRequest, dimension)
 	}
@@ -380,23 +639,10 @@ func fileSearchOrder(sort SortSpec) (string, error) {
 }
 
 // sqlFileMIMEFamilyExpr renders the attachment MIME-type → mime_family
-// mapping. alias is the attachments table alias. Shared by the population
+// mapping for attachment alias a. Shared by the population
 // CTE and the fast-path count scan so classifications cannot drift.
-func sqlFileMIMEFamilyExpr(alias string) string {
-	mime := "lower(" + alias + ".mime_type)"
-	return `CASE
-			WHEN ` + mime + ` LIKE 'image/%' THEN 'image'
-			WHEN ` + mime + ` = 'application/pdf' THEN 'pdf'
-			WHEN ` + mime + ` LIKE 'audio/%' THEN 'audio'
-			WHEN ` + mime + ` LIKE 'video/%' THEN 'video'
-			WHEN ` + mime + ` LIKE 'text/%' THEN 'text'
-			WHEN ` + mime + ` IN ('application/msword', 'application/rtf',
-				'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-				'application/vnd.oasis.opendocument.text') THEN 'document'
-			WHEN ` + mime + ` IN ('application/zip', 'application/gzip', 'application/x-tar',
-				'application/x-7z-compressed', 'application/x-rar-compressed') THEN 'archive'
-			ELSE 'other'
-		END`
+func sqlFileMIMEFamilyExpr() string {
+	return filemeta.MIMEFamilySQL("a.mime_type")
 }
 
 // fileFilteredCTE renders the selected → classified → filtered CTE chain
@@ -412,7 +658,26 @@ WITH selected AS (
 	SELECT
 		a.attachment_id, a.message_id, COALESCE(a.size, 0)::BIGINT AS size,
 		COALESCE(a.filename, '') AS filename, COALESCE(a.mime_type, '') AS mime_type,
-		` + sqlFileMIMEFamilyExpr("a") + ` AS mime_family,
+		` + sqlFileMIMEFamilyExpr() + ` AS mime_family,
+		s.*
+	FROM selected s JOIN attachments a ON a.message_id = s.message_id
+), filtered AS (
+	SELECT * FROM classified WHERE ` + fileConditions + `
+)`
+}
+
+// fileNarrowFilteredCTE is the default-listing counterpart to fileFilteredCTE.
+// It carries only scalar entry metadata through the attachment sort; page_facts
+// adds participant lists after LIMIT/OFFSET has bounded the rows.
+func fileNarrowFilteredCTE(exploreConditions, fileConditions string) string {
+	return "WITH " + buildNarrowFileEntriesCTE("entry_core") + `,
+selected AS (
+	SELECT * FROM entry_core AS analytical_entries WHERE ` + exploreConditions + `
+), classified AS (
+	SELECT
+		a.attachment_id, a.message_id, COALESCE(a.size, 0)::BIGINT AS size,
+		COALESCE(a.filename, '') AS filename, COALESCE(a.mime_type, '') AS mime_type,
+		` + sqlFileMIMEFamilyExpr() + ` AS mime_family,
 		s.*
 	FROM selected s JOIN attachments a ON a.message_id = s.message_id
 ), filtered AS (
@@ -434,6 +699,10 @@ func fileSearchSQL(population, order string) string {
 	return population + `
 , counted AS (
 	SELECT *, COUNT(*) OVER () AS total_count FROM file_population
+), page AS MATERIALIZED (
+    SELECT * FROM counted ORDER BY ` + order + ` LIMIT ? OFFSET ?
+), page_senders AS (
+    ` + sqlPageSenderLabels("SELECT message_id FROM page") + `
 )
 SELECT
 	attachment_id,
@@ -446,12 +715,44 @@ SELECT
 	CAST(COALESCE(to_json(file_participant_ids), '[]') AS VARCHAR),
 	CAST(COALESCE(to_json(list_sort(list_distinct(list_concat(participant_labels, conversation_participant_labels)))), '[]') AS VARCHAR),
 	CAST(COALESCE(to_json(file_participant_domains), '[]') AS VARCHAR),
+	COALESCE(sender_label, ''),
 	total_count
-FROM counted ORDER BY ` + order + ` LIMIT ? OFFSET ?`
+FROM page
+LEFT JOIN page_senders senders ON senders.sender_message_id = page.message_id
+ORDER BY ` + order
 }
 
-// buildFileSearchFastSQL builds the two-phase file page query used when
-// exploreConditionsTouchParticipantLists is false. Phase one orders and
+func personFileSearchSQL(population, order string) string {
+	return population + `
+, counted AS (
+	SELECT *, COUNT(*) OVER () AS total_count FROM file_population
+), page AS MATERIALIZED (
+    SELECT * FROM counted ORDER BY ` + order + ` LIMIT ? OFFSET ?
+), page_senders AS (
+    ` + sqlPageSenderLabels("SELECT message_id FROM page") + `
+)
+SELECT
+	attachment_id,
+	` + sqlEntryKeyExpr("") + ` || ':file:' || CAST(attachment_id AS VARCHAR),
+	` + sqlEntryKeyExpr("") + `,
+	message_id, conversation_id, occurred_at, source_id, source_type, source_identifier,
+	COALESCE(NULLIF(subject, ''), NULLIF(conversation_title, ''), snippet, ''),
+	snippet,
+	filename, mime_type, mime_family, size,
+	CAST(COALESCE(to_json(file_participant_ids), '[]') AS VARCHAR),
+	CAST(COALESCE(to_json(list_sort(list_distinct(list_concat(participant_labels, conversation_participant_labels)))), '[]') AS VARCHAR),
+	CAST(COALESCE(to_json(file_participant_domains), '[]') AS VARCHAR),
+	COALESCE(sender_label, ''),
+	CAST(COALESCE(to_json(person_participant_ids), '[]') AS VARCHAR),
+	has_from, has_to, has_cc, has_bcc, has_group,
+	total_count
+FROM page
+LEFT JOIN page_senders senders ON senders.sender_message_id = page.message_id
+ORDER BY ` + order
+}
+
+// buildFileSearchFastSQL builds the two-phase file page query used unless
+// the fast path is disabled for equivalence tests. Phase one orders and
 // limits the filtered attachment population without referencing any
 // participant list column, so the whole-archive per-message list assembly
 // inside analytical_entries is pruned; phase two rebuilds the participant
@@ -470,15 +771,17 @@ FROM counted ORDER BY ` + order + ` LIMIT ? OFFSET ?`
 // Output columns, ordering, and pagination are identical to fileSearchSQL;
 // TestSearchFilesFastPathMatchesLegacy pins the equivalence.
 func buildFileSearchFastSQL(exploreConditions, fileConditions, order string) string {
-	return fileFilteredCTE(exploreConditions, fileConditions) + `, page AS (
+	return fileNarrowFilteredCTE(exploreConditions, fileConditions) + `, page AS (
 	SELECT * FROM filtered
 	ORDER BY ` + order + ` LIMIT ? OFFSET ?
 ), total AS (
 	SELECT COUNT(*) AS total_count FROM (
-		SELECT COALESCE(a.filename, '') AS filename, ` + sqlFileMIMEFamilyExpr("a") + ` AS mime_family
-		FROM (SELECT message_id FROM analytical_entries WHERE ` + exploreConditions + `) s
+		SELECT a.attachment_id, COALESCE(a.filename, '') AS filename, ` + sqlFileMIMEFamilyExpr() + ` AS mime_family
+		FROM (SELECT message_id FROM entry_core AS analytical_entries WHERE ` + exploreConditions + `) s
 		JOIN attachments a ON a.message_id = s.message_id
 	) WHERE ` + fileConditions + `
+), page_senders AS (
+    ` + sqlPageSenderLabels("SELECT message_id FROM page") + `
 ), page_ids AS (
 	SELECT DISTINCT message_id, conversation_id FROM page
 ), page_links AS (
@@ -500,9 +803,10 @@ func buildFileSearchFastSQL(exploreConditions, fileConditions, order string) str
 	JOIN participants pt ON pt.id = links.participant_id
 	GROUP BY links.message_id
 ), enriched AS (
-	SELECT page.*, f.file_participant_ids, f.file_participant_labels, f.file_participant_domains,
+	SELECT page.*, f.file_participant_ids, f.file_participant_labels, f.file_participant_domains, senders.sender_label,
 		(SELECT total_count FROM total) AS total_count
 	FROM page LEFT JOIN page_facts f ON f.message_id = page.message_id
+	LEFT JOIN page_senders senders ON senders.sender_message_id = page.message_id
 )
 SELECT
 	attachment_id,
@@ -515,6 +819,80 @@ SELECT
 	CAST(COALESCE(to_json(file_participant_ids), '[]') AS VARCHAR),
 	CAST(COALESCE(to_json(file_participant_labels), '[]') AS VARCHAR),
 	CAST(COALESCE(to_json(file_participant_domains), '[]') AS VARCHAR),
+	COALESCE(sender_label, ''),
+	total_count
+FROM enriched ORDER BY ` + order
+}
+
+// buildPersonFileSearchFastSQL keeps person matching and attachment filtering
+// on scalar entry rows. Participant lists are assembled only after pagination
+// has bounded the set of messages that need enrichment.
+func buildPersonFileSearchFastSQL(personCTEs, exploreConditions, fileConditions, order string) string {
+	return "WITH " + personCTEs + ", " + buildNarrowFileEntriesCTE("entry_core") + `,
+selected AS (
+	SELECT analytical_entries.*, person_matches.person_participant_ids,
+		person_matches.has_from, person_matches.has_to, person_matches.has_cc,
+		person_matches.has_bcc, person_matches.has_group
+	FROM entry_core AS analytical_entries
+	JOIN person_matches USING (message_id)
+	WHERE ` + exploreConditions + `
+	  AND NOT internally_deleted
+), classified AS (
+	SELECT
+		a.attachment_id, a.message_id, COALESCE(a.size, 0)::BIGINT AS size,
+		COALESCE(a.filename, '') AS filename, COALESCE(a.mime_type, '') AS mime_type,
+		` + sqlFileMIMEFamilyExpr() + ` AS mime_family,
+		s.*
+	FROM selected s JOIN attachments a ON a.message_id = s.message_id
+), filtered AS (
+	SELECT * FROM classified WHERE ` + fileConditions + `
+), page AS (
+	SELECT * FROM filtered
+	ORDER BY ` + order + ` LIMIT ? OFFSET ?
+), total AS (
+	SELECT COUNT(*) AS total_count FROM filtered
+), page_senders AS (
+    ` + sqlPageSenderLabels("SELECT message_id FROM page") + `
+), page_ids AS (
+	SELECT DISTINCT message_id, conversation_id FROM page
+), page_links AS (
+	SELECT pid.message_id, mr.participant_id
+	FROM page_ids pid JOIN message_recipients mr ON mr.message_id = pid.message_id
+	UNION ALL
+	SELECT pid.message_id, msg.sender_id AS participant_id
+	FROM page_ids pid JOIN messages msg ON msg.id = pid.message_id
+	WHERE msg.sender_id IS NOT NULL
+	UNION ALL
+	SELECT pid.message_id, cp.participant_id
+	FROM page_ids pid JOIN conversation_participants cp ON cp.conversation_id = pid.conversation_id
+), page_facts AS (
+	SELECT links.message_id,
+		list_sort(list_distinct(list(links.participant_id))) AS file_participant_ids,
+		list_sort(list_distinct(list(` + sqlAnalyticalEntriesParticipantLabel("pt") + `))) AS file_participant_labels,
+		list_sort(list_distinct(list(COALESCE(pt.domain, '')))) AS file_participant_domains
+	FROM page_links links
+	JOIN participants pt ON pt.id = links.participant_id
+	GROUP BY links.message_id
+), enriched AS (
+	SELECT page.*, f.file_participant_ids, f.file_participant_labels, f.file_participant_domains, senders.sender_label,
+		(SELECT total_count FROM total) AS total_count
+	FROM page LEFT JOIN page_facts f ON f.message_id = page.message_id
+	LEFT JOIN page_senders senders ON senders.sender_message_id = page.message_id
+)
+SELECT
+	attachment_id,
+	` + sqlEntryKeyExpr("") + ` || ':file:' || CAST(attachment_id AS VARCHAR),
+	` + sqlEntryKeyExpr("") + `,
+	message_id, conversation_id, occurred_at, source_id, source_type, source_identifier,
+	COALESCE(NULLIF(subject, ''), NULLIF(conversation_title, ''), snippet, ''),
+	snippet,
+	filename, mime_type, mime_family, size,
+	CAST(COALESCE(to_json(file_participant_ids), '[]') AS VARCHAR),
+	CAST(COALESCE(to_json(file_participant_labels), '[]') AS VARCHAR),
+	CAST(COALESCE(to_json(file_participant_domains), '[]') AS VARCHAR),
+	COALESCE(sender_label, ''),
+	CAST(COALESCE(to_json(person_participant_ids), '[]') AS VARCHAR),
+	has_from, has_to, has_cc, has_bcc, has_group,
 	total_count
 FROM enriched ORDER BY ` + order
 }

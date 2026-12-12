@@ -4,25 +4,61 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/msgvault/internal/attachmentpolicy"
 	"go.kenn.io/msgvault/internal/config"
+	"go.kenn.io/msgvault/internal/conversationpolicy"
+	"go.kenn.io/msgvault/internal/jobctx"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil"
 )
 
+func TestImporterSchedulerYieldResumesWithoutFailure(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	api := newImporterFakeAPI(importerTestChannel("300", "general"))
+	api.messages["300"] = []Message{importerTestMessage("101", "300", "saved after resume")}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	api.guildHook = func() { cancel(jobctx.ErrYieldedToWaiter) }
+	opts := ImportOptions{GuildID: "200", AttachmentsDir: t.TempDir()}
+	summary, err := newTestImporter(st, api).Import(ctx, opts)
+	require.ErrorIs(err, context.Canceled)
+	run, err := st.GetLatestSync(summary.SourceID)
+	require.NoError(err)
+	assert.Equal("cancelled", run.Status)
+	assert.Empty(run.ErrorMessage.String)
+	checkpoint, err := st.GetLatestCheckpointedSync(summary.SourceID)
+	require.NoError(err)
+	assert.Equal(run.ID, checkpoint.ID)
+	api.guildHook = nil
+	_, err = newTestImporter(st, api).Import(t.Context(), opts)
+	require.NoError(err)
+	var count int
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM messages").Scan(&count))
+	assert.Equal(1, count)
+}
+
 type importerFakeAPI struct {
 	mu sync.Mutex
 
-	guild       Guild
+	guild         Guild
+	guildMembers  int
+	guildCountErr error
+	guildCounts   int
+
 	channels    []Channel
 	active      []Channel
 	messages    map[string][]Message
@@ -37,12 +73,15 @@ type importerFakeAPI struct {
 
 func newImporterFakeAPI(channels ...Channel) *importerFakeAPI {
 	return &importerFakeAPI{
-		guild:       Guild{ID: "200", Name: "Test Guild"},
-		channels:    channels,
-		messages:    map[string][]Message{},
-		queries:     map[string][]MessageQuery{},
-		failBefore:  map[string]map[string]error{},
-		injectAfter: map[string][]Message{},
+		guild: Guild{ID: "200", Name: "Test Guild"},
+		// A guild holding only the archiving bot keeps the guild-wide floor out
+		// of the way of tests that exercise container or observed membership.
+		guildMembers: 1,
+		channels:     channels,
+		messages:     map[string][]Message{},
+		queries:      map[string][]MessageQuery{},
+		failBefore:   map[string]map[string]error{},
+		injectAfter:  map[string][]Message{},
 	}
 }
 
@@ -56,6 +95,26 @@ func (f *importerFakeAPI) Guild(_ context.Context, _ string) (Guild, error) {
 	}
 	return f.guild, nil
 }
+func (f *importerFakeAPI) GuildWithCounts(_ context.Context, _ string) (Guild, error) {
+	f.mu.Lock()
+	f.guildCounts++
+	countErr := f.guildCountErr
+	members := f.guildMembers
+	f.mu.Unlock()
+	if countErr != nil {
+		return Guild{}, countErr
+	}
+	guild := f.guild
+	guild.ApproximateMemberCount = members
+	return guild, nil
+}
+
+func (f *importerFakeAPI) guildCountRequests() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.guildCounts
+}
+
 func (f *importerFakeAPI) GuildChannels(_ context.Context, _ string) ([]Channel, error) {
 	if f.catalogErr != nil {
 		return nil, f.catalogErr
@@ -164,6 +223,165 @@ func newTestImporter(st *store.Store, api API) *Importer {
 	return importer
 }
 
+func TestImporterContinuesWhenGuildNameConflictsWithAccountSelector(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	selectorSource, err := st.GetOrCreateSource("gmail", "owner@example.test")
+	require.NoError(err)
+	alias := "Test Guild"
+	_, err = st.UpdateSourceSettingsContext(t.Context(), selectorSource.ID, store.SourceSettingsUpdate{Alias: &alias})
+	require.NoError(err)
+
+	api := newImporterFakeAPI(importerTestChannel("300", "general"))
+	api.messages["300"] = []Message{importerTestMessage("501", "300", "archived despite display-name conflict")}
+	summary, err := newTestImporter(st, api).Import(t.Context(), ImportOptions{GuildID: "200"})
+	require.NoError(err, "a selector collision must not prevent the guild archive from syncing")
+	assert.Equal(int64(1), summary.MessagesAdded)
+
+	source, err := st.GetSourceByTypeAndIdentifier(t.Context(), sourceTypeDiscord, "200")
+	require.NoError(err)
+	latest, err := st.GetLatestSync(source.ID)
+	require.NoError(err)
+	assert.Equal("completed", latest.Status)
+	ids, err := st.MessageExistsBatch(source.ID, []string{"501"})
+	require.NoError(err)
+	assert.NotZero(ids["501"])
+}
+
+func TestImporterArchivesDiscordVoiceMetadata(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	api := newImporterFakeAPI(importerTestChannel("300", "general"))
+	voice := importerTestMessage("501", "300", "voice one")
+	voice.Flags = discordVoiceMessageFlag
+	voice.Attachments = []Attachment{{
+		ID: "attachment-one", Filename: "one.ogg", ContentType: "audio/ogg", Size: 12,
+		Duration: 5.940000057220459, Waveform: "%%%",
+	}}
+	second := importerTestMessage("502", "300", "voice two")
+	second.Flags = discordVoiceMessageFlag
+	second.Attachments = []Attachment{{
+		ID: "attachment-two", Filename: "two.ogg", ContentType: "audio/ogg", Size: 18,
+		Duration: 1.25, Waveform: "exact waveform",
+	}}
+	api.messages["300"] = []Message{voice, second}
+
+	_, err := newTestImporter(st, api).Import(t.Context(), ImportOptions{GuildID: "200"})
+	require.NoError(err)
+	source, err := st.GetOrCreateSource(sourceTypeDiscord, "200")
+	require.NoError(err)
+	for _, want := range []struct {
+		messageID, attachmentID, waveform string
+		duration                          int64
+	}{
+		{messageID: "501", attachmentID: "attachment-one", waveform: "%%%", duration: 5940},
+		{messageID: "502", attachmentID: "attachment-two", waveform: "exact waveform", duration: 1250},
+	} {
+		var id int64
+		require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(
+			`SELECT id FROM messages WHERE source_id = ? AND source_message_id = ?`,
+		), source.ID, want.messageID).Scan(&id))
+		metadata, err := st.GetMessageMetadata(id)
+		require.NoError(err)
+		assert.JSONEq(`{"discord_message_type":0,"discord_message_flags":8192,"author_kind":"user","author_display_name":"user-`+want.messageID+`"}`, metadata.String)
+		attachments, err := st.MessageDiscordAttachments(id)
+		require.NoError(err)
+		ref, ok := attachments["discord:"+want.attachmentID]
+		require.True(ok)
+		assert.Equal(`{"discord":{"waveform":"`+want.waveform+`"}}`, ref.Metadata)
+		assert.Equal("audio/ogg", ref.MimeType)
+		assert.Equal("audio", ref.MediaType)
+		assert.Equal(want.duration, ref.DurationMS)
+	}
+}
+
+func TestImporterReportsAutomaticDiscordMetadataRepair(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	source, err := st.GetOrCreateSource(sourceTypeDiscord, "200")
+	require.NoError(err)
+	conversationID, err := st.EnsureConversationWithType(source.ID, "300", "channel", "general")
+	require.NoError(err)
+	messageID, err := st.UpsertMessage(&store.Message{
+		SourceID: source.ID, ConversationID: conversationID, SourceMessageID: "501",
+		MessageType: discordMessageType,
+	})
+	require.NoError(err)
+	require.NoError(st.UpsertMessageRawWithFormat(messageID, []byte(`{"id":"501","channel_id":"300","type":0,"flags":8192,"attachments":[{"id":"401","filename":"voice.ogg","content_type":"audio/ogg","waveform":"%%%"}]}`), discordRawFormat))
+	require.NoError(st.ReplaceMessageDiscordAttachments(messageID, []store.AttachmentRef{
+		{SourceAttachmentID: "discord:401", StoragePath: "discord:pending:401"},
+	}))
+
+	summary, err := newTestImporter(st, newImporterFakeAPI(importerTestChannel("300", "general"))).Import(
+		t.Context(), ImportOptions{GuildID: "200", Full: true},
+	)
+	require.NoError(err)
+	assert.Equal(int64(1), summary.MessageMetadataRepaired)
+	assert.Equal(int64(1), summary.AttachmentsRetagged)
+	assert.Zero(summary.RepairUndecodable)
+	assert.Zero(summary.RepairErrors)
+}
+
+func TestImporterDefersAutomaticRepairForBoundedSync(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	source, err := st.GetOrCreateSource(sourceTypeDiscord, "200")
+	require.NoError(err)
+	conversationID, err := st.EnsureConversationWithType(source.ID, "300", "channel", "general")
+	require.NoError(err)
+	messageID, err := st.UpsertMessage(&store.Message{
+		SourceID: source.ID, ConversationID: conversationID, SourceMessageID: "501",
+		MessageType: discordMessageType,
+	})
+	require.NoError(err)
+	require.NoError(st.UpsertMessageRawWithFormat(messageID, []byte(`{"id":"501","channel_id":"300","type":0,"flags":8192,"attachments":[]}`), discordRawFormat))
+
+	summary, err := newTestImporter(st, newImporterFakeAPI(importerTestChannel("300", "general"))).Import(
+		t.Context(), ImportOptions{GuildID: "200", After: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)},
+	)
+	require.NoError(err)
+	assert.False(summary.RepairRan)
+	assert.Zero(summary.MessageMetadataRepaired)
+	assert.Zero(summary.AttachmentsRetagged)
+	metadata, err := st.GetMessageMetadata(messageID)
+	require.NoError(err)
+	assert.False(metadata.Valid)
+}
+
+func TestImporterReportsPreSyncRepairCancellation(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	source, err := st.GetOrCreateSource(sourceTypeDiscord, "200")
+	require.NoError(err)
+	conversationID, err := st.EnsureConversationWithType(source.ID, "300", "channel", "general")
+	require.NoError(err)
+	for i := 1; i <= discordRepairBatchSize+1; i++ {
+		sourceMessageID := strconv.Itoa(i)
+		messageID, err := st.UpsertMessage(&store.Message{
+			SourceID: source.ID, ConversationID: conversationID, SourceMessageID: sourceMessageID,
+			MessageType: discordMessageType,
+		})
+		require.NoError(err)
+		raw := []byte(`{"id":"` + sourceMessageID + `","channel_id":"300","type":0,"flags":0,"attachments":[]}`)
+		require.NoError(st.UpsertMessageRawWithFormat(messageID, raw, discordRawFormat))
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	summary, err := newTestImporter(st, newImporterFakeAPI()).Import(ctx, ImportOptions{
+		GuildID: "200", Progress: func(string) { cancel() },
+	})
+	require.ErrorIs(err, context.Canceled)
+	assert.Zero(summary.SyncRunID)
+	assert.True(summary.RepairRan)
+	assert.Equal(int64(discordRepairBatchSize), summary.MessageMetadataRepaired)
+	assert.Positive(summary.Duration)
+}
+
 func importerTestSnowflake(t *testing.T, at time.Time, sequence uint64) string {
 	t.Helper()
 	lower, err := SnowflakeFromTimestamp(at)
@@ -203,7 +421,7 @@ func TestImporterPinsBackfillPagesBackwardThenCollectsForwardPerContainer(t *tes
 	assert.Equal(int64(9), summary.MessagesAdded)
 	assert.Equal(int64(1), summary.MediaPending)
 
-	source, err := st.GetSourceByIdentifier("200")
+	source, err := st.GetSourceByIdentifier(t.Context(), "200")
 	require.NoError(err)
 	run, err := st.GetLastSuccessfulSync(source.ID)
 	require.NoError(err)
@@ -227,17 +445,17 @@ func TestImporterPinsBackfillPagesBackwardThenCollectsForwardPerContainer(t *tes
 	assert.Equal("107", queries[5].After)
 
 	var messageCount int
-	require.NoError(st.DB().QueryRow(st.Rebind(`SELECT COUNT(*) FROM messages WHERE source_id = ?`), source.ID).Scan(&messageCount))
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`SELECT COUNT(*) FROM messages WHERE source_id = ?`), source.ID).Scan(&messageCount))
 	assert.Equal(9, messageCount)
 	var replyTo string
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT parent.source_message_id
 		FROM messages child JOIN messages parent ON parent.id = child.reply_to_message_id
 		WHERE child.source_id = ? AND child.source_message_id = '105'`), source.ID).Scan(&replyTo))
 	assert.Equal("101", replyTo, "reply deferred until the older parent exists")
 
 	var webhookLabel string
-	require.NoError(st.DB().QueryRow(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), `
 		SELECT p.display_name FROM participants p
 		JOIN participant_identifiers pi ON pi.participant_id = p.id
 		WHERE pi.identifier_type = 'discord_webhook_id' AND pi.identifier_value = 'webhook-1'
@@ -245,7 +463,7 @@ func TestImporterPinsBackfillPagesBackwardThenCollectsForwardPerContainer(t *tes
 	assert.Equal("Discord webhook webhook-1", webhookLabel)
 
 	var rawFormat, body, metadata string
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT mr.raw_format, mb.body_text, m.metadata
 		FROM messages m JOIN message_raw mr ON mr.message_id = m.id
 		JOIN message_bodies mb ON mb.message_id = m.id
@@ -255,17 +473,568 @@ func TestImporterPinsBackfillPagesBackwardThenCollectsForwardPerContainer(t *tes
 	assert.Contains(metadata, `"referenced_message_id":"101"`)
 
 	var mentionCount, attachmentCount, conversationCount int
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT COUNT(*) FROM message_recipients mr JOIN messages m ON m.id = mr.message_id
 		WHERE m.source_id = ? AND m.source_message_id = '105' AND mr.recipient_type = 'mention'`), source.ID).Scan(&mentionCount))
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT COUNT(*) FROM attachments a JOIN messages m ON m.id = a.message_id
 		WHERE m.source_id = ? AND m.source_message_id = '105'`), source.ID).Scan(&attachmentCount))
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT message_count FROM conversations WHERE source_id = ? AND source_conversation_id = '300'`), source.ID).Scan(&conversationCount))
 	assert.Equal(1, mentionCount)
 	assert.Equal(1, attachmentCount)
 	assert.Equal(7, conversationCount)
+}
+
+func TestImporterUsesContainerParticipantCountForMediaPolicy(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	channel := importerTestChannel("300", "general")
+	channel.MemberCount = 20
+	api := newImporterFakeAPI(channel)
+	message := importerTestMessage("101", "300", "attachment")
+	message.Attachments = []Attachment{{ID: "401", Filename: "private.bin", Size: 5}}
+	api.messages["300"] = []Message{message}
+
+	summary, err := newTestImporter(st, api).Import(t.Context(), ImportOptions{
+		GuildID: "200", AttachmentsDir: t.TempDir(),
+		MediaPolicy: attachmentpolicy.Policy{MaxParticipants: 8},
+	})
+	require.NoError(err)
+	assert.Equal(int64(1), summary.MediaSkipped)
+	assert.Zero(summary.MediaPending)
+	var state, reason string
+	require.NoError(st.DB().QueryRowContext(t.Context(), `
+		SELECT attachment_state, attachment_skip_reason FROM attachments
+	`).Scan(&state, &reason))
+	assert.Equal(string(attachmentpolicy.StateSkipped), state)
+	assert.Equal(string(attachmentpolicy.SkipParticipantThreshold), reason)
+
+	source, err := st.GetSourceByIdentifier(t.Context(), "200")
+	require.NoError(err)
+	retryable, err := st.ListDiscordRetryableAttachmentMessages(t.Context(), source.ID, attachmentpolicy.Policy{MaxParticipants: 8})
+	require.NoError(err)
+	assert.Empty(retryable, "the archived catalog count must keep the unchanged exclusion out of backfill")
+	messageID := messageIDBySource(t, st, source.ID, "101")
+	contentHash := strings.Repeat("ab", 32)
+	require.NoError(st.ReplaceMessageDiscordAttachments(messageID, []store.AttachmentRef{{
+		StoragePath: contentHash[:2] + "/" + contentHash, ContentHash: contentHash,
+		SourceAttachmentID: "discord:401", State: attachmentpolicy.StateStored,
+	}}))
+	candidates, err := st.ListAttachmentPolicyCandidates(t.Context())
+	require.NoError(err)
+	require.Len(candidates, 1)
+	assert.Equal(20, candidates[0].ParticipantCount, "purge sees catalog membership")
+	conversation, err := st.AttachmentConversation(messageID)
+	require.NoError(err)
+	assert.Equal(20, conversation.ParticipantCount, "catalog membership survives stat recomputation")
+	metadata, err := st.ConversationMetadataBatch(source.ID, []string{"300"})
+	require.NoError(err)
+	assert.JSONEq(
+		`{"guild_id":"200","discord_channel_type":0,"member_count":20,"container_member_count":20}`,
+		metadata["300"].String,
+		"the container's own count is archived beside the resolved one so a later run can reconcile it",
+	)
+}
+
+func TestImporterArchivesGuildParticipantFloorWithoutMedia(t *testing.T) {
+	for _, unknown := range []bool{false, true} {
+		t.Run(strconv.FormatBool(unknown), func(t *testing.T) {
+			assertions, requirements := assert.New(t), require.New(t)
+			st := testutil.NewTestStore(t)
+			api := newImporterFakeAPI(importerTestChannel("300", "general"))
+			api.guildMembers = 12
+			if unknown {
+				api.guildCountErr = ErrGuildMembershipUnknown
+			}
+			api.messages["300"] = []Message{importerTestMessage("101", "300", "hello")}
+			imp := newTestImporter(st, api)
+			opts := ImportOptions{GuildID: "200", MediaPolicy: attachmentpolicy.Policy{MaxParticipants: 8}}
+			summary, err := imp.Import(t.Context(), opts)
+			requirements.NoError(err)
+			assertions.EqualValues(1, summary.MessagesAdded, "membership lookup must not prevent text archiving")
+			assertions.Equal(1, api.guildCountRequests())
+			var messageID int64
+			requirements.NoError(st.DB().QueryRowContext(t.Context(), `SELECT id FROM messages LIMIT 1`).Scan(&messageID))
+			membership, err := st.AttachmentConversationMembershipContext(t.Context(), messageID)
+			requirements.NoError(err)
+			assertions.Equal(!unknown, membership.RosterArchived)
+			if !unknown {
+				assertions.Equal(12, membership.Conversation.ParticipantCount)
+			}
+			api.guildCountErr = nil
+			api.guildMembers = 3
+			_, err = imp.Import(t.Context(), opts)
+			requirements.NoError(err)
+			membership, err = st.AttachmentConversationMembershipContext(t.Context(), messageID)
+			requirements.NoError(err)
+			assertions.True(membership.RosterArchived)
+			assertions.Equal(3, membership.Conversation.ParticipantCount)
+		})
+	}
+}
+
+func TestImporterUsesGuildMemberCountForOrdinaryChannelMediaPolicy(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	// Discord reports member_count for threads only, so an ordinary guild
+	// channel arrives with no membership of its own.
+	api := newImporterFakeAPI(importerTestChannel("300", "general"), importerTestChannel("400", "random"))
+	api.guildMembers = 12
+	message := importerTestMessage("101", "300", "attachment")
+	message.Attachments = []Attachment{{ID: "401", Filename: "private.bin", Size: 5}}
+	api.messages["300"] = []Message{message}
+
+	summary, err := newTestImporter(st, api).Import(t.Context(), ImportOptions{
+		GuildID: "200", AttachmentsDir: t.TempDir(),
+		MediaPolicy: attachmentpolicy.Policy{MaxParticipants: 8},
+	})
+	require.NoError(err)
+	assert.Equal(int64(1), summary.MediaSkipped)
+	assert.Zero(summary.MediaPending)
+	assert.Empty(summary.CatalogIssues)
+	assert.Equal(1, api.guildCountRequests(), "guild membership is fetched once per sync, not per container")
+	var state, reason string
+	require.NoError(st.DB().QueryRowContext(t.Context(), `
+		SELECT attachment_state, attachment_skip_reason FROM attachments
+	`).Scan(&state, &reason))
+	assert.Equal(string(attachmentpolicy.StateSkipped), state)
+	assert.Equal(string(attachmentpolicy.SkipParticipantThreshold), reason)
+}
+
+func TestImporterAdmitsMediaWhenGuildMemberCountIsUnderTheLimit(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	api := newImporterFakeAPI(importerTestChannel("300", "general"))
+	api.guildMembers = 3
+	message := importerTestMessage("101", "300", "attachment")
+	message.Attachments = []Attachment{{ID: "401", Filename: "private.bin", Size: 5}}
+	api.messages["300"] = []Message{message}
+
+	summary, err := newTestImporter(st, api).Import(t.Context(), ImportOptions{
+		GuildID: "200", AttachmentsDir: t.TempDir(),
+		MediaPolicy: attachmentpolicy.Policy{MaxParticipants: 8},
+	})
+	require.NoError(err)
+	assert.Zero(summary.MediaSkipped)
+	var state, reason string
+	require.NoError(st.DB().QueryRowContext(t.Context(), `
+		SELECT attachment_state, attachment_skip_reason FROM attachments
+	`).Scan(&state, &reason))
+	// The download itself cannot succeed against a fixture URL; reaching it at
+	// all proves policy admitted the attachment.
+	assert.Equal(string(attachmentpolicy.StateFailed), state)
+	assert.Equal(string(attachmentpolicy.SkipFetchFailure), reason)
+}
+
+func TestImporterFailsClosedWhenGuildMemberCountIsUnreadable(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	api := newImporterFakeAPI(importerTestChannel("300", "general"))
+	api.guildCountErr = &APIError{
+		Operation: "guild member counts", StatusCode: http.StatusForbidden, Code: 50001,
+	}
+	message := importerTestMessage("101", "300", "attachment")
+	message.Attachments = []Attachment{{ID: "401", Filename: "private.bin", Size: 5}}
+	api.messages["300"] = []Message{message}
+
+	summary, err := newTestImporter(st, api).Import(t.Context(), ImportOptions{
+		GuildID: "200", AttachmentsDir: t.TempDir(),
+		MediaPolicy: attachmentpolicy.Policy{MaxParticipants: 8},
+	})
+	require.NoError(err, "unreadable membership restricts media, it does not fail the guild import")
+	assert.Equal(int64(1), summary.MediaSkipped)
+	var state, reason string
+	require.NoError(st.DB().QueryRowContext(t.Context(), `
+		SELECT attachment_state, attachment_skip_reason FROM attachments
+	`).Scan(&state, &reason))
+	assert.Equal(string(attachmentpolicy.StateSkipped), state)
+	assert.Equal(string(attachmentpolicy.SkipParticipantThreshold), reason)
+	require.Len(summary.CatalogIssues, 1)
+	issue := summary.CatalogIssues[0]
+	assert.Equal(CatalogScopeGuildMembers, issue.Scope)
+	assert.Equal(CatalogIssueForbidden, issue.Kind)
+	assert.Equal("200", issue.GuildID)
+	assert.False(issue.Fatal)
+}
+
+func TestImporterSkipsGuildMemberCountWithoutParticipantLimit(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	settings := conversationpolicy.RecommendedSettings()
+	settings.MaxParticipants["discord"] = 0
+	_, err := st.ConfigureConversationPolicy(t.Context(), settings, time.Now())
+	require.NoError(err)
+	api := newImporterFakeAPI(importerTestChannel("300", "general"))
+	api.guildCountErr = errors.New("guild membership must not be requested")
+	message := importerTestMessage("101", "300", "attachment")
+	message.Attachments = []Attachment{{ID: "401", Filename: "private.bin", Size: 5}}
+	api.messages["300"] = []Message{message}
+
+	summary, err := newTestImporter(st, api).Import(t.Context(), ImportOptions{
+		GuildID: "200", AttachmentsDir: t.TempDir(),
+	})
+	require.NoError(err)
+	assert.Zero(api.guildCountRequests(), "no participant limit needs no membership lookup")
+	assert.Empty(summary.CatalogIssues)
+}
+
+func TestImporterArchivesGuildParticipantFloorForOrdinaryChannels(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	api := newImporterFakeAPI(importerTestChannel("300", "general"))
+	api.guildMembers = 12
+	message := importerTestMessage("101", "300", "attachment")
+	message.Attachments = []Attachment{{ID: "401", Filename: "private.bin", Size: 5}}
+	api.messages["300"] = []Message{message}
+	policy := attachmentpolicy.Policy{MaxParticipants: 8}
+
+	summary, err := newTestImporter(st, api).Import(t.Context(), ImportOptions{
+		GuildID: "200", AttachmentsDir: t.TempDir(), MediaPolicy: policy,
+	})
+	require.NoError(err)
+	assert.Equal(int64(1), summary.MediaSkipped)
+
+	source, err := st.GetSourceByIdentifier(t.Context(), "200")
+	require.NoError(err)
+	metadata, err := st.ConversationMetadataBatch(source.ID, []string{"300"})
+	require.NoError(err)
+	assert.JSONEq(
+		`{"guild_id":"200","discord_channel_type":0,"member_count":12}`, metadata["300"].String,
+		"the membership sync evaluated must outlive the run that read it",
+	)
+	retryable, err := st.ListDiscordRetryableAttachmentMessages(t.Context(), source.ID, policy)
+	require.NoError(err)
+	assert.Empty(retryable, "backfill selection must not re-admit what the guild floor excluded")
+
+	messageID := messageIDBySource(t, st, source.ID, "101")
+	contentHash := strings.Repeat("cd", 32)
+	require.NoError(st.ReplaceMessageDiscordAttachments(messageID, []store.AttachmentRef{{
+		StoragePath: contentHash[:2] + "/" + contentHash, ContentHash: contentHash,
+		SourceAttachmentID: "discord:401", State: attachmentpolicy.StateStored,
+	}}))
+	candidates, err := st.ListAttachmentPolicyCandidates(t.Context())
+	require.NoError(err)
+	require.Len(candidates, 1)
+	assert.Equal(12, candidates[0].ParticipantCount, "purge sees the guild floor")
+}
+
+func TestImporterArchivesGuildParticipantFloorWhenMediaIsAdmitted(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	api := newImporterFakeAPI(importerTestChannel("300", "general"))
+	api.guildMembers = 3
+	message := importerTestMessage("101", "300", "attachment")
+	message.Attachments = []Attachment{{ID: "401", Filename: "private.bin", Size: 5}}
+	api.messages["300"] = []Message{message}
+
+	summary, err := newTestImporter(st, api).Import(t.Context(), ImportOptions{
+		GuildID: "200", AttachmentsDir: t.TempDir(),
+		MediaPolicy: attachmentpolicy.Policy{MaxParticipants: 8},
+	})
+	require.NoError(err)
+	assert.Zero(summary.MediaSkipped)
+	source, err := st.GetSourceByIdentifier(t.Context(), "200")
+	require.NoError(err)
+	metadata, err := st.ConversationMetadataBatch(source.ID, []string{"300"})
+	require.NoError(err)
+	assert.JSONEq(
+		`{"guild_id":"200","discord_channel_type":0,"member_count":3}`, metadata["300"].String,
+		"an admitting floor is archived too, so a later purge weighs the same membership",
+	)
+}
+
+func TestImporterMarksMembershipUnknownWhenGuildMembershipIsUnreadable(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	api := newImporterFakeAPI(importerTestChannel("300", "general"))
+	api.guildMembers = 12
+	message := importerTestMessage("101", "300", "attachment")
+	message.Attachments = []Attachment{{ID: "401", Filename: "private.bin", Size: 5}}
+	api.messages["300"] = []Message{message}
+	opts := ImportOptions{
+		GuildID: "200", AttachmentsDir: t.TempDir(),
+		MediaPolicy: attachmentpolicy.Policy{MaxParticipants: 8},
+	}
+	importer := newTestImporter(st, api)
+
+	_, err := importer.Import(t.Context(), opts)
+	require.NoError(err)
+	api.guildCountErr = &APIError{
+		Operation: "guild member counts", StatusCode: http.StatusForbidden, Code: 50001,
+	}
+	summary, err := importer.Import(t.Context(), opts)
+	require.NoError(err)
+	require.Len(summary.CatalogIssues, 1)
+
+	source, err := st.GetSourceByIdentifier(t.Context(), "200")
+	require.NoError(err)
+	metadata, err := st.ConversationMetadataBatch(source.ID, []string{"300"})
+	require.NoError(err)
+	assert.JSONEq(
+		`{"guild_id":"200","discord_channel_type":0,"member_count":12,"member_count_unknown":true}`,
+		metadata["300"].String,
+		"an unreadable count keeps the membership an earlier run established for reference, "+
+			"but archives that the roster is unresolved",
+	)
+	messageID := messageIDBySource(t, st, source.ID, "101")
+	contentHash := strings.Repeat("cd", 32)
+	require.NoError(st.ReplaceMessageDiscordAttachments(messageID, []store.AttachmentRef{{
+		StoragePath: contentHash[:2] + "/" + contentHash, ContentHash: contentHash,
+		SourceAttachmentID: "discord:401", State: attachmentpolicy.StateStored,
+	}}))
+	candidates, err := st.ListAttachmentPolicyCandidates(t.Context())
+	require.NoError(err)
+	require.Len(candidates, 1)
+	assert.True(candidates[0].RosterUnresolved,
+		"purge must see the unresolved roster rather than trust the stale count")
+
+	// A readable count resolves the roster again and replaces the stale floor.
+	api.guildCountErr = nil
+	api.guildMembers = 5
+	_, err = importer.Import(t.Context(), opts)
+	require.NoError(err)
+	metadata, err = st.ConversationMetadataBatch(source.ID, []string{"300"})
+	require.NoError(err)
+	assert.JSONEq(
+		`{"guild_id":"200","discord_channel_type":0,"member_count":5}`, metadata["300"].String,
+		"a successful lookup clears the marker and lowers the archived floor",
+	)
+	candidates, err = st.ListAttachmentPolicyCandidates(t.Context())
+	require.NoError(err)
+	require.Len(candidates, 1)
+	assert.False(candidates[0].RosterUnresolved)
+	assert.Equal(5, candidates[0].ParticipantCount)
+}
+
+// TestImporterArchiveGuildMembershipCoversEveryConversation pins the helper
+// sync and the media backfill share: the guild floor is guild-wide, so a
+// lookup outcome lands on every conversation of the source — including ones
+// this run did not catalog. An unreadable lookup marks each roster unresolved
+// and keeps the counts for reference; a readable one reconciles each floor
+// against the container's own archived count and clears the marker.
+func TestImporterArchiveGuildMembershipCoversEveryConversation(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	source, err := st.GetOrCreateSource("discord", "200")
+	require.NoError(err)
+	archive := func(containerID, metadata string) int64 {
+		conversationID, err := st.EnsureConversationWithType(source.ID, containerID, discordConversationType, containerID)
+		require.NoError(err)
+		require.NoError(st.SetConversationMetadata(conversationID, sql.NullString{String: metadata, Valid: true}))
+		return conversationID
+	}
+	channelID := archive("300", `{"guild_id":"200","discord_channel_type":0,"member_count":40}`)
+	threadID := archive("301", `{"guild_id":"200","discord_channel_type":11,"member_count":40,"container_member_count":20}`)
+	metadataOf := func(conversationID int64) string {
+		metadata, err := st.GetConversationMetadata(conversationID)
+		require.NoError(err)
+		return metadata.String
+	}
+	importer := newTestImporter(st, newImporterFakeAPI())
+
+	require.NoError(importer.ArchiveGuildMembership(t.Context(), source.ID, 9, errors.New("members unavailable")))
+	assert.JSONEq(`{"guild_id":"200","discord_channel_type":0,"member_count":40,"member_count_unknown":true}`,
+		metadataOf(channelID))
+	assert.JSONEq(`{"guild_id":"200","discord_channel_type":11,"member_count":40,"container_member_count":20,`+
+		`"member_count_unknown":true}`, metadataOf(threadID))
+
+	require.NoError(importer.ArchiveGuildMembership(t.Context(), source.ID, 5, nil))
+	assert.JSONEq(`{"guild_id":"200","discord_channel_type":0,"member_count":5}`, metadataOf(channelID))
+	assert.JSONEq(`{"guild_id":"200","discord_channel_type":11,"member_count":20,"container_member_count":20}`,
+		metadataOf(threadID), "the container's own count outlives a floor that no longer exceeds it")
+
+	// Without a participant limit no lookup is made, and nothing is rewritten.
+	require.NoError(importer.ArchiveGuildMembership(t.Context(), source.ID, 0, nil))
+	assert.JSONEq(`{"guild_id":"200","discord_channel_type":0,"member_count":5}`, metadataOf(channelID))
+}
+
+func TestImporterArchivesGuildParticipantFloorForPreservedContainerMetadata(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	source, err := st.GetOrCreateSource("discord", "200")
+	require.NoError(err)
+	conversationID, err := st.EnsureConversationWithType(
+		source.ID, "300", discordConversationType, "Archived thread",
+	)
+	require.NoError(err)
+	archived := `{"guild_id":"200","parent_channel_id":"250","discord_channel_type":11,"thread":{"archived":true}}`
+	require.NoError(st.SetConversationMetadata(conversationID, sql.NullString{String: archived, Valid: true}))
+	now := time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC)
+	highWater := importerTestSnowflake(t, now.Add(-time.Hour), 1)
+	baseline := NewSyncState()
+	baseline.Containers["300"] = ContainerState{
+		HighWater: highWater, BackfillUpper: highWater, BackfillBefore: "1", BackfillComplete: true,
+	}
+	blob, err := baseline.Marshal()
+	require.NoError(err)
+	runID, err := st.StartSync(source.ID, "discord")
+	require.NoError(err)
+	require.NoError(st.CompleteSync(runID, blob))
+	api := newImporterFakeAPI()
+	api.guildMembers = 12
+
+	importer := newTestImporter(st, api)
+	importer.now = func() time.Time { return now }
+	_, err = importer.Import(t.Context(), ImportOptions{
+		GuildID: "200", AttachmentsDir: t.TempDir(),
+		MediaPolicy: attachmentpolicy.Policy{MaxParticipants: 8},
+	})
+	require.NoError(err)
+	metadata, err := st.GetConversationMetadata(conversationID)
+	require.NoError(err)
+	assert.JSONEq(
+		`{"guild_id":"200","parent_channel_id":"250","discord_channel_type":11,`+
+			`"thread":{"archived":true},"member_count":12}`, metadata.String,
+		"a container whose media the floor governs records it without losing archived keys",
+	)
+}
+
+// TestImporterReconcilesPreservedContainerFloorWhenGuildShrinks pins the
+// preserved-container half of the floor contract: a container this run does
+// not re-catalog still evaluates media against the guild membership Discord
+// answers with today, so a guild that shrank below the limit relaxes its
+// exclusions instead of keeping a count nobody can lower. A container-specific
+// count the catalog once reported outlives the floor that used to exceed it.
+func TestImporterReconcilesPreservedContainerFloorWhenGuildShrinks(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	source, err := st.GetOrCreateSource("discord", "200")
+	require.NoError(err)
+	now := time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC)
+	highWater := importerTestSnowflake(t, now.Add(-time.Hour), 1)
+	baseline := NewSyncState()
+	archiveThread := func(containerID, metadata string) int64 {
+		conversationID, err := st.EnsureConversationWithType(
+			source.ID, containerID, discordConversationType, "Archived thread "+containerID,
+		)
+		require.NoError(err)
+		require.NoError(st.SetConversationMetadata(conversationID, sql.NullString{String: metadata, Valid: true}))
+		baseline.Containers[containerID] = ContainerState{
+			HighWater: highWater, BackfillUpper: highWater, BackfillBefore: "1", BackfillComplete: true,
+		}
+		return conversationID
+	}
+	// A floor of 40 was archived while the guild was large; 300 reported no
+	// membership of its own, 301 is a thread the catalog once counted at 20.
+	guildOnlyID := archiveThread("300", `{"guild_id":"200","parent_channel_id":"250",`+
+		`"discord_channel_type":11,"thread":{"archived":true},"member_count":40}`)
+	threadOwnID := archiveThread("301", `{"guild_id":"200","parent_channel_id":"250",`+
+		`"discord_channel_type":11,"thread":{"archived":true},"member_count":40,"container_member_count":20}`)
+	blob, err := baseline.Marshal()
+	require.NoError(err)
+	runID, err := st.StartSync(source.ID, "discord")
+	require.NoError(err)
+	require.NoError(st.CompleteSync(runID, blob))
+	skippedMessage := func(conversationID int64, sourceMessageID, attachmentID string) int64 {
+		messageID, err := st.UpsertMessage(&store.Message{
+			SourceID: source.ID, ConversationID: conversationID,
+			SourceMessageID: sourceMessageID, MessageType: "discord",
+		})
+		require.NoError(err)
+		require.NoError(st.ReplaceMessageDiscordAttachments(messageID, []store.AttachmentRef{{
+			SourceAttachmentID: "discord:" + attachmentID, Size: 5,
+			State: attachmentpolicy.StateSkipped, SkipReason: attachmentpolicy.SkipParticipantThreshold,
+		}}))
+		return messageID
+	}
+	guildOnlyMessageID := skippedMessage(guildOnlyID, "101", "401")
+	skippedMessage(threadOwnID, "102", "402")
+	policy := attachmentpolicy.Policy{MaxParticipants: 8}
+	api := newImporterFakeAPI()
+	api.guildMembers = 5
+	// New media in each container is weighed live against the same membership
+	// the reconciled metadata records.
+	freshMessage := func(containerID, attachmentID string, sequence uint64) Message {
+		message := importerTestMessage(importerTestSnowflake(t, now, sequence), containerID, "attachment")
+		message.Attachments = []Attachment{{ID: attachmentID, Filename: "private.bin", Size: 5}}
+		return message
+	}
+	api.messages["300"] = []Message{freshMessage("300", "403", 2)}
+	api.messages["301"] = []Message{freshMessage("301", "404", 3)}
+
+	importer := newTestImporter(st, api)
+	importer.now = func() time.Time { return now }
+	summary, err := importer.Import(t.Context(), ImportOptions{
+		GuildID: "200", AttachmentsDir: t.TempDir(), MediaPolicy: policy,
+	})
+	require.NoError(err)
+	assert.Equal(int64(1), summary.MediaSkipped, "only the thread's own count still exceeds the limit")
+	attachmentOutcome := func(sourceAttachmentID string) (string, string) {
+		var state, reason sql.NullString
+		require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
+			SELECT attachment_state, attachment_skip_reason FROM attachments WHERE source_attachment_id = ?
+		`), sourceAttachmentID).Scan(&state, &reason))
+		return state.String, reason.String
+	}
+	state, reason := attachmentOutcome("discord:403")
+	assert.Equal(string(attachmentpolicy.StateFailed), state, "the shrunken guild admits new media")
+	assert.Equal(string(attachmentpolicy.SkipFetchFailure), reason)
+	state, reason = attachmentOutcome("discord:404")
+	assert.Equal(string(attachmentpolicy.StateSkipped), state)
+	assert.Equal(string(attachmentpolicy.SkipParticipantThreshold), reason,
+		"a preserved container's own archived count governs its live media policy")
+
+	metadata, err := st.GetConversationMetadata(guildOnlyID)
+	require.NoError(err)
+	assert.JSONEq(
+		`{"guild_id":"200","parent_channel_id":"250","discord_channel_type":11,`+
+			`"thread":{"archived":true},"member_count":5}`, metadata.String,
+		"a shrinking guild lowers the archived floor of a preserved container",
+	)
+	metadata, err = st.GetConversationMetadata(threadOwnID)
+	require.NoError(err)
+	assert.JSONEq(
+		`{"guild_id":"200","parent_channel_id":"250","discord_channel_type":11,`+
+			`"thread":{"archived":true},"member_count":20,"container_member_count":20}`, metadata.String,
+		"the container's own membership outlives a floor that no longer exceeds it",
+	)
+	retryable, err := st.ListDiscordRetryableAttachmentMessages(t.Context(), source.ID, policy)
+	require.NoError(err)
+	retryableIDs := make([]int64, 0, len(retryable))
+	for _, item := range retryable {
+		retryableIDs = append(retryableIDs, item.MessageID)
+		assert.Equal("300", item.ChatID, "only the container the guild floor alone governed becomes retryable")
+		assert.Equal(5, item.ParticipantCount)
+	}
+	assert.Contains(retryableIDs, guildOnlyMessageID,
+		"the exclusion the earlier floor produced is retryable once the guild shrinks")
+}
+
+func TestImporterUsesObservedParticipantCountForMediaPolicy(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	api := newImporterFakeAPI(importerTestChannel("300", "general"))
+	message := importerTestMessage("101", "300", "attachment")
+	message.Mentions = []User{{ID: "mentioned", Username: "Mentioned User"}}
+	message.Attachments = []Attachment{{ID: "401", Filename: "private.bin", Size: 5}}
+	api.messages["300"] = []Message{message}
+
+	summary, err := newTestImporter(st, api).Import(t.Context(), ImportOptions{
+		GuildID: "200", AttachmentsDir: t.TempDir(),
+		MediaPolicy: attachmentpolicy.Policy{MaxParticipants: 1},
+	})
+	require.NoError(err)
+	assert.Equal(int64(1), summary.MediaSkipped)
+	assert.Zero(summary.MediaPending)
+	var state, reason string
+	require.NoError(st.DB().QueryRowContext(t.Context(), `
+		SELECT attachment_state, attachment_skip_reason FROM attachments
+	`).Scan(&state, &reason))
+	assert.Equal(string(attachmentpolicy.StateSkipped), state)
+	assert.Equal(string(attachmentpolicy.SkipParticipantThreshold), reason)
 }
 
 func TestImporterResumesFromNewestCheckpointMergedOverSuccessfulBaseline(t *testing.T) {
@@ -405,7 +1174,7 @@ func TestImporterInitialStateResumesOnlyCompatibleRunShape(t *testing.T) {
 			require.NoError(st.UpdateSyncCheckpoint(failedID, &store.Checkpoint{PageToken: checkpointBlob}))
 			require.NoError(st.FailSync(failedID, "interrupted"))
 
-			state, hadBaseline, err := newTestImporter(st, newImporterFakeAPI()).initialState(
+			state, hadBaseline, err := newTestImporter(st, newImporterFakeAPI()).initialState(t.Context(),
 				source.ID, tt.requestedFull, tt.requestedLower,
 			)
 			require.NoError(err)
@@ -436,7 +1205,7 @@ func TestImporterFailureCheckpointsDurablePagesAndResumeDoesNotReplayThem(t *tes
 
 	_, err := newTestImporter(st, api).Import(t.Context(), ImportOptions{GuildID: "200", AttachmentsDir: t.TempDir()})
 	require.Error(err)
-	source, err := st.GetSourceByIdentifier("200")
+	source, err := st.GetSourceByIdentifier(t.Context(), "200")
 	require.NoError(err)
 	failed, err := st.GetLatestCheckpointedSync(source.ID)
 	require.NoError(err)
@@ -456,14 +1225,105 @@ func TestImporterFailureCheckpointsDurablePagesAndResumeDoesNotReplayThem(t *tes
 	}
 
 	var count int
-	require.NoError(st.DB().QueryRow(st.Rebind(`SELECT COUNT(*) FROM messages WHERE source_id = ?`), source.ID).Scan(&count))
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`SELECT COUNT(*) FROM messages WHERE source_id = ?`), source.ID).Scan(&count))
 	assert.Equal(5, count, "replayed or resumed pages remain idempotent")
 	var replyTo string
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT parent.source_message_id
 		FROM messages child JOIN messages parent ON parent.id = child.reply_to_message_id
 		WHERE child.source_id = ? AND child.source_message_id = '105'`), source.ID).Scan(&replyTo))
 	assert.Equal("101", replyTo, "deferred reply survives a crash between child and parent pages")
+}
+
+// failMessageInsert makes the database reject inserting one Discord message,
+// so a page fails partway through its writes. The returned func removes it.
+func failMessageInsert(t *testing.T, st *store.Store, sourceMessageID string) func() {
+	t.Helper()
+	db := st.DB()
+	statements := []string{`CREATE TRIGGER fail_message_insert BEFORE INSERT ON messages
+		WHEN NEW.source_message_id = '` + sourceMessageID + `'
+		BEGIN SELECT RAISE(ABORT, 'synthetic message insert failure'); END`}
+	drop := []string{`DROP TRIGGER fail_message_insert`}
+	if st.IsPostgreSQL() {
+		statements = []string{
+			`CREATE FUNCTION fail_message_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				IF NEW.source_message_id = '` + sourceMessageID + `' THEN
+					RAISE EXCEPTION 'synthetic message insert failure';
+				END IF;
+				RETURN NEW;
+			END $$`,
+			`CREATE TRIGGER fail_message_insert BEFORE INSERT ON messages
+			FOR EACH ROW EXECUTE FUNCTION fail_message_insert()`,
+		}
+		drop = []string{`DROP TRIGGER fail_message_insert ON messages`, `DROP FUNCTION fail_message_insert()`}
+	}
+	for _, statement := range statements {
+		_, err := db.ExecContext(t.Context(), statement)
+		require.NoError(t, err)
+	}
+	return func() {
+		for _, statement := range drop {
+			_, err := db.ExecContext(t.Context(), statement)
+			require.NoError(t, err)
+		}
+	}
+}
+
+func TestImporterPageFailureWritesNoneOfThePageAndResumes(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	api := newImporterFakeAPI(importerTestChannel("300", "general"))
+	for id := 101; id <= 105; id++ {
+		api.messages["300"] = append(api.messages["300"], importerTestMessage(strconv.Itoa(id), "300", "message"))
+	}
+	// Pages run newest first: [105 104], [103 102], [101]. Message 103 is
+	// written before 102 fails, and carries every per-message write.
+	api.messages["300"][2].Attachments = []Attachment{{ID: "401", Filename: "page.bin", Size: 1}}
+	api.messages["300"][2].MessageReference = &MessageReference{MessageID: "101", ChannelID: "300"}
+	api.messages["300"][2].EditedTimestamp = &api.messages["300"][2].Timestamp
+	api.messages["300"][4].MessageReference = &MessageReference{MessageID: "101", ChannelID: "300"}
+	restore := failMessageInsert(t, st, "102")
+
+	_, err := newTestImporter(st, api).Import(t.Context(), ImportOptions{GuildID: "200"})
+	require.ErrorContains(err, "persist Discord message 102")
+	source, err := st.GetSourceByIdentifier(t.Context(), "200")
+	require.NoError(err)
+	failed, err := st.GetLatestCheckpointedSync(source.ID)
+	require.NoError(err)
+	checkpoint, err := LoadSyncState(failed.CursorBefore.String)
+	require.NoError(err)
+	assert.Equal("104", checkpoint.Containers["300"].BackfillBefore)
+	assert.Equal(int64(2), failed.MessagesProcessed)
+
+	countRows := func(query string) int {
+		t.Helper()
+		var count int
+		require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(query), source.ID).Scan(&count))
+		return count
+	}
+	assert.Equal(2, countRows(`SELECT COUNT(*) FROM messages WHERE source_id = ?`))
+	assert.Zero(countRows(`SELECT COUNT(*) FROM messages WHERE source_id = ? AND source_message_id = '103'`))
+	assert.Zero(countRows(`SELECT COUNT(*) FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.source_id = ?`))
+	assert.Zero(countRows(`SELECT COUNT(*) FROM conversation_participants cp
+		JOIN conversations c ON c.id = cp.conversation_id
+		JOIN participant_identifiers pi ON pi.participant_id = cp.participant_id
+		WHERE c.source_id = ? AND pi.identifier_value = 'user-103'`))
+
+	restore()
+	summary, err := newTestImporter(st, api).Import(t.Context(), ImportOptions{GuildID: "200"})
+	require.NoError(err)
+	assert.Equal(int64(3), summary.MessagesAdded)
+	assert.Equal(int64(1), summary.MediaPending)
+	assert.Equal(5, countRows(`SELECT COUNT(*) FROM messages WHERE source_id = ?`))
+	assert.Equal(1, countRows(`SELECT COUNT(*) FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.source_id = ?`))
+	assert.Equal(1, countRows(`SELECT COUNT(*) FROM messages WHERE source_id = ? AND source_message_id = '103' AND is_edited`))
+	assert.Equal(5, countRows(`SELECT COUNT(*) FROM conversation_participants cp
+		JOIN conversations c ON c.id = cp.conversation_id WHERE c.source_id = ?`))
+	assert.Equal(2, countRows(`SELECT COUNT(*) FROM messages child
+		JOIN messages parent ON parent.id = child.reply_to_message_id
+		WHERE child.source_id = ? AND parent.source_message_id = '101'`))
 }
 
 func TestImporterRepeatedIDsRefreshContentRawMetadataRecipientsAndAttachments(t *testing.T) {
@@ -494,22 +1354,22 @@ func TestImporterRepeatedIDsRefreshContentRawMetadataRecipientsAndAttachments(t 
 	require.NoError(err)
 	assert.Equal(int64(0), secondSummary.MessagesAdded)
 	assert.Equal(int64(1), secondSummary.MessagesUpdated)
-	source, err := st.GetSourceByIdentifier("200")
+	source, err := st.GetSourceByIdentifier(t.Context(), "200")
 	require.NoError(err)
 
 	var count, editedFlag, oldMention, newMention, oldAttachment, newAttachment int
 	var body, metadata string
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT COUNT(*), MAX(CASE WHEN is_edited THEN 1 ELSE 0 END)
 		FROM messages WHERE source_id = ? AND source_message_id = '101'`), source.ID).Scan(&count, &editedFlag))
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT mb.body_text, m.metadata FROM messages m JOIN message_bodies mb ON mb.message_id = m.id
 		WHERE m.source_id = ? AND m.source_message_id = '101'`), source.ID).Scan(&body, &metadata))
 	for _, check := range []struct {
 		participant string
 		count       *int
 	}{{"old-mention", &oldMention}, {"new-mention", &newMention}} {
-		require.NoError(st.DB().QueryRow(st.Rebind(`
+		require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 			SELECT COUNT(*) FROM message_recipients mr
 			JOIN messages m ON m.id = mr.message_id
 			JOIN participant_identifiers pi ON pi.participant_id = mr.participant_id
@@ -520,7 +1380,7 @@ func TestImporterRepeatedIDsRefreshContentRawMetadataRecipientsAndAttachments(t 
 		attachment string
 		count      *int
 	}{{"discord:old-attachment", &oldAttachment}, {"discord:new-attachment", &newAttachment}} {
-		require.NoError(st.DB().QueryRow(st.Rebind(`
+		require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 			SELECT COUNT(*) FROM attachments a JOIN messages m ON m.id = a.message_id
 			WHERE m.source_id = ? AND m.source_message_id = '101' AND a.source_attachment_id = ?`), source.ID, check.attachment).Scan(check.count))
 	}
@@ -595,7 +1455,7 @@ func TestImporterRepeatedPayloadRefreshesMetadataAndCountsOnlyNewAttachments(t *
 func messageIDBySource(t *testing.T, st *store.Store, sourceID int64, sourceMessageID string) int64 {
 	t.Helper()
 	var messageID int64
-	require.NoError(t, st.DB().QueryRow(st.Rebind(`
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT id FROM messages WHERE source_id = ? AND source_message_id = ?
 	`), sourceID, sourceMessageID).Scan(&messageID))
 	return messageID
@@ -636,7 +1496,7 @@ func TestImporterAfterUsesExactSnowflakeLowerBoundAndFullStartsFresh(t *testing.
 	require.NotEmpty(queries)
 	assert.Empty(queries[0].After, "full import ignores the completed high-water cursor")
 	var ids []string
-	rows, err := st.DB().Query(st.Rebind(`SELECT source_message_id FROM messages WHERE source_id = ? ORDER BY source_message_id`), source.ID)
+	rows, err := st.DB().QueryContext(t.Context(), st.Rebind(`SELECT source_message_id FROM messages WHERE source_id = ? ORDER BY source_message_id`), source.ID)
 	require.NoError(err)
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
@@ -771,7 +1631,7 @@ func TestImporterStagesCompleteCatalogBeforePublishingArchiveWatermark(t *testin
 
 	_, err := newTestImporter(st, api).Import(t.Context(), ImportOptions{GuildID: "200"})
 	require.ErrorContains(err, "synthetic import failure after catalog discovery")
-	source, err := st.GetSourceByIdentifier("200")
+	source, err := st.GetSourceByIdentifier(t.Context(), "200")
 	require.NoError(err)
 	failed, err := st.GetLatestCheckpointedSync(source.ID)
 	require.NoError(err)
@@ -820,7 +1680,7 @@ func TestImporterKeepsPreviouslyStoredAbsentContainerAndItsMetadata(t *testing.T
 	assert.Equal(highWater, queries[0].After)
 	metadata, err := st.GetConversationMetadata(conversationID)
 	require.NoError(err)
-	assert.JSONEq(wantMetadata, metadata.String)
+	assert.JSONEq(`{"guild_id":"200","parent_channel_id":"250","discord_channel_type":11,"thread":{"archived":true}}`, metadata.String)
 }
 
 func TestImporterSkipsCompletedAbsentThreadOutsideRepairWindow(t *testing.T) {
@@ -905,7 +1765,7 @@ func TestImporterRetriesAbsentThreadAfterTransientProbeFailureAgesPastWindow(t *
 	require.NoError(err)
 	assert.NotEmpty(api.channelQueries("300"), "failed probes remain retryable outside the repair window")
 	var count int
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT COUNT(*) FROM messages WHERE source_id = ? AND source_message_id = ?
 	`), source.ID, newMessageID).Scan(&count))
 	assert.Equal(1, count)
@@ -933,7 +1793,7 @@ func TestImporterRetriesFailedRepairWithOriginalIntervalAfterWindowAdvances(t *t
 	window := 7 * 24 * time.Hour
 	_, err := importer.Import(t.Context(), ImportOptions{GuildID: "200", EditRescanWindow: window})
 	require.NoError(err)
-	source, err := st.GetSourceByIdentifier("200")
+	source, err := st.GetSourceByIdentifier(t.Context(), "200")
 	require.NoError(err)
 
 	changed := importerTestMessage(changedID, "300", "after edit")
@@ -963,7 +1823,7 @@ func TestImporterRetriesFailedRepairWithOriginalIntervalAfterWindowAdvances(t *t
 	_, err = importer.Import(t.Context(), ImportOptions{GuildID: "200", EditRescanWindow: window})
 	require.NoError(err)
 	var body string
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT mb.body_text FROM messages m
 		JOIN message_bodies mb ON mb.message_id = m.id
 		WHERE m.source_id = ? AND m.source_message_id = ?
@@ -1105,7 +1965,7 @@ func TestImporterEmptyContainerKeepsAForwardCursorForFutureMessages(t *testing.T
 
 	_, err = importer.Import(t.Context(), ImportOptions{GuildID: "200"})
 	require.NoError(err)
-	source, err := st.GetSourceByIdentifier("200")
+	source, err := st.GetSourceByIdentifier(t.Context(), "200")
 	require.NoError(err)
 	first, err := st.GetLastSuccessfulSync(source.ID)
 	require.NoError(err)
@@ -1140,7 +2000,7 @@ func TestImporterEmptyContainerKeepsAForwardCursorForFutureMessages(t *testing.T
 		assert.NotEqual("0", after)
 	}
 	var count int
-	require.NoError(st.DB().QueryRow(st.Rebind(`SELECT COUNT(*) FROM messages WHERE source_id = ?`), source.ID).Scan(&count))
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`SELECT COUNT(*) FROM messages WHERE source_id = ?`), source.ID).Scan(&count))
 	assert.Equal(1, count)
 }
 
@@ -1161,7 +2021,7 @@ func TestImporterDisappearingPinnedHeadStillBecomesForwardCursor(t *testing.T) {
 
 	_, err := importer.Import(t.Context(), ImportOptions{GuildID: "200"})
 	require.NoError(err)
-	source, err := st.GetSourceByIdentifier("200")
+	source, err := st.GetSourceByIdentifier(t.Context(), "200")
 	require.NoError(err)
 	run, err := st.GetLastSuccessfulSync(source.ID)
 	require.NoError(err)
@@ -1177,7 +2037,7 @@ func TestImporterDisappearingPinnedHeadStillBecomesForwardCursor(t *testing.T) {
 	require.NotEmpty(api.channelQueries("300"))
 	assert.Equal("500", api.channelQueries("300")[0].After)
 	var count int
-	require.NoError(st.DB().QueryRow(st.Rebind(
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(
 		`SELECT COUNT(*) FROM messages WHERE source_id = ? AND source_message_id = '501'`,
 	), source.ID).Scan(&count))
 	assert.Equal(1, count)
@@ -1203,7 +2063,7 @@ func TestImporterIncrementalRepairUsesPinnedIntervalAndRefreshesMessages(t *test
 	importer.now = func() time.Time { return now }
 	_, err = importer.Import(t.Context(), ImportOptions{GuildID: "200", EditRescanWindow: 7 * 24 * time.Hour})
 	require.NoError(err)
-	source, err := st.GetSourceByIdentifier("200")
+	source, err := st.GetSourceByIdentifier(t.Context(), "200")
 	require.NoError(err)
 	conversationID, err := st.EnsureConversationWithType(source.ID, "300", "channel", "general")
 	require.NoError(err)
@@ -1235,7 +2095,7 @@ func TestImporterIncrementalRepairUsesPinnedIntervalAndRefreshesMessages(t *test
 
 	var body, metadata string
 	var edited bool
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT mb.body_text, m.metadata, m.is_edited
 		FROM messages m JOIN message_bodies mb ON mb.message_id = m.id
 		WHERE m.source_id = ? AND m.source_message_id = ?`), source.ID, changedID).Scan(&body, &metadata, &edited))
@@ -1264,7 +2124,7 @@ func TestImporterRepairClearsTombstoneWhenMessageReappears(t *testing.T) {
 	importer.now = func() time.Time { return now }
 	_, err := importer.Import(t.Context(), ImportOptions{GuildID: "200", EditRescanWindow: 7 * 24 * time.Hour})
 	require.NoError(err)
-	source, err := st.GetSourceByIdentifier("200")
+	source, err := st.GetSourceByIdentifier(t.Context(), "200")
 	require.NoError(err)
 	require.NoError(st.MarkMessageDeleted(source.ID, messageID))
 
@@ -1303,7 +2163,7 @@ func TestImporterAccessFailuresRecordMarkersAndPreserveContainerProgress(t *test
 			importer.now = func() time.Time { return now }
 			_, err := importer.Import(t.Context(), ImportOptions{GuildID: "200", EditRescanWindow: 7 * 24 * time.Hour})
 			require.NoError(err)
-			source, err := st.GetSourceByIdentifier("200")
+			source, err := st.GetSourceByIdentifier(t.Context(), "200")
 			require.NoError(err)
 			before, err := st.GetLastSuccessfulSync(source.ID)
 			require.NoError(err)
@@ -1394,7 +2254,7 @@ func TestImporterFirstSeenDeniedContainerRemainsRetryableWhenCatalogDropsIt(t *t
 
 			_, err := importer.Import(t.Context(), ImportOptions{GuildID: "200"})
 			require.NoError(err)
-			source, err := st.GetSourceByIdentifier("200")
+			source, err := st.GetSourceByIdentifier(t.Context(), "200")
 			require.NoError(err)
 			run, err := st.GetLastSuccessfulSync(source.ID)
 			require.NoError(err)
@@ -1410,7 +2270,7 @@ func TestImporterFirstSeenDeniedContainerRemainsRetryableWhenCatalogDropsIt(t *t
 			require.NoError(err)
 			assert.NotEmpty(api.channelQueries("300"))
 			var count int
-			require.NoError(st.DB().QueryRow(st.Rebind(
+			require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(
 				`SELECT COUNT(*) FROM messages WHERE source_id = ? AND source_message_id = '501'`,
 			), source.ID).Scan(&count))
 			assert.Equal(1, count)
@@ -1437,7 +2297,7 @@ func TestImporterDenialRetainsSafeForwardPageCheckpoint(t *testing.T) {
 	}
 	_, err = importer.Import(t.Context(), ImportOptions{GuildID: "200"})
 	require.NoError(err)
-	source, err := st.GetSourceByIdentifier("200")
+	source, err := st.GetSourceByIdentifier(t.Context(), "200")
 	require.NoError(err)
 	run, err := st.GetLastSuccessfulSync(source.ID)
 	require.NoError(err)
@@ -1458,7 +2318,7 @@ func TestImporterCodeZero404FailsWithoutMissingMarkerOrCursorChange(t *testing.T
 	importer.now = func() time.Time { return now }
 	_, err := importer.Import(t.Context(), ImportOptions{GuildID: "200"})
 	require.NoError(err)
-	source, err := st.GetSourceByIdentifier("200")
+	source, err := st.GetSourceByIdentifier(t.Context(), "200")
 	require.NoError(err)
 	before, err := st.GetLastSuccessfulSync(source.ID)
 	require.NoError(err)
@@ -1522,7 +2382,7 @@ func TestImporterIncompleteRepairNeverMarksDeletions(t *testing.T) {
 			importer.now = func() time.Time { return now }
 			_, err := importer.Import(t.Context(), ImportOptions{GuildID: "200", EditRescanWindow: 7 * 24 * time.Hour})
 			require.NoError(err)
-			source, err := st.GetSourceByIdentifier("200")
+			source, err := st.GetSourceByIdentifier(t.Context(), "200")
 			require.NoError(err)
 
 			api.messages["300"] = []Message{
@@ -1555,7 +2415,7 @@ func TestImporterIncompleteRepairNeverMarksDeletions(t *testing.T) {
 		importer.now = func() time.Time { return now }
 		_, err := importer.Import(t.Context(), ImportOptions{GuildID: "200"})
 		require.NoError(err)
-		source, err := st.GetSourceByIdentifier("200")
+		source, err := st.GetSourceByIdentifier(t.Context(), "200")
 		require.NoError(err)
 		api.messages["300"] = []Message{
 			importerTestMessage(ids[1], "300", ids[1]),
@@ -1600,7 +2460,7 @@ func TestImporterReconcilesSuccessfulContainerWhenAnotherContainerFails(t *testi
 	importer.now = func() time.Time { return now }
 	_, err := importer.Import(t.Context(), ImportOptions{GuildID: "200"})
 	require.NoError(err)
-	source, err := st.GetSourceByIdentifier("200")
+	source, err := st.GetSourceByIdentifier(t.Context(), "200")
 	require.NoError(err)
 	api.messages["300"] = []Message{importerTestMessage(keptInSuccessful, "300", "kept")}
 	api.messages["400"] = []Message{importerTestMessage(keptInFailed, "400", "kept")}
@@ -1634,7 +2494,7 @@ func TestImporterFullRepairRespectsAfterAndUnboundedEmptyRemote(t *testing.T) {
 		importer.now = func() time.Time { return now }
 		_, err := importer.Import(t.Context(), ImportOptions{GuildID: "200"})
 		require.NoError(err)
-		source, err := st.GetSourceByIdentifier("200")
+		source, err := st.GetSourceByIdentifier(t.Context(), "200")
 		require.NoError(err)
 		api.messages["300"] = []Message{importerTestMessage(survivorID, "300", "survivor")}
 		_, err = importer.Import(t.Context(), ImportOptions{GuildID: "200", Full: true, After: now.Add(-7 * 24 * time.Hour)})
@@ -1658,7 +2518,7 @@ func TestImporterFullRepairRespectsAfterAndUnboundedEmptyRemote(t *testing.T) {
 		importer.now = func() time.Time { return now }
 		_, err := importer.Import(t.Context(), ImportOptions{GuildID: "200"})
 		require.NoError(err)
-		source, err := st.GetSourceByIdentifier("200")
+		source, err := st.GetSourceByIdentifier(t.Context(), "200")
 		require.NoError(err)
 		api.messages["300"] = []Message{importerTestMessage(remoteOlderID, "300", "older")}
 		_, err = importer.Import(t.Context(), ImportOptions{GuildID: "200", Full: true})
@@ -1678,7 +2538,7 @@ func TestImporterFullRepairRespectsAfterAndUnboundedEmptyRemote(t *testing.T) {
 		importer.now = func() time.Time { return now }
 		_, err := importer.Import(t.Context(), ImportOptions{GuildID: "200"})
 		require.NoError(err)
-		source, err := st.GetSourceByIdentifier("200")
+		source, err := st.GetSourceByIdentifier(t.Context(), "200")
 		require.NoError(err)
 		api.messages["300"] = nil
 		api.queries["300"] = nil
@@ -1697,9 +2557,286 @@ func assertMessageDeletionState(
 ) {
 	t.Helper()
 	var deletedAt sql.NullTime
-	err := st.DB().QueryRow(st.Rebind(`
+	err := st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT deleted_from_source_at FROM messages
 		WHERE source_id = ? AND source_message_id = ?`), sourceID, sourceMessageID).Scan(&deletedAt)
 	require.NoError(t, err)
 	assert.Equal(t, wantDeleted, deletedAt.Valid)
+}
+
+func TestImporterIncrementalReconcileSkipsUnchangedMessagesAndRefreshesChanges(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	ctx := t.Context()
+
+	now := time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC)
+	unchangedID := importerTestSnowflake(t, now.Add(-3*time.Hour), 1)
+	editedID := importerTestSnowflake(t, now.Add(-2*time.Hour), 2)
+	reappearedID := importerTestSnowflake(t, now.Add(-time.Hour), 3)
+	replyID := importerTestSnowflake(t, now.Add(-30*time.Minute), 4)
+	parentID := importerTestSnowflake(t, now.Add(-4*time.Hour), 5)
+
+	unchangedMsg := importerTestMessage(unchangedID, "300", "unchanged text")
+	editedMsg := importerTestMessage(editedID, "300", "original text")
+	reappearedMsg := importerTestMessage(reappearedID, "300", "reappeared text")
+	replyMsg := importerTestMessage(replyID, "300", "reply text")
+	replyMsg.MessageReference = &MessageReference{MessageID: parentID, ChannelID: "300", GuildID: "200"}
+
+	api := newImporterFakeAPI(importerTestChannel("300", "general"), importerTestChannel("301", "quiet"))
+	api.messages["300"] = []Message{unchangedMsg, editedMsg, reappearedMsg, replyMsg}
+	api.messages["301"] = nil
+	importer := newTestImporter(st, api)
+	importer.now = func() time.Time { return now }
+
+	first, err := importer.Import(ctx, ImportOptions{GuildID: "200", EditRescanWindow: 7 * 24 * time.Hour})
+	require.NoError(err)
+	assert.Equal(int64(4), first.MessagesAdded)
+	assert.Zero(first.MessagesUpdated)
+
+	source, err := st.GetSourceByIdentifier(ctx, "200")
+	require.NoError(err)
+	// Mark one message tombstoned to verify incremental reconcile still clears
+	// its tombstone even when its raw JSON matches.
+	require.NoError(st.MarkMessageDeletedContext(ctx, source.ID, reappearedID))
+
+	// Edit one message, keep unchangedMsg identical, and deliver parentID so
+	// replyMsg's previously unresolved reply link resolves on reconcile.
+	editedAt := now.Add(-10 * time.Minute)
+	editedNext := importerTestMessage(editedID, "300", "edited text")
+	editedNext.EditedTimestamp = &editedAt
+	parentMsg := importerTestMessage(parentID, "300", "late parent")
+	api.messages["300"] = []Message{parentMsg, unchangedMsg, editedNext, reappearedMsg, replyMsg}
+
+	second, err := importer.Import(ctx, ImportOptions{GuildID: "200", EditRescanWindow: 7 * 24 * time.Hour})
+	require.NoError(err)
+	assert.Equal(int64(1), second.MessagesAdded, "late parent is added")
+	assert.Equal(int64(3), second.MessagesUpdated, "edited, tombstoned, and unlinked-reply messages are updated; unchanged message is skipped")
+
+	assertMessageDeletionState(t, st, source.ID, unchangedID, false)
+	assertMessageDeletionState(t, st, source.ID, reappearedID, false)
+	var body string
+	require.NoError(st.DB().QueryRowContext(ctx, st.Rebind(`
+		SELECT mb.body_text FROM messages m
+		JOIN message_bodies mb ON mb.message_id = m.id
+		WHERE m.source_id = ? AND m.source_message_id = ?`), source.ID, editedID).Scan(&body))
+	assert.Equal("edited text", body)
+
+	var linkedParent sql.NullInt64
+	require.NoError(st.DB().QueryRowContext(ctx, st.Rebind(`
+		SELECT reply_to_message_id FROM messages
+		WHERE source_id = ? AND source_message_id = ?`), source.ID, replyID).Scan(&linkedParent))
+	assert.True(linkedParent.Valid, "previously unlinked reply must resolve when parent appears")
+
+	// A third steady-state incremental sync with zero changes must update nothing.
+	third, err := importer.Import(ctx, ImportOptions{GuildID: "200", EditRescanWindow: 7 * 24 * time.Hour})
+	require.NoError(err)
+	assert.Zero(third.MessagesAdded)
+	assert.Zero(third.MessagesUpdated)
+	assert.Zero(third.MessagesProcessed)
+}
+
+func TestImporterContinuesAfterPartialChannelPageFailure(t *testing.T) {
+	st := testutil.NewSQLiteTestStore(t)
+	api := newImporterFakeAPI(importerTestChannel("300", "failed"), importerTestChannel("301", "readable"))
+	for id := 101; id <= 105; id++ {
+		api.messages["300"] = append(api.messages["300"], importerTestMessage(strconv.Itoa(id), "300", "message"))
+	}
+	api.messages["301"] = []Message{importerTestMessage("201", "301", "later channel")}
+	api.failBefore["300"] = map[string]error{"104": &APIError{Operation: "channel messages", StatusCode: http.StatusInternalServerError}}
+	importer := newTestImporter(st, api)
+	first, err := importer.Import(t.Context(), ImportOptions{GuildID: "200"})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, first.Errors)
+	assert.EqualValues(t, 3, first.MessagesAdded)
+	assert.EqualValues(t, 1, first.ContainersProcessed)
+	run, err := st.GetLastSuccessfulSync(first.SourceID)
+	require.NoError(t, err)
+	state, err := LoadSyncState(run.CursorAfter.String)
+	require.NoError(t, err)
+	assert.Equal(t, "104", state.Containers["300"].BackfillBefore)
+}
+
+func TestImporterContinuesAfterChannelAPIError(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusInternalServerError} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			st := testutil.NewSQLiteTestStore(t)
+			api := newImporterFakeAPI(importerTestChannel("300", "first"), importerTestChannel("301", "failed"), importerTestChannel("302", "last"))
+			for i, channel := range []string{"300", "301", "302"} {
+				id := importerTestSnowflake(t, time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC), uint64(i+1))
+				api.messages[channel] = []Message{importerTestMessage(id, channel, "message")}
+			}
+			api.messageHook = func(channel string, _ MessageQuery) ([]Message, error, bool) {
+				if channel == "301" {
+					return nil, &APIError{Operation: "channel messages", StatusCode: status, Code: 50035}, true
+				}
+				return nil, nil, false
+			}
+			importer := newTestImporter(st, api)
+			summary, err := importer.Import(t.Context(), ImportOptions{GuildID: "200"})
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), summary.Errors)
+			assert.Equal(t, int64(2), summary.ContainersProcessed)
+			assert.Equal(t, []ContainerIssue{{ContainerID: "301", Name: "failed", Kind: ContainerIssueAPI, StatusCode: status, DiscordCode: 50035}}, summary.ContainerIssues)
+			var count int
+			require.NoError(t, st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM messages").Scan(&count))
+			assert.Equal(t, 2, count)
+			run, err := st.GetLastSuccessfulSync(summary.SourceID)
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), run.ErrorsCount)
+			items, err := st.ListSyncRunItems(run.ID, store.SyncRunItemStatusError, 10)
+			require.NoError(t, err)
+			require.Len(t, items, 1)
+			assert.Equal(t, "301", items[0].SourceMessageID)
+			assert.Contains(t, items[0].ErrorMessage, "Discord channel failed (301):")
+			assert.Contains(t, items[0].ErrorMessage, fmt.Sprintf("HTTP %d", status))
+			api.messageHook = nil
+			summary, err = importer.Import(t.Context(), ImportOptions{GuildID: "200"})
+			require.NoError(t, err)
+			assert.Zero(t, summary.Errors)
+			require.NoError(t, st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM messages").Scan(&count))
+			assert.Equal(t, 3, count)
+		})
+	}
+	t.Run("stored thread name", func(t *testing.T) {
+		st := testutil.NewSQLiteTestStore(t)
+		api := newImporterFakeAPI(importerTestChannel("301", "parent"))
+		fail := false
+		api.archiveHook = func(_ string, private bool, _ ArchiveCursor) (ThreadPage, error) {
+			if private {
+				return ThreadPage{}, nil
+			}
+			if fail {
+				return ThreadPage{}, &APIError{Operation: "public archived threads", StatusCode: http.StatusBadRequest}
+			}
+			return ThreadPage{Threads: []Channel{{ID: "400", ParentID: "301", Type: channelTypePublicThread, Name: "thread", ThreadMetadata: &ThreadMetadata{Archived: true, ArchiveTimestamp: time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC)}}}}, nil
+		}
+		api.messageHook = func(channel string, _ MessageQuery) ([]Message, error, bool) {
+			if channel == "400" {
+				return nil, &APIError{Operation: "channel messages", StatusCode: http.StatusBadRequest}, true
+			}
+			return nil, nil, false
+		}
+		importer := newTestImporter(st, api)
+		_, err := importer.Import(t.Context(), ImportOptions{GuildID: "200"})
+		require.NoError(t, err)
+		fail = true
+		summary, err := importer.Import(t.Context(), ImportOptions{GuildID: "200"})
+		require.NoError(t, err)
+		assert.Equal(t, []ContainerIssue{{ContainerID: "400", Name: "thread", Kind: ContainerIssueAPI, StatusCode: http.StatusBadRequest}}, summary.ContainerIssues)
+	})
+}
+
+func TestImporterStopsAfterFatalChannelAPIError(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			st := testutil.NewSQLiteTestStore(t)
+			api := newImporterFakeAPI(importerTestChannel("301", "failed"), importerTestChannel("302", "last"))
+			api.messageHook = func(channel string, _ MessageQuery) ([]Message, error, bool) {
+				if channel == "301" {
+					return nil, &APIError{Operation: "channel messages", StatusCode: status}, true
+				}
+				return nil, nil, false
+			}
+			_, err := newTestImporter(st, api).Import(t.Context(), ImportOptions{GuildID: "200"})
+			var apiErr *APIError
+			require.ErrorAs(t, err, &apiErr)
+			assert.Equal(t, status, apiErr.StatusCode)
+			assert.Empty(t, api.queries["302"])
+		})
+	}
+}
+
+func TestImporterIgnoresUnselectedArchiveFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		config       config.DiscordGuildConfig
+		threadParent string
+		stored       bool
+	}{
+		{name: "excluded parent", config: config.DiscordGuildConfig{Exclude: []string{"301"}}},
+		{name: "parent known from storage", config: config.DiscordGuildConfig{Include: []string{"400"}}, threadParent: "300", stored: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := testutil.NewSQLiteTestStore(t)
+			api := newImporterFakeAPI(importerTestChannel("300", "selected"), importerTestChannel("301", "failed"))
+			firstRun := tc.stored
+			api.archiveHook = func(channel string, private bool, _ ArchiveCursor) (ThreadPage, error) {
+				if channel == "301" && !private && !firstRun {
+					return ThreadPage{}, &APIError{Operation: "public archived threads", StatusCode: http.StatusBadRequest}
+				}
+				if channel == tc.threadParent && private && (firstRun || !tc.stored) {
+					return ThreadPage{Threads: []Channel{{ID: "400", ParentID: channel, Type: channelTypePrivateThread, ThreadMetadata: &ThreadMetadata{Archived: true, ArchiveTimestamp: time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC)}}}}, nil
+				}
+				return ThreadPage{}, nil
+			}
+			importer := newTestImporter(st, api)
+			if firstRun {
+				_, err := importer.Import(t.Context(), ImportOptions{GuildID: "200"})
+				require.NoError(t, err)
+				firstRun = false
+			}
+			summary, err := importer.Import(t.Context(), ImportOptions{GuildID: "200", GuildConfig: tc.config})
+			require.NoError(t, err)
+			assert.Zero(t, summary.Errors)
+		})
+	}
+}
+
+func TestImporterCountsOneFailurePerChannel(t *testing.T) {
+	st := testutil.NewSQLiteTestStore(t)
+	api := newImporterFakeAPI(importerTestChannel("300", "failed"), importerTestChannel("301", "readable"))
+	api.archiveHook = func(channel string, _ bool, _ ArchiveCursor) (ThreadPage, error) {
+		if channel == "300" {
+			return ThreadPage{}, &APIError{Operation: "public archived threads", StatusCode: http.StatusBadRequest}
+		}
+		return ThreadPage{}, nil
+	}
+	id := importerTestSnowflake(t, time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC), 1)
+	api.messages["300"] = []Message{importerTestMessage(id, "300", "message")}
+	importer := newTestImporter(st, api)
+	summary, err := importer.Import(t.Context(), ImportOptions{GuildID: "200"})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, summary.Errors)
+	assert.EqualValues(t, 1, summary.MessagesAdded)
+	assert.EqualValues(t, 2, summary.ContainersProcessed)
+	api.messageHook = func(channel string, _ MessageQuery) ([]Message, error, bool) {
+		if channel == "300" {
+			return nil, &APIError{Operation: "channel messages", StatusCode: http.StatusInternalServerError}, true
+		}
+		return nil, nil, false
+	}
+	summary, err = importer.Import(t.Context(), ImportOptions{GuildID: "200"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), summary.Errors)
+	run, err := st.GetLastSuccessfulSync(summary.SourceID)
+	require.NoError(t, err)
+	items, err := st.ListSyncRunItems(run.ID, store.SyncRunItemStatusError, 10)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, "300", items[0].SourceMessageID)
+}
+
+func TestImporterRecordsArchiveFailureBeforeFatalCatalogError(t *testing.T) {
+	st := testutil.NewSQLiteTestStore(t)
+	api := newImporterFakeAPI(importerTestChannel("300", "failed"), importerTestChannel("301", "fatal"))
+	api.archiveHook = func(channel string, private bool, _ ArchiveCursor) (ThreadPage, error) {
+		if !private && channel == "300" {
+			return ThreadPage{}, &APIError{Operation: "public archived threads", StatusCode: http.StatusBadRequest}
+		}
+		if !private && channel == "301" {
+			return ThreadPage{}, &APIError{Operation: "public archived threads", StatusCode: http.StatusUnauthorized}
+		}
+		return ThreadPage{}, nil
+	}
+	summary, err := newTestImporter(st, api).Import(t.Context(), ImportOptions{GuildID: "200"})
+	require.Error(t, err)
+	assert.Equal(t, int64(1), summary.Errors)
+	run, err := st.GetLatestCheckpointedSync(summary.SourceID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), run.ErrorsCount)
+	items, err := st.ListSyncRunItems(run.ID, store.SyncRunItemStatusError, 10)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Contains(t, items[0].ErrorMessage, "Discord channel failed (300):")
 }

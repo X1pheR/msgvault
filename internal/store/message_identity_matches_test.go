@@ -2,7 +2,6 @@ package store_test
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
 	"log/slog"
 	"strings"
@@ -30,7 +29,7 @@ func newMessageIdentityFixture(t *testing.T) messageIdentityFixture {
 	fx := storetest.New(t)
 	other, err := fx.Store.GetOrCreateSource("gmail", "other-source@example.test")
 	require.NoError(t, err, "create second source")
-	otherConversationID, err := fx.Store.EnsureConversation(other.ID, "other-thread", "Other Thread")
+	otherConversationID, err := fx.Store.EnsureConversation(t.Context(), other.ID, "other-thread", "Other Thread")
 	require.NoError(t, err, "create second-source conversation")
 
 	sendAs := fx.EnsureParticipant("send-as@example.test", "Send As", "example.test")
@@ -195,8 +194,18 @@ func TestResolveAccountIdentityContextReturnsStoredIdentityAndAllParticipants(t 
 	assert := assert.New(t)
 	fx := storetest.New(t)
 	primary := fx.EnsureParticipant("owner@example.test", "Primary", "example.test")
-	alias := fx.EnsureParticipant("alias@example.test", "Alias", "example.test")
+	var alias int64
+	require.NoError(fx.Store.DB().QueryRowContext(t.Context(), fx.Store.Rebind(`
+		INSERT INTO participants (display_name, created_at, updated_at)
+		VALUES ('Alias', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+		RETURNING id
+	`)).Scan(&alias), "create email-less alias participant")
 	require.NoError(fx.Store.SetParticipantIdentifier(alias, "email", "OWNER@EXAMPLE.TEST"))
+	// Carries the owner identifier, but its own primary email makes it a
+	// different person for attribution — the resolver must apply the same
+	// primary-email guard as messageIdentityAttributionMatch.
+	suppressed := fx.EnsureParticipant("suppressed@example.test", "Suppressed", "example.test")
+	require.NoError(fx.Store.SetParticipantIdentifier(suppressed, "email", "owner@example.test"))
 	require.NoError(fx.Store.AddAccountIdentity(fx.Source.ID, "Owner@Example.test", "manual"))
 
 	resolved, err := fx.Store.ResolveAccountIdentityContext(
@@ -205,6 +214,8 @@ func TestResolveAccountIdentityContextReturnsStoredIdentityAndAllParticipants(t 
 	assert.Equal(fx.Source.ID, resolved.SourceID)
 	assert.Equal("Owner@Example.test", resolved.Identifier)
 	assert.Equal([]int64{primary, alias}, resolved.ParticipantIDs)
+	assert.NotContains(resolved.ParticipantIDs, suppressed,
+		"a participant with its own primary email must not resolve via an email identifier")
 }
 
 func TestResolveAccountIdentityContextRequiresExactSourceConfirmation(t *testing.T) {
@@ -216,19 +227,19 @@ func TestResolveAccountIdentityContextRequiresExactSourceConfirmation(t *testing
 	require.NoError(fx.Store.AddAccountIdentity(other.ID, "owner@example.test", "manual"))
 
 	_, err = fx.Store.ResolveAccountIdentityContext(
-		context.Background(), fx.Source.ID, "OWNER@example.test")
+		t.Context(), fx.Source.ID, "OWNER@example.test")
 	require.ErrorIs(err, store.ErrAccountIdentityNotFound)
 
 	_, err = fx.Store.ResolveAccountIdentityContext(
-		context.Background(), other.ID, "missing@example.test")
+		t.Context(), other.ID, "missing@example.test")
 	require.ErrorIs(err, store.ErrAccountIdentityNotFound)
 
 	require.NoError(fx.Store.AddAccountIdentity(other.ID, "@Me:example.test", "manual"))
 	_, err = fx.Store.ResolveAccountIdentityContext(
-		context.Background(), other.ID, "@me:example.test")
+		t.Context(), other.ID, "@me:example.test")
 	require.ErrorIs(err, store.ErrAccountIdentityNotFound)
 	resolved, err := fx.Store.ResolveAccountIdentityContext(
-		context.Background(), other.ID, "@Me:example.test")
+		t.Context(), other.ID, "@Me:example.test")
 	require.NoError(err)
 	assert.Equal("@Me:example.test", resolved.Identifier)
 	assert.NotNil(resolved.ParticipantIDs)
@@ -246,7 +257,7 @@ func TestMatchMessageIdentitiesMatchesAttributionForPhoneIdentity(t *testing.T) 
 	fx := storetest.New(t)
 	const phone = "+15550100001"
 
-	participantID, err := fx.Store.EnsureParticipantByPhone(phone, "Phone Owner", "whatsapp")
+	participantID, err := fx.Store.EnsureParticipantByPhone(t.Context(), phone, "Phone Owner", "whatsapp")
 	require.NoError(err, "EnsureParticipantByPhone")
 	require.NoError(fx.Store.AddAccountIdentity(fx.Source.ID, phone, "manual"))
 
@@ -263,7 +274,8 @@ func TestMatchMessageIdentitiesMatchesAttributionForPhoneIdentity(t *testing.T) 
 	assert.Equal([]string{phone}, matches[messageID].Sender,
 		"identifier-backed phone identity must badge the sender")
 
-	_, err = fx.Store.DB().Exec(
+	_, err = fx.Store.DB().ExecContext(
+		t.Context(),
 		fx.Store.Rebind("DELETE FROM participant_identifiers WHERE participant_id = ?"),
 		participantID,
 	)
@@ -292,7 +304,7 @@ func TestMatchMessageIdentitiesNonEmailIdentifierIsCaseSensitive(t *testing.T) {
 	newBridgeSender := func(name, identifierValue, sourceMessageID string) int64 {
 		t.Helper()
 		var senderID int64
-		require.NoError(fx.Store.DB().QueryRow(fx.Store.Rebind(`
+		require.NoError(fx.Store.DB().QueryRowContext(t.Context(), fx.Store.Rebind(`
 			INSERT INTO participants (display_name, created_at, updated_at)
 			VALUES (?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
 			RETURNING id
@@ -331,7 +343,7 @@ func TestMatchMessageIdentitiesEmailTypedIdentifierIsCaseInsensitive(t *testing.
 	fx := storetest.New(t)
 
 	var senderID int64
-	require.NoError(fx.Store.DB().QueryRow(fx.Store.Rebind(`
+	require.NoError(fx.Store.DB().QueryRowContext(t.Context(), fx.Store.Rebind(`
 		INSERT INTO participants (display_name, created_at, updated_at)
 		VALUES ('Alias User', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
 		RETURNING id
@@ -365,7 +377,7 @@ func TestResolveAccountIdentityMatchesAttributionForPhoneIdentity(t *testing.T) 
 	fx := storetest.New(t)
 	const phone = "+15550100001"
 
-	participantID, err := fx.Store.EnsureParticipantByPhone(phone, "Phone Owner", "whatsapp")
+	participantID, err := fx.Store.EnsureParticipantByPhone(t.Context(), phone, "Phone Owner", "whatsapp")
 	require.NoError(err, "EnsureParticipantByPhone")
 	require.NoError(fx.Store.AddAccountIdentity(fx.Source.ID, phone, "manual"))
 
@@ -374,7 +386,8 @@ func TestResolveAccountIdentityMatchesAttributionForPhoneIdentity(t *testing.T) 
 	assert.Contains(resolved.ParticipantIDs, participantID,
 		"participant_identifiers row for the phone must resolve, matching attribution")
 
-	_, err = fx.Store.DB().Exec(
+	_, err = fx.Store.DB().ExecContext(
+		t.Context(),
 		fx.Store.Rebind("DELETE FROM participant_identifiers WHERE participant_id = ?"),
 		participantID,
 	)
@@ -423,7 +436,12 @@ func TestResolveAccountIdentityEmailRemainsCaseInsensitive(t *testing.T) {
 	assert := assert.New(t)
 	fx := storetest.New(t)
 	owner := fx.EnsureParticipant("owner@example.test", "Owner", "example.test")
-	alias := fx.EnsureParticipant("alias@example.test", "Alias", "example.test")
+	var alias int64
+	require.NoError(fx.Store.DB().QueryRowContext(t.Context(), fx.Store.Rebind(`
+		INSERT INTO participants (display_name, created_at, updated_at)
+		VALUES ('Alias', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+		RETURNING id
+	`)).Scan(&alias), "create email-less alias participant")
 	require.NoError(fx.Store.SetParticipantIdentifier(alias, "email", "User@Example.Com"))
 	require.NoError(fx.Store.AddAccountIdentity(fx.Source.ID, "user@example.com", "manual"))
 
@@ -502,6 +520,160 @@ func TestMatchMessageIdentitiesPrefersEnvelopeAddressAfterParticipantMerge(t *te
 		"a merge must not rebadge alias A's received mail as alias B")
 }
 
+func TestMessageAttributionPrefersNonEmptyEnvelopeOverCurrentParticipantAliases(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	fx := storetest.New(t)
+	sender := fx.EnsureParticipant("owner@example.test", "Owner", "example.test")
+	require.NoError(fx.Store.AddAccountIdentity(
+		fx.Source.ID, "owner@example.test", "manual"))
+
+	message := &store.Message{
+		ConversationID:  fx.ConvID,
+		SourceID:        fx.Source.ID,
+		SourceMessageID: "envelope-authority",
+		MessageType:     "email",
+		SenderID:        sql.NullInt64{Int64: sender, Valid: true},
+		SentAt:          sql.NullTime{Time: time.Date(2026, 8, 2, 9, 0, 0, 0, time.UTC), Valid: true},
+	}
+	messageID, err := fx.Store.PersistMessage(&store.MessagePersistData{
+		Message: message,
+		Recipients: []store.RecipientSet{{
+			Type:           "from",
+			ParticipantIDs: []int64{sender},
+			DisplayNames:   []string{"Owner"},
+			EmailAddresses: []string{"outside@example.test"},
+		}},
+	})
+	require.NoError(err)
+
+	isFromMe, err := fx.Store.GetMessageIsFromMe(t.Context(), messageID)
+	require.NoError(err)
+	assert.False(isFromMe,
+		"a non-empty envelope must suppress current participant aliases")
+
+	legacyMessage := fx.NewMessage().WithSourceMessageID("envelope-fallback").Build()
+	legacyMessage.SenderID = sql.NullInt64{Int64: sender, Valid: true}
+	legacyID, err := fx.Store.UpsertMessage(legacyMessage)
+	require.NoError(err)
+	require.NoError(fx.Store.ReplaceMessageRecipients(
+		legacyID, "from", []int64{sender}, []string{"Owner"}))
+	legacyIsFromMe, err := fx.Store.GetMessageIsFromMe(t.Context(), legacyID)
+	require.NoError(err)
+	assert.True(legacyIsFromMe,
+		"a row without an envelope snapshot must use the participant fallback")
+}
+
+// TestMatchMessageIdentitiesSuppressesSenderFallbackWhenAnyEnvelopeExists
+// mirrors attribution's message-level rule: one populated From envelope makes
+// the envelope authoritative for the whole message, so a coexisting legacy
+// NULL From row must not badge the sender through the participant fallback
+// when attribution stored the message as not-from-me.
+func TestMatchMessageIdentitiesSuppressesSenderFallbackWhenAnyEnvelopeExists(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	fx := storetest.New(t)
+	owner := fx.EnsureParticipant("owner@example.test", "Owner", "example.test")
+	require.NoError(fx.Store.AddAccountIdentity(fx.Source.ID, "owner@example.test", "manual"))
+
+	messageID, err := fx.Store.PersistMessage(&store.MessagePersistData{
+		Message: &store.Message{
+			ConversationID:  fx.ConvID,
+			SourceID:        fx.Source.ID,
+			SourceMessageID: "mixed-envelope-from",
+			MessageType:     "email",
+			SenderID:        sql.NullInt64{Int64: owner, Valid: true},
+		},
+		Recipients: []store.RecipientSet{{
+			Type:           "from",
+			ParticipantIDs: []int64{owner, owner},
+			DisplayNames:   []string{"Owner", "Outside"},
+			EmailAddresses: []string{"", "outside@example.test"},
+		}},
+	})
+	require.NoError(err, "persist message with mixed From envelope rows")
+
+	isFromMe, err := fx.Store.GetMessageIsFromMe(t.Context(), messageID)
+	require.NoError(err)
+	require.False(isFromMe, "the populated envelope is authoritative for attribution")
+
+	matches, err := fx.Store.MatchMessageIdentitiesContext(t.Context(), []int64{messageID})
+	require.NoError(err)
+	assert.Empty(matches[messageID].Sender,
+		"the NULL-envelope row must not badge the sender attribution rejected")
+}
+
+// TestUpsertMessageAttributionMirrorsPrimaryEmailGuard locks the message
+// upsert's attribution CTE to messageIdentityAttributionMatch's fallback rule:
+// an email-typed identifier row only claims ownership when the sender carries
+// no primary email of its own.
+func TestUpsertMessageAttributionMirrorsPrimaryEmailGuard(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	fx := storetest.New(t)
+
+	guarded := fx.EnsureParticipant("primary@example.test", "Primary", "example.test")
+	require.NoError(fx.Store.SetParticipantIdentifier(
+		guarded, "email", "confirmed-alias@example.test"))
+	require.NoError(fx.Store.AddAccountIdentity(
+		fx.Source.ID, "confirmed-alias@example.test", "manual"))
+
+	guardedMessage := fx.NewMessage().WithSourceMessageID("guarded-alias").Build()
+	guardedMessage.SenderID = sql.NullInt64{Int64: guarded, Valid: true}
+	guardedID, err := fx.Store.UpsertMessage(guardedMessage)
+	require.NoError(err)
+	guardedIsFromMe, err := fx.Store.GetMessageIsFromMe(t.Context(), guardedID)
+	require.NoError(err)
+	assert.False(guardedIsFromMe,
+		"a primary email must suppress alternate email identifiers, matching the canonical predicate")
+
+	var aliasOnly int64
+	require.NoError(fx.Store.DB().QueryRowContext(t.Context(), fx.Store.Rebind(`
+		INSERT INTO participants (display_name, created_at, updated_at)
+		VALUES ('Alias Only', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+		RETURNING id
+	`)).Scan(&aliasOnly), "create email-less participant")
+	require.NoError(fx.Store.SetParticipantIdentifier(
+		aliasOnly, "email", "confirmed-alias@example.test"))
+
+	fallbackMessage := fx.NewMessage().WithSourceMessageID("emailless-alias").Build()
+	fallbackMessage.SenderID = sql.NullInt64{Int64: aliasOnly, Valid: true}
+	fallbackID, err := fx.Store.UpsertMessage(fallbackMessage)
+	require.NoError(err)
+	fallbackIsFromMe, err := fx.Store.GetMessageIsFromMe(t.Context(), fallbackID)
+	require.NoError(err)
+	assert.True(fallbackIsFromMe,
+		"an email identifier still claims ownership when no primary email exists")
+}
+
+// TestReplaceFromRecipientsRefreshesAttribution covers the granular importer
+// path (UpsertMessage + ReplaceMessageRecipients): replacing 'from' rows
+// changes attribution evidence the message upsert's CTE never saw, so the
+// replacement itself must settle the persisted flag.
+func TestReplaceFromRecipientsRefreshesAttribution(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	fx := storetest.New(t)
+	colleague := fx.EnsureParticipant("colleague@example.test", "Colleague", "example.test")
+	require.NoError(fx.Store.AddAccountIdentity(
+		fx.Source.ID, "owner-alias@example.test", "manual"))
+
+	messageID := persistEnvelopeMessage(
+		t, fx, "granular-refresh", "from", colleague, "owner-alias@example.test")
+	before, err := fx.Store.GetMessageIsFromMe(t.Context(), messageID)
+	require.NoError(err)
+	require.True(before, "the owner-alias envelope attributes the message")
+
+	require.NoError(fx.Store.ReplaceMessageRecipients(
+		messageID, "from", []int64{colleague}, []string{"Colleague"}),
+		"granular re-import replaces the From rows without an envelope snapshot")
+
+	after, err := fx.Store.GetMessageIsFromMe(t.Context(), messageID)
+	require.NoError(err)
+	assert.False(after,
+		"losing the owning envelope must recompute attribution in the same transaction")
+}
+
 // TestMatchMessageIdentitiesFallsBackToParticipantEmailWithoutEnvelope locks
 // in the legacy contract: recipient rows written before the envelope snapshot
 // existed (email_address NULL) keep matching through the current participant
@@ -540,7 +712,7 @@ func TestMatchMessageIdentitiesKeepsNonEmailIdentifierAfterParticipantMerge(t *t
 	)
 
 	emailParticipant := fx.EnsureParticipant(email, "Email Owner", "example.test")
-	phoneParticipant, err := fx.Store.EnsureParticipantByPhone(phone, "Phone Owner", "whatsapp")
+	phoneParticipant, err := fx.Store.EnsureParticipantByPhone(t.Context(), phone, "Phone Owner", "whatsapp")
 	require.NoError(err, "create phone participant")
 
 	message := fx.NewMessage().WithSubject("merged email and phone identity").Build()

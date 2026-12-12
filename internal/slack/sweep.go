@@ -2,6 +2,7 @@ package slack
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -33,6 +34,7 @@ const (
 // sweepTarget is a done conversation eligible for reply archiving.
 type sweepTarget struct {
 	convID       int64
+	title        string
 	toRecipients []messageRecipient
 }
 
@@ -108,6 +110,29 @@ func (imp *Importer) sweepReplies(ctx context.Context, syncID int64, targets map
 		cs.SweptThrough = pin
 	}
 
+	if imp.opts.ChannelIDs != nil {
+		start := sort.Search(len(ids), func(i int) bool { return ids[i] > state.ScopedSweepAfter })
+		for i := range ids {
+			if budget.exhausted() {
+				break
+			}
+			cid := ids[(start+i)%len(ids)]
+			if !strings.HasPrefix(cid, "C") {
+				// These conversations use the importer's canonical-walk
+				// scheduler, which leaves room for incremental history.
+				continue
+			}
+			state.ScopedSweepAfter = cid
+			cs := state.Conversations[cid]
+			if err := imp.sweepRange(ctx, syncID, cid, cs.SweptThrough, now, pin,
+				map[string]sweepTarget{cid: targets[cid]}, loc, budget, state, sum,
+				func(certified string) { cs.SweptThrough = certified }); err != nil {
+				return err
+			}
+		}
+		imp.scheduleCanonicalThreadAudit(targets, state, now)
+		return nil
+	}
 	// Gap recovery: a target certified behind the workspace watermark
 	// missed sweeps while absent from the target set.
 	for _, cid := range ids {
@@ -193,17 +218,18 @@ func (imp *Importer) scheduleCanonicalThreadAudit(targets map[string]sweepTarget
 			cs.CatchUpCursor != "" || cs.CatchUpLatest != "" {
 			continue
 		}
-		if cs.AuditedThrough != "" && tsLess(cutoff, cs.AuditedThrough) {
+		stamp := cs.auditSettledAt()
+		if stamp != "" && tsLess(cutoff, stamp) {
 			continue
 		}
-		candidateOlder := cs.AuditedThrough == "" && selectedStamp != ""
-		sameMissingStamp := cs.AuditedThrough == "" && selectedStamp == ""
-		sameKnownStamp := cs.AuditedThrough != "" && cs.AuditedThrough == selectedStamp
+		candidateOlder := stamp == "" && selectedStamp != ""
+		sameMissingStamp := stamp == "" && selectedStamp == ""
+		sameKnownStamp := stamp != "" && stamp == selectedStamp
 		if selected == "" || candidateOlder ||
-			(cs.AuditedThrough != "" && selectedStamp != "" && tsLess(cs.AuditedThrough, selectedStamp)) ||
+			(stamp != "" && selectedStamp != "" && tsLess(stamp, selectedStamp)) ||
 			((sameMissingStamp || sameKnownStamp) && cid < selected) {
 			selected = cid
-			selectedStamp = cs.AuditedThrough
+			selectedStamp = stamp
 		}
 	}
 	if selected == "" {
@@ -250,7 +276,7 @@ func (imp *Importer) sweepRange(ctx context.Context, syncID int64, scope, floor 
 			// before it could advance. Certification is safe because the
 			// persisted catch-up debt covers every in-scope thread.
 			advance(nextBoundary)
-			if err := imp.checkpoint(syncID, state, sum); err != nil {
+			if err := imp.checkpoint(ctx, syncID, state, sum); err != nil {
 				return err
 			}
 			day = nextDay
@@ -292,7 +318,7 @@ func (imp *Importer) sweepRange(ctx context.Context, syncID int64, scope, floor 
 			}
 			// Discovery failure: nothing this day was processed;
 			// certification stays where the last complete day left it.
-			imp.recordItem(syncID, item, "sweep", store.SyncRunItemStatusError, "slack_search_error", err)
+			imp.recordItem(ctx, syncID, item, "sweep", store.SyncRunItemStatusError, "slack_search_error", err)
 			sum.FetchErrors++
 			sum.Errors++
 			return nil
@@ -338,13 +364,13 @@ func (imp *Importer) sweepRange(ctx context.Context, syncID int64, scope, floor 
 				// follow-up walk when that pin predates this day boundary.
 				cs.recordTruncatedSweep(nextBoundary)
 			}
-			imp.recordItem(syncID, item, "sweep", store.SyncRunItemStatusError, "slack_sweep_truncated",
+			imp.recordItem(ctx, syncID, item, "sweep", store.SyncRunItemStatusError, "slack_sweep_truncated",
 				fmt.Errorf("day %s exceeds the %d reachable results per query; the unreachable tail is recorded as thread catch-up debt and recovers on subsequent runs (see the sweep design doc)", dayStr, sweepTruncationCeiling))
 			sum.FetchErrors++
 			sum.Errors++
 		}
 		advance(nextBoundary)
-		if err := imp.checkpoint(syncID, state, sum); err != nil {
+		if err := imp.checkpoint(ctx, syncID, state, sum); err != nil {
 			return err
 		}
 		day = nextDay
@@ -447,7 +473,7 @@ func (imp *Importer) sweepQuery(scope, day string, syncID int64) string {
 // drain-first step pays. Fetching is entirely the drain's job:
 // budget-sized pages, reply-granular resume, gone-thread churn handling,
 // and the guarded parent skip all come with it.
-func (imp *Importer) recordSweepDebt(ctx context.Context, syncID int64, hits []SearchMatch, queryFloor string, targets map[string]sweepTarget, budget *sweepBudget, state *SyncState, sum *ImportSummary) error {
+func (imp *Importer) recordSweepDebt(ctx context.Context, syncID int64, hits []SearchMatch, queryFloor string, targets map[string]sweepTarget, budget *sweepBudget, state *SyncState, sum *ImportSummary) (retErr error) {
 	type group struct {
 		channelID string
 		anchorTS  string // any ts within the thread; replies resolves it
@@ -493,6 +519,16 @@ func (imp *Importer) recordSweepDebt(ctx context.Context, syncID int64, hits []S
 		ids = append(ids, cid)
 	}
 	sort.Strings(ids)
+	// Refresh only the rooms whose canonical drain this batch actually attempts.
+	// Sweep replies arrive after syncConversation's finalizer has already run.
+	var conversationIDs []int64
+	defer func() {
+		if ctx.Err() != nil {
+			return
+		}
+		_, refreshErr := imp.store.RefreshConversationPolicyIfNeeded(ctx, conversationIDs, imp.now())
+		retErr = errors.Join(retErr, refreshErr)
+	}()
 	for _, cid := range ids {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -501,8 +537,9 @@ func (imp *Importer) recordSweepDebt(ctx context.Context, syncID int64, hits []S
 		// the workspace budget bound this phase's fetch work, and reading
 		// it back carries the spend across conversations and days.
 		target := targets[cid]
+		conversationIDs = append(conversationIDs, target.convID)
 		cc := &convScope{
-			channelID: cid, convID: target.convID, sourceID: imp.sourceID,
+			channelID: cid, title: target.title, convID: target.convID, sourceID: imp.sourceID,
 			syncID: syncID, opts: imp.opts, cs: state.Conversations[cid],
 			toRecipients: target.toRecipients, budgetUsed: budget.used,
 		}

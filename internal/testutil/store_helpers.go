@@ -1,15 +1,20 @@
 package testutil
 
 import (
+	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/testutil/dbtest"
 )
 
 // NewTestStore creates a temporary database for testing.
@@ -19,7 +24,7 @@ import (
 //   - unset or empty: SQLite (default)
 //   - starts with "postgres://" or "postgresql://": PostgreSQL
 //
-// For PostgreSQL, each test gets its own schema (created and dropped for isolation).
+// PostgreSQL tests get a template clone or, when cloning is unavailable, a private schema.
 func NewTestStore(t *testing.T) *store.Store {
 	t.Helper()
 
@@ -29,6 +34,25 @@ func NewTestStore(t *testing.T) *store.Store {
 	}
 
 	return NewSQLiteTestStore(t)
+}
+
+// HoldConversationPolicyFence holds the archive's conversation policy fence in
+// mode until the returned release runs or the test ends. On PostgreSQL the
+// advisory lock lives in an open transaction on its own pooled connection.
+func HoldConversationPolicyFence(t *testing.T, st *store.Store, mode store.ConversationPolicyLockMode) func() {
+	t.Helper()
+	if !st.IsPostgreSQL() {
+		release, err := st.AcquireSQLiteConversationPolicyFence(t.Context(), mode)
+		require.NoError(t, err, "acquire conversation policy fence")
+		t.Cleanup(release)
+		return release
+	}
+	tx, err := st.DB().BeginTx(t.Context(), nil)
+	require.NoError(t, err, "begin conversation policy fence transaction")
+	release := func() { _ = tx.Rollback() }
+	t.Cleanup(release)
+	require.NoError(t, st.LockPostgresConversationPolicyTx(t.Context(), tx, mode), "acquire conversation policy fence")
+	return release
 }
 
 // NewSQLiteTestStore creates a temporary SQLite store, ALWAYS, ignoring
@@ -42,16 +66,32 @@ func NewTestStore(t *testing.T) *store.Store {
 // because MSGVAULT_TEST_DB is set.
 func NewSQLiteTestStore(t *testing.T) *store.Store {
 	t.Helper()
+	return NewSQLiteTestStoreAt(t, filepath.Join(t.TempDir(), "test.db"))
+}
 
-	dbPath := filepath.Join(t.TempDir(), "test.db")
-	st, err := store.OpenForTest(dbPath)
+// NewSQLiteTestStoreAt clones an empty SQLite store at dbPath and closes it on cleanup.
+func NewSQLiteTestStoreAt(t *testing.T, dbPath string) *store.Store {
+	t.Helper()
+
+	template, err := sqliteTemplateBytes(t.Context())
+	require.NoError(t, err, "build sqlite template")
+
+	require.NotContains(t, dbPath, "://", "NewSQLiteTestStoreAt takes a file path, not a database URL")
+	require.NoFileExists(t, dbPath, "NewSQLiteTestStoreAt clones onto a new path; reopen an existing archive with store.Open")
+	require.NoError(t, os.MkdirAll(filepath.Dir(dbPath), 0o700), "create sqlite fixture directory")
+	require.NoError(t, os.WriteFile(dbPath, template, 0o600), "clone sqlite template")
+
+	st, err := store.OpenForTest(t.Context(), dbPath)
 	require.NoError(t, err, "open store")
 
+	// Cleanup runs after t.Context() is canceled.
 	t.Cleanup(func() {
-		_ = st.Close()
+		// A test may close the store early to run a command against the file.
+		if st.DB().PingContext(context.WithoutCancel(t.Context())) == nil {
+			_ = st.Close()
+		}
 	})
-
-	require.NoError(t, st.InitSchema(), "init schema")
+	assignFreshArchiveUID(t, st)
 
 	return st
 }
@@ -63,31 +103,68 @@ func NewSQLiteTestStore(t *testing.T) *store.Store {
 // by the Dialect interface.
 func SkipIfPostgres(t *testing.T, reason string) {
 	t.Helper()
-	testDB := os.Getenv("MSGVAULT_TEST_DB")
-	if strings.HasPrefix(testDB, "postgres://") || strings.HasPrefix(testDB, "postgresql://") {
-		t.Skipf("skipping on PostgreSQL: %s", reason)
-	}
+	dbtest.SkipIfPostgres(t, reason)
 }
 
-// newPostgresTestStore creates a test-isolated PostgreSQL store using a random schema name.
-// The schema is dropped on test cleanup.
-//
-// The schema is taken from the warm pool when one is ready — already created
-// and already migrated, so the test pays only for opening its own connection.
-// Otherwise the test creates and migrates one itself, exactly as it always did.
-// Either way the schema is private to this test, never previously used, and
-// dropped on cleanup.
+// newPostgresTestStore creates an isolated PostgreSQL store for the given URL.
+// It clones the test binary's template database or, if the role cannot create
+// databases or cloning is disabled, initializes a private schema. Any other
+// template build failure fails the fixture. Cleanup queues the clone for
+// removal if space is available or drops the schema.
 func newPostgresTestStore(t *testing.T, dbURL string) *store.Store {
 	t.Helper()
 
-	schemaName, warmed := claimWarmSchema(dbURL)
-	if !warmed {
-		schemaName = createTestSchema(t, dbURL)
+	if os.Getenv(templateDisableEnv) != "0" {
+		tmpl := templateFor(dbURL)
+		err := tmpl.ensure()
+		if err == nil {
+			return cloneTestDatabase(t, tmpl)
+		}
+		require.ErrorIs(t, err, errTemplateUnavailable, "only a role without CREATEDB uses the per-schema path")
 	}
+
+	return newSchemaTestStore(t, dbURL)
+}
+
+// cloneTestDatabase hands the test a fresh clone of the template.
+func cloneTestDatabase(t *testing.T, tmpl *pgTemplate) *store.Store {
+	t.Helper()
+
+	name, err := tmpl.clone(t.Context())
+	require.NoError(t, err, "clone template database")
+
+	// Register removal before opening, so a failure below does not leak the
+	// clone.
+	var st *store.Store
+	// Cleanup runs after t.Context() is canceled.
+	t.Cleanup(func() {
+		if st != nil {
+			_ = st.Close()
+		}
+		select {
+		case cloneDrops <- cloneDrop{dbURL: tmpl.dbURL, name: name}:
+		default: // The next same-scope sweep reclaims the clone.
+		}
+	})
+
+	st, err = store.Open(withDatabase(tmpl.dbURL, name))
+	require.NoError(t, err, "open store")
+	assignFreshArchiveUID(t, st)
+
+	return st
+}
+
+// newSchemaTestStore is the per-schema path: create a schema, migrate it, drop
+// it on cleanup.
+func newSchemaTestStore(t *testing.T, dbURL string) *store.Store {
+	t.Helper()
+
+	schemaName := createTestSchema(t, dbURL)
 
 	// Register schema cleanup immediately so that any failure below this
 	// point (store.Open, InitSchema) doesn't leak the schema.
 	var st *store.Store
+	// Cleanup runs after t.Context() is canceled.
 	t.Cleanup(func() {
 		if st != nil {
 			_ = st.Close()
@@ -96,14 +173,12 @@ func newPostgresTestStore(t *testing.T, dbURL string) *store.Store {
 		if err != nil {
 			return
 		}
-		dropOwnedSchema(cleanupDB, schemaName)
+		dropOwnedSchema(context.WithoutCancel(t.Context()), cleanupDB, schemaName)
 	})
 
 	st, err := store.Open(schemaURL(dbURL, schemaName))
 	require.NoError(t, err, "open store")
-	if !warmed {
-		require.NoError(t, st.InitSchema(), "init schema")
-	}
+	require.NoError(t, st.InitSchema(), "init schema")
 
 	return st
 }
@@ -122,8 +197,82 @@ func createTestSchema(t *testing.T, dbURL string) string {
 
 	setupDB, err := pgAdminDB(dbURL)
 	require.NoError(t, err, "open setup connection")
-	_, schemaErr := setupDB.Exec("CREATE SCHEMA " + schemaName)
+	_, schemaErr := setupDB.ExecContext(t.Context(), "CREATE SCHEMA "+schemaName)
 	require.NoErrorf(t, schemaErr, "create schema %s", schemaName)
 
 	return schemaName
+}
+
+// fixtureSchemaNamePattern matches the schemas createTestSchema builds, so a
+// drop can rebuild its target from validated parts.
+var fixtureSchemaNamePattern = regexp.MustCompile("^msgvault_test_([0-9a-f]{16})$")
+
+// dropOwnedSchema removes a schema this package created, and does nothing at
+// all for any other name. Failure is ignored: the schema is a leak, not a
+// wrong verdict.
+func dropOwnedSchema(ctx context.Context, db *sql.DB, name string) {
+	match := fixtureSchemaNamePattern.FindStringSubmatch(name)
+	if match == nil {
+		return
+	}
+
+	_, _ = db.ExecContext(ctx, "DROP SCHEMA IF EXISTS msgvault_test_"+match[1]+" CASCADE")
+}
+
+// schemaURL returns dbURL with its search_path pointed at a schema.
+func schemaURL(dbURL, schemaName string) string {
+	separator := "?"
+	if strings.Contains(dbURL, "?") {
+		separator = "&"
+	}
+
+	return dbURL + separator + "search_path=" + schemaName
+}
+
+// assignFreshArchiveUID gives a cloned database its own archive identity.
+// InitSchema() mints one durable UID per database and the template carries the
+// one it was built with; a clone is a new archive, so it must not share it.
+// The key is the store's own ("archive_uid", see store/archive_identity.go),
+// written here because a store never reassigns an identity in production.
+func assignFreshArchiveUID(t *testing.T, st *store.Store) {
+	t.Helper()
+
+	random := make([]byte, 32)
+	_, err := rand.Read(random)
+	require.NoError(t, err, "random archive UID")
+
+	statement := "UPDATE archive_metadata SET value = ? WHERE key = 'archive_uid'"
+	if st.IsPostgreSQL() {
+		statement = "UPDATE archive_metadata SET value = $1 WHERE key = 'archive_uid'"
+	}
+	result, err := st.DB().ExecContext(t.Context(), statement, hex.EncodeToString(random))
+	require.NoError(t, err, "assign archive UID")
+	updated, err := result.RowsAffected()
+	require.NoError(t, err, "assigned archive UID rows")
+	require.Equal(t, int64(1), updated, "the template carried exactly one archive UID to replace")
+}
+
+// CreateIndexedSourceMessage inserts a synthetic email and its search index for shared read fixtures.
+func CreateIndexedSourceMessage(ctx context.Context, st *store.Store, identifier, providerID, subject, body string) (*store.Source, int64, error) {
+	source, err := st.GetOrCreateSource("test", identifier)
+	if err != nil {
+		return nil, 0, fmt.Errorf("create fixture source: %w", err)
+	}
+	conv, err := st.EnsureConversation(ctx, source.ID, "thread", "Synthetic")
+	if err != nil {
+		return nil, 0, fmt.Errorf("create fixture conversation: %w", err)
+	}
+	id, err := st.UpsertMessageContext(ctx, &store.Message{SourceID: source.ID, ConversationID: conv, SourceMessageID: providerID, MessageType: "email", Subject: sql.NullString{String: subject, Valid: true}})
+	if err != nil {
+		return nil, 0, fmt.Errorf("create fixture message: %w", err)
+	}
+	if body != "" {
+		if err := st.UpsertMessageBodyContext(ctx, id, sql.NullString{String: body, Valid: true}, sql.NullString{}); err != nil {
+			return nil, 0, fmt.Errorf("create fixture body: %w", err)
+		}
+	}
+	if err := st.UpsertFTSContext(ctx, id, subject, body, identifier, "", ""); err != nil {
+		return nil, 0, fmt.Errorf("index fixture message: %w", err)
+	}
+	return source, id, nil
 }

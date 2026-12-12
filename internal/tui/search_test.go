@@ -1,13 +1,140 @@
 package tui
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/query"
+	"go.kenn.io/msgvault/internal/search"
 )
+
+type recordingSemanticSearcher struct {
+	request  query.SemanticMessageSearchRequest
+	response *query.SemanticMessageSearchResult
+	err      error
+}
+
+func commitInlineSearchForHistory(t *testing.T, model Model, value string) Model {
+	t.Helper()
+	model.activateInlineSearch("search")
+	model.searchInput.SetValue(value)
+	updated, _ := applyInlineSearchKey(t, model, keyEnter())
+	return updated
+}
+
+func TestInlineSearchHistoryRecallsQueriesAndRestoresDraft(t *testing.T) {
+	assert := assert.New(t)
+	model := NewBuilder().WithLevel(levelMessageList).Build()
+	model = commitInlineSearchForHistory(t, model, "first query")
+	model = commitInlineSearchForHistory(t, model, "second query")
+	model.activateInlineSearch("search")
+	model.searchInput.SetValue("unfinished draft")
+
+	model, cmd := applyInlineSearchKey(t, model, tea.KeyPressMsg{Code: tea.KeyUp})
+	assert.Equal("second query", model.searchInput.Value())
+	assert.NotNil(cmd, "recall should use the existing debounced search path")
+
+	model, _ = applyInlineSearchKey(t, model, tea.KeyPressMsg{Code: tea.KeyUp})
+	assert.Equal("first query", model.searchInput.Value())
+
+	model, _ = applyInlineSearchKey(t, model, tea.KeyPressMsg{Code: tea.KeyDown})
+	assert.Equal("second query", model.searchInput.Value())
+
+	model, _ = applyInlineSearchKey(t, model, tea.KeyPressMsg{Code: tea.KeyDown})
+	assert.Equal("unfinished draft", model.searchInput.Value())
+}
+
+func TestInlineSearchHistorySuppressesEmptyAndConsecutiveDuplicateQueries(t *testing.T) {
+	model := NewBuilder().WithLevel(levelMessageList).Build()
+	model = commitInlineSearchForHistory(t, model, "first query")
+	model = commitInlineSearchForHistory(t, model, "")
+	model = commitInlineSearchForHistory(t, model, "first query")
+	model = commitInlineSearchForHistory(t, model, "second query")
+	model.activateInlineSearch("search")
+
+	model, _ = applyInlineSearchKey(t, model, tea.KeyPressMsg{Code: tea.KeyUp})
+	assert.Equal(t, "second query", model.searchInput.Value())
+	model, _ = applyInlineSearchKey(t, model, tea.KeyPressMsg{Code: tea.KeyUp})
+	assert.Equal(t, "first query", model.searchInput.Value())
+	model, _ = applyInlineSearchKey(t, model, tea.KeyPressMsg{Code: tea.KeyUp})
+	assert.Equal(t, "first query", model.searchInput.Value(), "duplicate query must occupy only one history entry")
+}
+
+func TestInlineSearchHistoryDropsOldestEntryAtCapacity(t *testing.T) {
+	model := NewBuilder().WithLevel(levelMessageList).Build()
+	for i := range 101 {
+		model = commitInlineSearchForHistory(t, model, fmt.Sprintf("query-%03d", i))
+	}
+	model.activateInlineSearch("search")
+
+	for range 100 {
+		model, _ = applyInlineSearchKey(t, model, tea.KeyPressMsg{Code: tea.KeyUp})
+	}
+	assert.Equal(t, "query-001", model.searchInput.Value())
+	model, _ = applyInlineSearchKey(t, model, tea.KeyPressMsg{Code: tea.KeyUp})
+	assert.Equal(t, "query-001", model.searchInput.Value(), "history must retain at most 100 entries")
+}
+
+func TestInlineSearchHistoryEditingRecalledQueryStartsNewDraft(t *testing.T) {
+	model := NewBuilder().WithLevel(levelMessageList).Build()
+	model = commitInlineSearchForHistory(t, model, "saved query")
+	model.activateInlineSearch("search")
+	model.searchInput.SetValue("original draft")
+
+	model, _ = applyInlineSearchKey(t, model, tea.KeyPressMsg{Code: tea.KeyUp})
+	require.Equal(t, "saved query", model.searchInput.Value())
+	model, _ = applyInlineSearchKey(t, model, key('!'))
+	require.Equal(t, "saved query!", model.searchInput.Value())
+	model, _ = applyInlineSearchKey(t, model, tea.KeyPressMsg{Code: tea.KeyDown})
+	assert.Equal(t, "saved query!", model.searchInput.Value(), "editing recall must leave history navigation")
+}
+
+func TestInlineSearchHistoryDoesNotReplaceMessageListNavigation(t *testing.T) {
+	model := NewBuilder().WithLevel(levelMessageList).WithMessages(
+		query.MessageSummary{ID: 1},
+		query.MessageSummary{ID: 2},
+	).Build()
+	model.cursor = 1
+
+	model = applyMessageListKey(t, model, tea.KeyPressMsg{Code: tea.KeyUp})
+	assert.Equal(t, 0, model.cursor)
+}
+
+func TestAggregateSearchCommitBeforeDebounceReloadsAndBlocksDeletion(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	model := newTestModelWithRows([]query.AggregateRow{{Key: "stale@example.com", Count: 1}})
+	model.searchQuery = "old query"
+	model.activateInlineSearch("search")
+
+	model, _ = applyInlineSearchKey(t, model, key('n'))
+	pendingRequestID := model.aggregateRequestID
+	model, cmd := applyInlineSearchKey(t, model, keyEnter())
+
+	assert.Equal("n", model.searchQuery)
+	assert.False(model.inlineSearchActive)
+	assert.True(model.inlineSearchLoading)
+	assert.Greater(model.aggregateRequestID, pendingRequestID)
+	require.NotNil(cmd, "committing before debounce must reload aggregate rows")
+
+	model, deletionCmd := applyAggregateKeyWithCmd(t, model, key('D'))
+	assert.False(model.deletionLoading)
+	assert.Nil(deletionCmd, "bulk deletion must wait for rows from the committed query")
+}
+
+func (s *recordingSemanticSearcher) SearchSemanticMessages(
+	_ context.Context,
+	request query.SemanticMessageSearchRequest,
+) (*query.SemanticMessageSearchResult, error) {
+	s.request = request
+	return s.response, s.err
+}
 
 func TestSearchModalOpen(t *testing.T) {
 	model := NewBuilder().
@@ -37,19 +164,6 @@ func TestSearchResultsDisplay(t *testing.T) {
 	assertLevel(t, m, levelMessageList)
 	assert.Len(t, m.messages, 2)
 	assertLoading(t, m, false, false)
-}
-
-// TestSearchResultsStale verifies stale search results are ignored.
-func TestSearchResultsStale(t *testing.T) {
-	model := NewBuilder().WithPageSize(10).WithSize(100, 20).Build()
-	model.searchRequestID = 2 // Current request is 2
-
-	m := applySearchResults(t, model, 1, []query.MessageSummary{
-		{ID: 1, Subject: "Stale Result"},
-	}, 0)
-
-	// Messages should not be updated (still nil/empty)
-	assert.Empty(t, m.messages, "stale ignored")
 }
 
 // TestInlineSearchTabToggle verifies Tab key behavior across different search states.
@@ -132,6 +246,259 @@ func TestInlineSearchTabToggle(t *testing.T) {
 			} else {
 				assert.Equal(initialAggregateID, m.aggregateRequestID, "aggregateRequestID should not change")
 			}
+		})
+	}
+}
+
+func TestInlineSearchTabCyclesThroughSemanticWhenEnabled(t *testing.T) {
+	assert := assert.New(t)
+	searcher := &recordingSemanticSearcher{response: &query.SemanticMessageSearchResult{}}
+	model := NewBuilder().WithLevel(levelMessageList).
+		WithActiveSearch("find the invoice", searchModeDeep).Build()
+	model.semanticSearch = searcher
+	model.drillFilter = query.MessageFilter{Sender: "billing@example.test"}
+
+	m, cmd := applyInlineSearchKey(t, model, keyTab())
+
+	assert.Equal(searchModeSemantic, m.searchMode)
+	assert.Contains(m.searchInput.Placeholder, "fast")
+	assert.NotNil(cmd)
+
+	m, _ = applyInlineSearchKey(t, m, keyTab())
+	assert.Equal(searchModeFast, m.searchMode)
+}
+
+func TestInlineSearchIncludesSemanticForConversationScope(t *testing.T) {
+	assert := assert.New(t)
+	conversationID := int64(42)
+	model := NewBuilder().WithLevel(levelMessageList).
+		WithActiveSearch("find the invoice", searchModeDeep).Build()
+	model.semanticSearch = &recordingSemanticSearcher{response: &query.SemanticMessageSearchResult{}}
+	model.drillFilter = query.MessageFilter{ConversationID: &conversationID}
+
+	assert.Contains(model.searchPlaceholder(), "semantic")
+	model, cmd := applyInlineSearchKey(t, model, keyTab())
+	assert.Equal(searchModeSemantic, model.searchMode)
+	assert.NotNil(cmd)
+}
+
+func TestInlineSearchOmitsSemanticForUnsupportedScopes(t *testing.T) {
+	tests := []struct {
+		name   string
+		filter query.MessageFilter
+		scope  sourceScope
+	}{
+		{name: "sender display name", filter: query.MessageFilter{SenderName: "Billing Team"}},
+		{name: "recipient display name", filter: query.MessageFilter{RecipientName: "Accounts Payable"}},
+		{name: "empty aggregate bucket", filter: query.MessageFilter{EmptyValueTargets: map[query.ViewType]bool{query.ViewSenderNames: true}}},
+		{name: "multiple sources", scope: collectionSourceScope(query.CollectionScope{Name: "Work", SourceIDs: []int64{7, 8}})},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertions := assert.New(t)
+			model := NewBuilder().WithLevel(levelMessageList).
+				WithActiveSearch("find the invoice", searchModeDeep).Build()
+			model.semanticSearch = &recordingSemanticSearcher{response: &query.SemanticMessageSearchResult{}}
+			model.drillFilter = tt.filter
+			model.sourceScope = tt.scope
+
+			assertions.Contains(model.searchPlaceholder(), "fast")
+			assertions.NotContains(model.searchPlaceholder(), "semantic")
+
+			model, cmd := applyInlineSearchKey(t, model, keyTab())
+			assertions.Equal(searchModeFast, model.searchMode)
+			assertions.NotNil(cmd)
+		})
+	}
+}
+
+func TestListIDScopeUsesDeepSearchWithExactFilter(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	var deepFilter query.MessageFilter
+	var fastCalls int
+	engine := newMockEngine(MockConfig{})
+	engine.SearchDeepWithStatsFunc = func(
+		_ context.Context, _ *search.Query, filter query.MessageFilter, _, _ int,
+	) (*query.SearchFastResult, error) {
+		deepFilter = filter
+		return &query.SearchFastResult{Stats: &query.TotalStats{}}, nil
+	}
+	engine.SearchFastWithStatsFunc = func(
+		context.Context, *search.Query, string, query.MessageFilter, query.ViewType, int, int,
+	) (*query.SearchFastResult, error) {
+		fastCalls++
+		return &query.SearchFastResult{Stats: &query.TotalStats{}}, nil
+	}
+
+	model := New(engine, Options{DataDir: t.TempDir(), Version: "test"})
+	model.level = levelMessageList
+	model.searchMode = searchModeDeep
+	model.drillFilter = query.MessageFilter{ListID: "<dev_1@example.test>"}
+	model.syncSearchScope()
+
+	assertions.Equal(searchModeDeep, model.searchMode)
+	msg, ok := model.loadSearch("find the invoice")().(searchResultsMsg)
+	requirements.True(ok)
+	requirements.NoError(msg.err)
+	assertions.Equal("<dev_1@example.test>", deepFilter.ListID)
+	assertions.Zero(fastCalls, "exact List-Id scope stays on deep search")
+}
+
+func TestInheritedSemanticSearchFallsBackInUnsupportedScope(t *testing.T) {
+	model := NewBuilder().WithLevel(levelMessageList).
+		WithActiveSearch("find the invoice", searchModeSemantic).Build()
+	model.semanticSearch = &recordingSemanticSearcher{response: &query.SemanticMessageSearchResult{}}
+	model.drillFilter = query.MessageFilter{SenderName: "Billing Team"}
+
+	model.syncSearchScope()
+
+	assert.Equal(t, searchModeFast, model.searchMode)
+	assert.Equal(t, "Billing Team", model.searchFilter.SenderName)
+}
+
+func TestFailedSearchModeChangeDoesNotMislabelStaleResults(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	searcher := &recordingSemanticSearcher{err: errors.New("semantic unavailable")}
+	model := NewBuilder().WithLevel(levelMessageList).
+		WithMessages(query.MessageSummary{ID: 1, Subject: "old deep result"}).
+		WithActiveSearch("find the invoice", searchModeDeep).Build()
+	model.semanticSearch = searcher
+	model.searchQuery = "find the invoice"
+	model.contextStats = &query.TotalStats{MessageCount: 1}
+
+	model, cmd := applyInlineSearchKey(t, model, keyTab())
+
+	require.NotNil(cmd)
+	assert.Equal(searchModeSemantic, model.searchMode)
+	assert.Empty(model.messages, "old deep results must be removed before semantic search")
+	assert.Nil(model.contextStats)
+
+	cmdMsg := cmd()
+	searchResult, ok := cmdMsg.(searchResultsMsg)
+	require.True(ok, "expected semantic search result, got %T", cmdMsg)
+	require.Error(searchResult.err)
+	updated, _ := model.Update(searchResult)
+	model = asModel(t, updated)
+	assert.Empty(model.messages, "failed replacement must not restore stale results")
+}
+
+func TestSemanticSearchPreservesSourceAndAttachmentScope(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	accountID := int64(7)
+	searcher := &recordingSemanticSearcher{response: &query.SemanticMessageSearchResult{
+		Messages: []query.MessageSummary{{
+			ID: 42, Subject: "Annual realtor statement", HasAttachments: true,
+		}},
+		HasMore: true,
+	}}
+	model := NewBuilder().WithLevel(levelMessageList).
+		WithAccounts(query.AccountInfo{ID: accountID, Identifier: "archive@example.test"}).
+		WithAccountFilter(&accountID).Build()
+	model.semanticSearch = searcher
+	model.searchMode = searchModeSemantic
+	model.searchRequestID = 3
+	model.searchFilter = query.MessageFilter{
+		SourceID:            &accountID,
+		Sender:              "agent@example.test",
+		WithAttachmentsOnly: true,
+	}
+
+	msg := model.loadSearch("what was that realtor bill from last year")()
+	result, ok := msg.(searchResultsMsg)
+	require.True(ok, "expected searchResultsMsg, got %T", msg)
+	require.NoError(result.err)
+	assert.Equal(int64(-1), result.totalCount)
+	require.NotNil(searcher.request.Filter.SourceID)
+	assert.Equal(accountID, *searcher.request.Filter.SourceID)
+	assert.Equal("agent@example.test", searcher.request.Filter.Sender)
+	assert.True(searcher.request.Filter.WithAttachmentsOnly)
+	assert.Equal(emailMessageType, searcher.request.Filter.MessageType)
+	assert.Equal(100, searcher.request.Limit)
+	require.Len(result.messages, 1)
+	assert.True(result.messages[0].HasAttachments)
+}
+
+func TestSemanticSearchPassesOperatorShapedNaturalLanguageThroughRaw(t *testing.T) {
+	searcher := &recordingSemanticSearcher{response: &query.SemanticMessageSearchResult{}}
+	model := NewBuilder().WithLevel(levelMessageList).Build()
+	model.semanticSearch = searcher
+	model.searchMode = searchModeSemantic
+	model.searchRequestID = 1
+	const naturalLanguage = "before:not-a-date explain message_type:sms invoices"
+
+	msg := model.loadSearch(naturalLanguage)()
+	result, ok := msg.(searchResultsMsg)
+	require.True(t, ok, "expected searchResultsMsg, got %T", msg)
+	require.NoError(t, result.err)
+	assert.Equal(t, naturalLanguage, searcher.request.Query)
+}
+
+func TestSemanticSearchLabelsItsActiveOnlyPopulation(t *testing.T) {
+	model := NewBuilder().WithLevel(levelMessageList).WithSize(120, 20).Build()
+	model.semanticSearch = &recordingSemanticSearcher{}
+	model.searchMode = searchModeSemantic
+	model.inlineSearchActive = true
+	model.searchInput.SetValue("invoice")
+
+	assert.Contains(t, model.View().Content, "Semantic: active messages only")
+
+	model.inlineSearchActive = false
+	model.searchQuery = "invoice"
+	assert.Contains(t, model.View().Content, "Semantic: active messages only")
+}
+
+func TestSemanticSearchDisablesListSorting(t *testing.T) {
+	assert := assert.New(t)
+	model := NewBuilder().WithLevel(levelMessageList).WithSize(120, 20).
+		WithMessages(
+			query.MessageSummary{ID: 2, Subject: "higher-ranked"},
+			query.MessageSummary{ID: 1, Subject: "lower-ranked"},
+		).WithActiveSearch("find the invoice", searchModeSemantic).Build()
+	model.inlineSearchActive = false
+	model.searchQuery = "find the invoice"
+	wantMessages := append([]query.MessageSummary(nil), model.messages...)
+	wantField := model.msgSortField
+	wantDirection := model.msgSortDirection
+
+	for _, sortKey := range []rune{'s', 'r', 'v'} {
+		got, cmd := applyMessageListKeyWithCmd(t, model, key(sortKey))
+		assert.Nil(cmd, "key %q must not reload semantic results", sortKey)
+		assert.Equal(wantMessages, got.messages)
+		assert.Equal(wantField, got.msgSortField)
+		assert.Equal(wantDirection, got.msgSortDirection)
+		assert.False(got.loading)
+	}
+
+	assert.NotContains(model.footerView(), "s sort")
+	assert.NotContains(model.messageListView(), "Date↓")
+}
+
+func TestSemanticSearchDisablesAggregateNavigation(t *testing.T) {
+	assert := assert.New(t)
+	wantMessages := []query.MessageSummary{
+		{ID: 2, Subject: "higher-ranked"},
+		{ID: 1, Subject: "lower-ranked"},
+	}
+
+	for _, navigationKey := range []rune{'\t', 'g', 't'} {
+		t.Run(string(navigationKey), func(t *testing.T) {
+			model := NewBuilder().WithLevel(levelMessageList).WithSize(120, 20).
+				WithMessages(wantMessages...).
+				WithActiveSearch("find the invoice", searchModeSemantic).Build()
+			model.inlineSearchActive = false
+			model.searchQuery = "find the invoice"
+			model.drillFilter = query.MessageFilter{Sender: "agent@example.test"}
+
+			got, cmd := applyMessageListKeyWithCmd(t, model, key(navigationKey))
+			assert.Nil(cmd, "key %q must not aggregate semantic results", navigationKey)
+			assert.Equal(levelMessageList, got.level)
+			assert.Equal("find the invoice", got.searchQuery)
+			assert.Equal(wantMessages, got.messages)
+			assert.False(got.loading)
 		})
 	}
 }
@@ -254,6 +621,53 @@ func TestSearchPaginationUpdatesContextStats(t *testing.T) {
 
 	assert.Len(t, m.messages, 100, "after append")
 	assertContextStats(t, m, 100, -1, -1)
+}
+
+func TestDeepSearchPaginationLoadsKnownRemainingPage(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	firstPage := makeMessages(searchPageSize)
+	secondPage := makeMessages(25)
+	for i := range secondPage {
+		secondPage[i].ID += searchPageSize
+	}
+	engine := newMockEngine(MockConfig{})
+	engine.SearchDeepWithStatsFunc = func(
+		_ context.Context, _ *search.Query, _ query.MessageFilter, limit, offset int,
+	) (*query.SearchFastResult, error) {
+		assertions.Equal(searchPageSize, limit)
+		assertions.Equal(searchPageSize, offset)
+		return &query.SearchFastResult{Messages: secondPage, TotalCount: 125}, nil
+	}
+	model := New(engine, Options{DataDir: t.TempDir()})
+	model.level = levelMessageList
+	model.messages = firstPage
+	model.searchQuery = "invoice"
+	model.searchMode = searchModeDeep
+	model.searchOffset = searchPageSize
+	model.searchTotalCount = 125
+	model.cursor = len(firstPage) - 1
+	model.loading = false
+
+	model, cmd := applyMessageListKeyWithCmd(t, model, tea.KeyPressMsg{Code: tea.KeyPgDown})
+	requirements.NotNil(cmd)
+	assertions.True(model.searchLoadingMore)
+	var result searchResultsMsg
+	found := false
+	for _, msg := range runBatchCommand(t, cmd) {
+		if searchResult, ok := msg.(searchResultsMsg); ok {
+			result = searchResult
+			found = true
+		}
+	}
+	requirements.True(found, "load-more command must return search results")
+	updated, _ := model.Update(result)
+	model = asModel(t, updated)
+
+	assertions.Len(model.messages, 125)
+	assertions.Equal(125, model.searchOffset)
+	assertions.Equal(int64(125), model.searchTotalCount)
+	assertions.False(model.searchLoadingMore)
 }
 
 // TestFastSearchPaginationTriggersOnNavigation verifies that cursor movement
@@ -958,19 +1372,6 @@ func TestDrillDownSearchBreadcrumbRoundTrip(t *testing.T) {
 	assertSearchQuery(t, m2, "important")
 }
 
-// TestDrillDownPreservesSearchQuery verifies that searchQuery persists
-// after drill-down so highlighting and filtering remain active.
-func TestDrillDownPreservesSearchQuery(t *testing.T) {
-	model := newTestModelWithRows(testAggregateRows)
-	model.level = levelAggregates
-	model.searchQuery = "alice"
-	model.cursor = 0
-
-	m := applyAggregateKey(t, model, keyEnter())
-
-	assertSearchQuery(t, m, "alice")
-}
-
 // TestSubAggregateDrillDownSearchBreadcrumbRoundTrip verifies the breadcrumb
 // round-trip through a sub-aggregate drill-down with active search.
 func TestSubAggregateDrillDownSearchBreadcrumbRoundTrip(t *testing.T) {
@@ -1390,5 +1791,223 @@ func TestSearchClearsStaleMessages(t *testing.T) {
 	assert.Nil(t, model.messages, "expected messages to be nil after search starts")
 }
 
-// TestHighlightedColumnsAligned verifies that highlighting search terms in
-// aggregate rows doesn't break column alignment.
+func TestAcceptedSearchActions(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mode   tuiMode
+		search searchModeKind
+		msg    tea.Msg
+		want   []string
+	}{
+		{"fast", modeEmail, searchModeFast, searchResultsMsg{requestID: 2, query: "needle"}, []string{"search_run:search_type:text"}},
+		{"deep", modeEmail, searchModeDeep, searchResultsMsg{requestID: 2, query: "needle", searchMode: searchModeDeep}, []string{"search_run:search_type:text"}},
+		{"semantic request keeps its type during fast editing", modeEmail, searchModeSemantic, searchResultsMsg{requestID: 2, query: "needle"}, []string{"search_run:search_type:hybrid"}},
+		{"stale matching query", modeEmail, searchModeFast, searchResultsMsg{requestID: 1, query: "needle"}, nil},
+		{"failed", modeEmail, searchModeFast, searchResultsMsg{requestID: 2, query: "needle", err: errors.New("offline")}, nil},
+		{"continuation", modeEmail, searchModeFast, searchResultsMsg{requestID: 2, query: "needle", append: true}, nil},
+		{"texts conversation", modeTexts, searchModeFast, textMessagesLoadedMsg{requestID: 2, query: "needle"}, []string{"search_run:search_type:text"}},
+		{"meetings", modeMeetings, searchModeFast, meetingSearchLoadedMsg{requestID: 2, query: "needle"}, []string{"search_run:search_type:text"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert, m, events := assert.New(t), NewBuilder().Build(), []string(nil)
+			m.width, m.height, m.mode, m.searchMode = 100, 24, tc.mode, tc.search
+			m.searchRequestID, m.textRequestID, m.meetingState.searchRequestID = 2, 2, 2
+			m.reportAction = func(_ context.Context, e, p, v string) error {
+				if e == "search_run" || e == "search_empty" {
+					events = append(events, e+":"+p+":"+v)
+				}
+				return nil
+			}
+			if tc.search == searchModeSemantic {
+				m.level, m.semanticSearch = levelMessageList, &recordingSemanticSearcher{response: &query.SemanticMessageSearchResult{}}
+				pending := m.loadSearch("needle")
+				m, _ = sendKey(t, m, key('/'))
+				assert.Equal(searchModeFast, m.searchMode)
+				tc.msg = pending()
+			}
+			_, cmd := m.Update(tc.msg)
+			if cmd != nil {
+				_ = runBatchCommand(t, cmd)
+			}
+			assert.Equal(tc.want, events)
+		})
+	}
+}
+
+func TestSubmittedSearchActions(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		mode                    tuiMode
+		loadedPreview, nonempty bool
+		query                   string
+		want                    []string
+	}{
+		{name: "submitted pending", want: []string{"search_run:search_type:text", "search_empty:search_type:text"}},
+		{name: "whitespace on empty aggregate", loadedPreview: true, query: " "},
+		{name: "submitted preview already loaded", loadedPreview: true, want: []string{"search_empty:search_type:text"}},
+		{name: "submitted texts", mode: modeTexts, want: []string{"search_run:search_type:text", "search_empty:search_type:text"}},
+		{name: "submitted meetings", mode: modeMeetings, want: []string{"search_run:search_type:text", "search_empty:search_type:text"}},
+		{name: "submitted nonempty", nonempty: true, want: []string{"search_run:search_type:text"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, events, apply := submittedSearchModel(t)
+			m.mode = tc.mode
+			if tc.query != "" {
+				m.searchInput.SetValue(tc.query)
+			}
+			if tc.loadedPreview {
+				m.searchQuery = m.searchInput.Value()
+			}
+			if tc.mode == modeMeetings {
+				m.inlineSearchActive = false
+				m.meetingState.searchActive = true
+				m.meetingState.searchInput.SetValue("needle")
+			}
+			m = apply(m, keyEnter())
+			require.False(t, m.inlineSearchActive)
+			if !tc.loadedPreview {
+				switch tc.mode {
+				case modeTexts:
+					m = apply(m, textSearchResultMsg{requestID: m.textRequestID, query: "needle"})
+				case modeMeetings:
+					m = apply(m, meetingSearchLoadedMsg{requestID: m.meetingState.searchRequestID, query: "needle"})
+				default:
+					var rows []query.AggregateRow
+					if tc.nonempty {
+						rows = []query.AggregateRow{{Key: "synthetic"}}
+					}
+					m = apply(m, dataLoadedMsg{requestID: m.aggregateRequestID, searchQuery: "needle", rows: rows})
+				}
+			}
+			assert.Equal(t, tc.want, *events)
+		})
+	}
+}
+
+func submittedSearchModel(t *testing.T) (Model, *[]string, func(Model, tea.Msg) Model) {
+	t.Helper()
+	m := NewBuilder().Build()
+	m.width, m.height, m.level, m.inlineSearchActive = 100, 24, levelAggregates, true
+	m.searchInput.SetValue("needle")
+	var events []string
+	m.reportAction = func(_ context.Context, e, p, v string) error {
+		if e == "search_run" || e == "search_empty" {
+			events = append(events, e+":"+p+":"+v)
+		}
+		return nil
+	}
+	apply := func(m Model, msg tea.Msg) Model {
+		updated, cmd := m.Update(msg)
+		m = asModel(t, updated)
+		if cmd != nil {
+			_ = runBatchCommand(t, cmd)
+		}
+		return m
+	}
+	return m, &events, apply
+}
+
+func TestSubmittedSearchLifecycle(t *testing.T) {
+	t.Run("failed preview then Enter", func(t *testing.T) {
+		m, events, apply := submittedSearchModel(t)
+		m.searchQuery = "needle"
+		m = apply(m, dataLoadedMsg{err: errors.New("synthetic preview failure")})
+		require.Equal(t, modalError, m.modal)
+		m, _ = sendKey(t, m, keyEsc())
+		m = apply(m, keyEnter())
+		require.False(t, m.inlineSearchActive)
+		assert.Empty(t, *events)
+	})
+	t.Run("error clears submission", func(t *testing.T) {
+		m, events, apply := submittedSearchModel(t)
+		m = apply(m, keyEnter())
+		m = apply(m, dataLoadedMsg{requestID: m.aggregateRequestID, searchQuery: "needle", err: errors.New("synthetic")})
+		m, _ = sendKey(t, m, keyEsc())
+		m, _ = sendKey(t, m, keyTab())
+		apply(m, dataLoadedMsg{requestID: m.aggregateRequestID, searchQuery: "needle"})
+		assert.Equal(t, []string{"search_run:search_type:text"}, *events)
+	})
+	t.Run("superseding preview", func(t *testing.T) {
+		m, events, apply := submittedSearchModel(t)
+		m = apply(m, keyEnter())
+		oldID := m.aggregateRequestID
+		m, _ = sendKey(t, m, key('/'))
+		m.searchInput.SetValue("needle")
+		updated, _ := m.Update(searchDebounceMsg{query: "needle", debounceID: m.inlineSearchDebounce})
+		m = asModel(t, updated)
+		m = apply(m, dataLoadedMsg{requestID: oldID, searchQuery: "needle"})
+		apply(m, dataLoadedMsg{requestID: m.aggregateRequestID, searchQuery: "needle"})
+		assert.Equal(t, []string{"search_run:search_type:text"}, *events)
+	})
+	t.Run("mode switch restores text query", func(t *testing.T) {
+		require := require.New(t)
+		m, events, apply := submittedSearchModel(t)
+		m = apply(m, keyEnter())
+		m.textEngine = meetingModeTextEngine{}
+		m.textState.level, m.textState.selectedConvID = textLevelTimeline, 701
+		m.textState.filter = query.TextFilter{SearchQuery: "needle"}
+		m, cmd := sendKey(t, m, key('m'))
+		require.Equal(modeTexts, m.mode)
+		require.NotNil(cmd)
+		for _, msg := range runBatchCommand(t, cmd) {
+			if reply, ok := msg.(textMessagesLoadedMsg); ok {
+				require.NoError(reply.err)
+				m = apply(m, reply)
+			}
+		}
+		assert.Equal(t, []string{"search_run:search_type:text"}, *events)
+	})
+	t.Run("reload after consumption", func(t *testing.T) {
+		m, events, apply := submittedSearchModel(t)
+		m = apply(m, keyEnter())
+		m = apply(m, dataLoadedMsg{requestID: m.aggregateRequestID, searchQuery: "needle"})
+		m, _ = sendKey(t, m, keyTab())
+		apply(m, dataLoadedMsg{requestID: m.aggregateRequestID, searchQuery: "needle"})
+		assert.Equal(t, []string{"search_run:search_type:text", "search_empty:search_type:text", "search_run:search_type:text"}, *events)
+	})
+}
+
+func TestSearchFilterRetryReportsAcceptedResults(t *testing.T) {
+	for _, level := range []viewLevel{levelAggregates, levelMessageList} {
+		t.Run(fmt.Sprint(level), func(t *testing.T) {
+			assert, require, m := assert.New(t), require.New(t), newTestModelWithRows(testAggregateRows)
+			m.level, m.searchMode, m.searchQuery = level, searchModeSemantic, "needle"
+			m.semanticSearch = &recordingSemanticSearcher{response: &query.SemanticMessageSearchResult{}}
+			calls := 0
+			m.reportAction = func(context.Context, string, string, string) error { calls++; return nil }
+			var failed tea.Msg = searchResultsMsg{query: "needle", err: errors.New("offline")}
+			if level == levelAggregates {
+				failed = dataLoadedMsg{searchQuery: "needle", err: errors.New("offline")}
+			}
+			m = sendMsg(t, m, failed)
+			require.Equal(modalError, m.modal)
+			m, _ = sendKey(t, m, keyEsc())
+			m, _ = sendKey(t, m, key('f'))
+			require.Equal(modalFilterToggle, m.modal)
+			m, _ = sendKey(t, m, key(' '))
+			m, cmd := sendKey(t, m, keyEnter())
+			require.True(m.filters.attachmentsOnly)
+			for _, result := range runBatchCommand(t, cmd) {
+				updated, report := m.Update(result)
+				m = asModel(t, updated)
+				if report != nil {
+					_ = runBatchCommand(t, report)
+				}
+			}
+			require.NoError(m.err)
+			assert.Equal(1, calls)
+		})
+	}
+}
+
+func TestSearchLiteralORWarning(t *testing.T) {
+	model := NewBuilder().WithLevel(levelMessageList).WithPageSize(20).WithSize(120, 30).Build()
+	model = resizeModel(t, model, 120, 30)
+	model.searchQuery = "from:@a.example OR from:@b.example"
+	assert.Contains(t, model.View().Content, "OR was matched as a literal word")
+	model.searchQuery = `"OR"`
+	assert.NotContains(t, model.View().Content, "OR was matched as a literal word")
+	model.searchQuery = "OR"
+	model.searchMode = searchModeSemantic
+	assert.NotContains(t, model.View().Content, "OR was matched as a literal word")
+}

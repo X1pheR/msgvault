@@ -1,8 +1,9 @@
 {
   "repository": "https://github.com/kenn-io/msgvault.git",
-  "release": "v0.19.3",
-  "commit": "e90bcdc5eeaeaf387ff68872601d0c382c184a9b",
+  "release": "v0.27.0",
+  "commit": "830ce8f4f9966aeeca595b1164278579ebabf555",
   "downstream_repository": "https://github.com/X1pheR/msgvault.git",
-  "downstream_release": "v0.19.3-x1pher.3",
-  "convergence_issue": "https://github.com/kenn-io/msgvault/issues/884"
+  "downstream_release": "v0.27.0-x1pher.1",
+  "convergence_issue": "https://github.com/kenn-io/msgvault/issues/884",
+  "release_state": "candidate"
 }

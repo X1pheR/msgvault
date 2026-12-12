@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/msgvault/internal/attachmentpolicy"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil"
 )
@@ -21,6 +22,44 @@ func captureAttachmentQueryLogs(t *testing.T) *bytes.Buffer {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return &logs
+}
+
+func TestMessageMIMEAttachmentsContextIncludesOccurrenceState(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	st := testutil.NewTestStore(t)
+	source, err := st.GetOrCreateSource("imap", "attachment-refs@example.test")
+	requirements.NoError(err)
+	conversationID, err := st.EnsureConversation(t.Context(), source.ID, "attachment-refs", "Attachment refs")
+	requirements.NoError(err)
+	messageID := insertStoreTestMessage(t, st, source.ID, conversationID, "attachment-refs-message")
+	hash := strings.Repeat("a", 64)
+	requirements.NoError(st.UpsertAttachmentRecord(t.Context(), messageID, store.AttachmentWrite{
+		Filename: "report.txt", MIMEType: "text/plain", StoragePath: "aa/" + hash,
+		ContentHash: hash, Size: 12, SourcePartKey: "mime:1", ContentID: "part@example.test",
+		Role: store.AttachmentRoleInline, RoleSource: store.AttachmentRoleSourceMIMEDisposition,
+		State: attachmentpolicy.StateStored,
+	}))
+	refs, err := st.MessageMIMEAttachmentsContext(t.Context(), messageID)
+	requirements.NoError(err)
+	requirements.Len(refs, 1)
+	assertions.Equal("report.txt", refs[0].Filename)
+	assertions.Equal("mime:1", refs[0].SourcePartKey)
+	assertions.Equal(attachmentpolicy.StateStored, refs[0].State)
+	assertions.Equal("part@example.test", refs[0].ContentID)
+}
+
+func persistedProviderRef(ref store.AttachmentRef) store.AttachmentRef {
+	if ref.Role == "" {
+		ref.Role = store.AttachmentRoleUnknown
+	}
+	if ref.RoleSource == "" {
+		ref.RoleSource = store.AttachmentRoleSourceUnknown
+	}
+	if ref.SourcePartKey == "" {
+		ref.SourcePartKey = ref.SourceAttachmentID
+	}
+	return ref
 }
 
 func TestListDiscordPendingAttachmentMessagesManyDownloadedUsesSingleQuery(t *testing.T) {
@@ -95,8 +134,8 @@ func TestListDiscordPendingAttachmentMessagesGroupsScopesAndOrders(t *testing.T)
 	pending, err := st.ListDiscordPendingAttachmentMessages(source.ID)
 	require.NoError(err)
 	assert.Equal([]store.DiscordPendingAttachmentMessage{
-		{MessageID: firstPendingID, SourceMessageID: "pending-first", ChatID: "channel-target"},
-		{MessageID: mixedPendingID, SourceMessageID: "pending-mixed", ChatID: "channel-target"},
+		{MessageID: firstPendingID, ConversationID: conversationID, SourceMessageID: "pending-first", ChatID: "channel-target"},
+		{MessageID: mixedPendingID, ConversationID: conversationID, SourceMessageID: "pending-mixed", ChatID: "channel-target"},
 	}, pending)
 }
 
@@ -107,6 +146,8 @@ func TestListDiscordAttachmentMessagesIncludesCompletedAndPendingInOneQuery(t *t
 	source, err := st.GetOrCreateSource("discord", "source-all-attachments")
 	require.NoError(err)
 	conversationID, err := st.EnsureConversationWithType(source.ID, "channel-all", "channel", "all")
+	require.NoError(err)
+	_, err = st.DB().ExecContext(t.Context(), st.Rebind(`UPDATE conversations SET participant_count = 12 WHERE id = ?`), conversationID)
 	require.NoError(err)
 	completedID := insertStoreTestMessage(t, st, source.ID, conversationID, "completed")
 	pendingID := insertStoreTestMessage(t, st, source.ID, conversationID, "pending")
@@ -132,11 +173,11 @@ func TestListDiscordAttachmentMessagesIncludesCompletedAndPendingInOneQuery(t *t
 	}}))
 
 	logs := captureAttachmentQueryLogs(t)
-	items, err := st.ListDiscordAttachmentMessages(source.ID)
+	items, err := st.ListDiscordAttachmentMessages(t.Context(), source.ID)
 	require.NoError(err)
 	assert.Equal([]store.DiscordPendingAttachmentMessage{
-		{MessageID: completedID, SourceMessageID: "completed", ChatID: "channel-all"},
-		{MessageID: pendingID, SourceMessageID: "pending", ChatID: "channel-all"},
+		{MessageID: completedID, ConversationID: conversationID, SourceMessageID: "completed", ChatID: "channel-all", ConversationType: "channel", ParticipantCount: 12},
+		{MessageID: pendingID, ConversationID: conversationID, SourceMessageID: "pending", ChatID: "channel-all", ConversationType: "channel", ParticipantCount: 12},
 	}, items)
 	assert.Equal(1, strings.Count(logs.String(), `"kind":"query"`), "all-attachment scan must use one query")
 }
@@ -176,8 +217,7 @@ func TestReplaceMessageDiscordAttachmentsPreservesDuplicateContentSourceIDs(t *t
 	assert.Equal(storagePath, got["discord:attachment-1"].StoragePath)
 	assert.Equal(storagePath, got["discord:attachment-2"].StoragePath)
 	assert.Equal(contentHash, got["discord:attachment-1"].ContentHash)
-	assert.Equal(contentHash, got["discord:attachment-2"].ContentHash,
-		"store reads must recover a duplicate alias hash from its trusted CAS path")
+	assert.Equal(contentHash, got["discord:attachment-2"].ContentHash)
 
 	message, err := st.GetMessage(messageID)
 	require.NoError(err)
@@ -191,17 +231,17 @@ func TestReplaceMessageDiscordAttachmentsPreservesDuplicateContentSourceIDs(t *t
 
 	remaining := got["discord:attachment-2"]
 	var storedHash string
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT COALESCE(content_hash, '') FROM attachments
 		WHERE message_id = ? AND source_attachment_id = ?
 	`), messageID, "discord:attachment-2").Scan(&storedHash))
-	require.Empty(storedHash, "schema-level duplicate alias must retain an empty hash")
+	assert.Equal(contentHash, storedHash,
+		"source-part identity permits duplicate occurrences to retain their canonical hash")
 	require.NoError(st.ReplaceMessageDiscordAttachments(messageID, []store.AttachmentRef{remaining}))
 	got, err = st.MessageDiscordAttachments(messageID)
 	require.NoError(err)
 	require.Len(got, 1)
-	assert.Equal(contentHash, got["discord:attachment-2"].ContentHash,
-		"a surviving local alias must be promoted to own the CAS hash")
+	assert.Equal(contentHash, got["discord:attachment-2"].ContentHash)
 }
 
 func TestReplaceMessageDiscordAttachmentsPersistsEmptyURLMarker(t *testing.T) {
@@ -224,15 +264,15 @@ func TestReplaceMessageDiscordAttachmentsPersistsEmptyURLMarker(t *testing.T) {
 	got, err := st.MessageDiscordAttachments(messageID)
 	require.NoError(err)
 	assert.Equal(map[string]store.AttachmentRef{
-		"discord:attachment-empty": {
+		"discord:attachment-empty": persistedProviderRef(store.AttachmentRef{
 			Filename: "unavailable.bin", MimeType: "application/octet-stream", Size: 42,
 			StoragePath: "discord:pending:attachment-empty", SourceAttachmentID: "discord:attachment-empty",
-		},
+		}),
 	}, got)
 	pending, err := st.ListDiscordPendingAttachmentMessages(source.ID)
 	require.NoError(err)
 	assert.Equal([]store.DiscordPendingAttachmentMessage{{
-		MessageID: messageID, SourceMessageID: "345678901234567890", ChatID: "234567890123456789",
+		MessageID: messageID, ConversationID: conversationID, SourceMessageID: "345678901234567890", ChatID: "234567890123456789",
 	}}, pending)
 }
 
@@ -275,16 +315,49 @@ func TestBeeperHashlessLocalPathRemainsPending(t *testing.T) {
 	pending, err := st.ListBeeperPendingAttachmentMessages(source.ID)
 	require.NoError(err)
 	assert.Equal([]store.BeeperPendingAttachmentMessage{{
-		MessageID: messageID, SourceMessageID: "message-1", ChatID: "chat-1",
+		MessageID: messageID, ConversationID: conversationID, SourceMessageID: "message-1", ChatID: "chat-1",
 	}}, pending)
 
-	refs, err := st.MessageBeeperAttachments(messageID)
+	refs, err := st.MessageBeeperAttachments(t.Context(), messageID)
 	require.NoError(err)
 	assert.Empty(refs["beeper:asset-1"].ContentHash)
 	message, err := st.GetMessage(messageID)
 	require.NoError(err)
 	require.Len(message.Attachments, 1)
 	assert.Empty(message.Attachments[0].ContentHash)
+}
+
+func TestBeeperUnavailableAttachmentIsNeverRetried(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	source, err := st.GetOrCreateSource("beeper", "synthetic-account")
+	require.NoError(err)
+	conversationID, err := st.EnsureConversationWithType(source.ID, "chat-1", "direct_chat", "synthetic chat")
+	require.NoError(err)
+	messageID := insertStoreTestMessage(t, st, source.ID, conversationID, "message-1")
+	require.NoError(st.ReplaceMessageBeeperAttachments(messageID, []store.AttachmentRef{{
+		StoragePath: "mxc://example.test/expired", SourceAttachmentID: "beeper:mxc://example.test/expired",
+		State: attachmentpolicy.StateUnavailable, SkipReason: attachmentpolicy.SkipSourceUnavailable,
+	}}))
+
+	retryable, err := st.ListBeeperRetryableAttachmentMessages(t.Context(), source.ID, attachmentpolicy.Policy{})
+	require.NoError(err)
+	assert.Empty(retryable)
+	pending, err := st.ListBeeperPendingAttachmentMessages(source.ID)
+	require.NoError(err)
+	assert.Empty(pending)
+
+	result, err := st.ApplyBeeperRetryableAttachmentPolicy(
+		t.Context(), source.ID, attachmentpolicy.Policy{Scope: attachmentpolicy.ScopeNone})
+	require.NoError(err)
+	assert.Zero(result.NewlySkipped)
+	assert.False(result.HasExcluded)
+	refs, err := st.MessageBeeperAttachments(t.Context(), messageID)
+	require.NoError(err)
+	ref := refs["beeper:mxc://example.test/expired"]
+	assert.Equal(attachmentpolicy.StateUnavailable, ref.State)
+	assert.Equal(attachmentpolicy.SkipSourceUnavailable, ref.SkipReason)
 }
 
 func TestSlackAliasRowsServeHashesThroughMessageAPI(t *testing.T) {
@@ -297,8 +370,7 @@ func TestSlackAliasRowsServeHashesThroughMessageAPI(t *testing.T) {
 	require.NoError(err)
 	messageID := insertStoreTestMessage(t, st, source.ID, conversationID, "C01:1.000100")
 
-	// Two Slack files sharing one CAS blob: normalization keeps the hash on
-	// the first row and writes the duplicate as a hashless alias.
+	// Two Slack source parts may retain the same canonical content hash.
 	contentHash := strings.Repeat("ab", 32)
 	casPath := contentHash[:2] + "/" + contentHash
 	require.NoError(st.ReplaceMessageSlackAttachments(messageID, []store.AttachmentRef{
@@ -306,16 +378,18 @@ func TestSlackAliasRowsServeHashesThroughMessageAPI(t *testing.T) {
 		{Filename: "copy.png", StoragePath: casPath, ContentHash: contentHash, SourceAttachmentID: "slack:F2", MediaType: "image"},
 	}))
 
-	// The message-detail API must serve BOTH attachments as accessible:
-	// the alias row's hash re-derives from its trusted CAS path.
+	// The message-detail API must serve both occurrences as accessible.
 	message, err := st.GetMessage(messageID)
 	require.NoError(err)
 	require.Len(message.Attachments, 2)
 	for _, att := range message.Attachments {
 		assert.Equal(contentHash, att.ContentHash,
-			"a Slack duplicate-content alias must stay accessible through the API (%s)", att.Filename)
+			"a duplicate-byte Slack occurrence must stay accessible through the API (%s)", att.Filename)
 		assert.Empty(att.URL)
 	}
+	retryable, err := st.ListSlackRetryableAttachmentMessages(source.ID, attachmentpolicy.Policy{})
+	require.NoError(err)
+	assert.Empty(retryable, "a hashless canonical CAS alias is already downloaded")
 }
 
 func TestReplaceAndListMessageDiscordAttachments(t *testing.T) {
@@ -351,6 +425,7 @@ func TestReplaceAndListMessageDiscordAttachments(t *testing.T) {
 			MediaType:          "image",
 			Width:              640,
 			Height:             480,
+			Metadata:           `{"source_url":"https://example.com/post/1"}`,
 		},
 		"discord:attachment-2": {
 			Filename:           "later.bin",
@@ -360,6 +435,9 @@ func TestReplaceAndListMessageDiscordAttachments(t *testing.T) {
 			SourceAttachmentID: "discord:attachment-2",
 		},
 	}
+	for key, ref := range want {
+		want[key] = persistedProviderRef(ref)
+	}
 	require.NoError(st.ReplaceMessageDiscordAttachments(messageID, []store.AttachmentRef{
 		want["discord:attachment-1"],
 		want["discord:attachment-2"],
@@ -367,6 +445,10 @@ func TestReplaceAndListMessageDiscordAttachments(t *testing.T) {
 
 	got, err := st.MessageDiscordAttachments(messageID)
 	require.NoError(err)
+	assert.JSONEq(want["discord:attachment-1"].Metadata, got["discord:attachment-1"].Metadata)
+	wantMetadata := want["discord:attachment-1"]
+	wantMetadata.Metadata = got["discord:attachment-1"].Metadata
+	want["discord:attachment-1"] = wantMetadata
 	assert.Equal(want, got)
 
 	keep := want["discord:attachment-2"]
@@ -376,9 +458,11 @@ func TestReplaceAndListMessageDiscordAttachments(t *testing.T) {
 	require.NoError(err)
 	assert.Equal(map[string]store.AttachmentRef{keep.SourceAttachmentID: keep}, got)
 
-	beeperGot, err := st.MessageBeeperAttachments(messageID)
+	beeperGot, err := st.MessageBeeperAttachments(t.Context(), messageID)
 	require.NoError(err)
-	assert.Equal(map[string]store.AttachmentRef{beeperRef.SourceAttachmentID: beeperRef}, beeperGot)
+	assert.Equal(map[string]store.AttachmentRef{
+		beeperRef.SourceAttachmentID: persistedProviderRef(beeperRef),
+	}, beeperGot)
 }
 
 func TestListDiscordPendingAttachmentMessages(t *testing.T) {
@@ -425,6 +509,7 @@ func TestListDiscordPendingAttachmentMessages(t *testing.T) {
 	require.NoError(err)
 	assert.Equal([]store.DiscordPendingAttachmentMessage{{
 		MessageID:       pendingMessageID,
+		ConversationID:  conversationID,
 		SourceMessageID: "345678901234567890",
 		ChatID:          "234567890123456789",
 	}}, items)
@@ -433,7 +518,134 @@ func TestListDiscordPendingAttachmentMessages(t *testing.T) {
 	require.NoError(err)
 	assert.Equal([]store.BeeperPendingAttachmentMessage{{
 		MessageID:       downloadedMessageID,
+		ConversationID:  conversationID,
 		SourceMessageID: "345678901234567891",
 		ChatID:          "234567890123456789",
 	}}, beeperItems)
+}
+
+func TestSetDiscordAttachmentMetadataPreservesMediaState(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	source, err := st.GetOrCreateSource("discord", "metadata-source")
+	require.NoError(err)
+	conversationID, err := st.EnsureConversationWithType(source.ID, "metadata-channel", "channel", "metadata")
+	require.NoError(err)
+	messageID := insertStoreTestMessage(t, st, source.ID, conversationID, "metadata-message")
+	hash := strings.Repeat("a", 64)
+	require.NoError(st.ReplaceMessageDiscordAttachments(messageID, []store.AttachmentRef{
+		{
+			Filename: "voice.ogg", MimeType: "audio/ogg", StoragePath: hash[:2] + "/" + hash,
+			ContentHash: hash, Size: 42, SourceAttachmentID: "discord:keep",
+		},
+		{SourceAttachmentID: "discord:stale", StoragePath: "discord:pending:stale"},
+	}))
+	_, err = st.DB().ExecContext(t.Context(), st.Rebind(`
+		UPDATE attachments
+		SET attachment_role = ?, role_source = ?, attachment_state = ?,
+		    attachment_skip_reason = ?, source_part_key = ?
+		WHERE message_id = ? AND source_attachment_id = ?
+	`), string(store.AttachmentRoleStandalone), string(store.AttachmentRoleSourceProviderExplicit),
+		string(attachmentpolicy.StateStored), "", "part-keep", messageID, "discord:keep")
+	require.NoError(err)
+	_, err = st.SetDiscordAttachmentMetadata(messageID, map[string]string{
+		"discord:keep":  `{"discord":{"waveform":"old"}}`,
+		"discord:stale": `{"discord":{}}`,
+	})
+	require.NoError(err)
+
+	type snapshot struct {
+		storagePath, contentHash, role, roleSource, state, skipReason, sourcePartKey, metadata string
+		size                                                                                   int64
+	}
+	read := func(id string) snapshot {
+		var got snapshot
+		require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
+			SELECT storage_path, COALESCE(content_hash, ''), size, attachment_role,
+			       role_source, COALESCE(attachment_state, ''), COALESCE(attachment_skip_reason, ''),
+			       COALESCE(source_part_key, ''), COALESCE(CAST(attachment_metadata AS TEXT), '')
+			FROM attachments WHERE message_id = ? AND source_attachment_id = ?
+		`), messageID, id).Scan(&got.storagePath, &got.contentHash, &got.size, &got.role,
+			&got.roleSource, &got.state, &got.skipReason, &got.sourcePartKey, &got.metadata))
+		return got
+	}
+	before := read("discord:keep")
+	changed, err := st.SetDiscordAttachmentMetadata(messageID, map[string]string{
+		"discord:keep": `{"discord":{"waveform":"new"}}`,
+	})
+	require.NoError(err)
+	assert.Equal(int64(2), changed)
+	after := read("discord:keep")
+	assert.Equal(before.storagePath, after.storagePath)
+	assert.Equal(before.contentHash, after.contentHash)
+	assert.Equal(before.size, after.size)
+	assert.Equal(before.role, after.role)
+	assert.Equal(before.roleSource, after.roleSource)
+	assert.Equal(before.state, after.state)
+	assert.Equal(before.skipReason, after.skipReason)
+	assert.Equal(before.sourcePartKey, after.sourcePartKey)
+	assert.JSONEq(`{"discord":{"waveform":"new"}}`, after.metadata)
+	assert.Empty(read("discord:stale").metadata)
+
+	changed, err = st.SetDiscordAttachmentMetadata(messageID, map[string]string{
+		"discord:keep": `{"discord":{"waveform":"new"}}`,
+	})
+	require.NoError(err)
+	assert.Equal(int64(0), changed)
+}
+
+func TestInlineRetryableMediaFailsClosedOnUnknownRoster(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+
+	st := testutil.NewTestStore(t)
+	source, err := st.GetOrCreateSource("inline", "api.inline.chat:user:42")
+	require.NoError(err)
+	conversationID, err := st.EnsureConversationWithType(source.ID, "chat:123", "group_chat", "Example group")
+	require.NoError(err)
+	messageID := insertStoreTestMessage(t, st, source.ID, conversationID, "chat:123:message:7")
+	refs := []store.AttachmentRef{{SourceAttachmentID: "inline:photo:70", Filename: "example.jpg", MediaType: "image",
+		StoragePath: "inline:pending:photo:70",
+		State:       attachmentpolicy.StateSkipped, SkipReason: attachmentpolicy.SkipParticipantThreshold}}
+	require.NoError(st.ReplaceMessageInlineProviderAttachments(messageID, refs))
+	stored, err := st.MessageInlineProviderAttachments(t.Context(), messageID)
+	require.NoError(err)
+	require.Contains(stored, "inline:photo:70")
+	assert.Equal(refs[0].SkipReason, stored["inline:photo:70"].SkipReason)
+	blocked, err := st.ListInlineProviderRetryableAttachmentMessages(t.Context(), source.ID, attachmentpolicy.Policy{MaxParticipants: 20})
+	require.NoError(err)
+	assert.Empty(blocked, "observed senders cannot stand in for a complete effective roster")
+	allowed, err := st.ListInlineProviderRetryableAttachmentMessages(t.Context(), source.ID, attachmentpolicy.Policy{})
+	require.NoError(err)
+	require.Len(allowed, 1)
+	assert.Equal(messageID, allowed[0].MessageID)
+	assert.Equal("chat:123", allowed[0].ChatID)
+}
+
+func TestInlineAttachmentReplacementRecomputesStatsAndPreservesOtherOccurrences(t *testing.T) {
+	assertions := assert.New(t)
+	requires := require.New(t)
+	st := testutil.NewTestStore(t)
+	source, err := st.GetOrCreateSource("inline", "api.inline.chat:user:42")
+	requires.NoError(err)
+	conversationID, err := st.EnsureConversationWithType(source.ID, "chat:1", "direct_chat", "Synthetic chat")
+	requires.NoError(err)
+	messageID := insertStoreTestMessage(t, st, source.ID, conversationID, "chat:1:message:1")
+	requires.NoError(st.UpsertAttachment(t.Context(), messageID, "legacy.txt", "text/plain", "legacy:1", "", 1))
+	var has bool
+	var count int
+	requires.NoError(st.ReplaceMessageInlineProviderAttachments(messageID, []store.AttachmentRef{{
+		SourceAttachmentID: "inline:document:1", StoragePath: "inline:pending:document:1", State: attachmentpolicy.StatePending,
+	}}))
+	requires.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`SELECT has_attachments, attachment_count FROM messages WHERE id = ?`), messageID).Scan(&has, &count))
+	assertions.True(has)
+	assertions.Equal(2, count)
+	requires.NoError(st.ReplaceMessageInlineProviderAttachments(messageID, nil))
+	requires.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`SELECT has_attachments, attachment_count FROM messages WHERE id = ?`), messageID).Scan(&has, &count))
+	assertions.True(has)
+	assertions.Equal(1, count)
+	refs, err := st.MessageInlineProviderAttachments(t.Context(), messageID)
+	requires.NoError(err)
+	assertions.Empty(refs)
 }

@@ -1,15 +1,19 @@
 package cmd
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
+	"io"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
 	"go.kenn.io/msgvault/internal/query"
+	"go.kenn.io/msgvault/internal/textutil"
 )
 
 // Common flag variables used across aggregate commands.
@@ -83,7 +87,7 @@ func outputAggregateTable(
 
 	for _, row := range rows {
 		_, _ = fmt.Fprintf(w, "%s\t%d\t%s\t%s\n",
-			truncate(row.Key, 40),
+			truncate(textutil.SanitizeTerminal(row.Key), 40),
 			row.Count,
 			formatSize(row.TotalSize),
 			formatSize(row.AttachmentSize),
@@ -135,8 +139,29 @@ func formatSize(bytes int64) string {
 	}
 }
 
+// formatCount formats a number with thousand separators.
+func formatCount(n int64) string {
+	if n < 1000 {
+		return strconv.FormatInt(n, 10)
+	}
+
+	// Format with commas
+	s := strconv.FormatInt(n, 10)
+	result := make([]byte, 0, len(s)+(len(s)-1)/3)
+	for i := range len(s) {
+		if i > 0 && (len(s)-i)%3 == 0 {
+			result = append(result, ',')
+		}
+		result = append(result, s[i]) // s is ASCII decimal digits
+	}
+	return string(result)
+}
+
 func printJSON(v any) error {
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	return enc.Encode(v)
+	return printJSONTo(os.Stdout, v)
+}
+
+func printJSONTo(w io.Writer, value any) error {
+	encoder := jsontext.NewEncoder(w, jsontext.WithIndentPrefix(""), jsontext.WithIndent("  "))
+	return json.MarshalEncode(encoder, value, json.Deterministic(true))
 }

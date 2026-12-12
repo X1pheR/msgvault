@@ -8,27 +8,60 @@ import (
 	"go.kenn.io/msgvault/internal/daemonclient"
 )
 
-var updateDisplayName string
+var (
+	updateDisplayName     string
+	updateAccountSourceID int64
+)
 
-var updateAccountCmd = &cobra.Command{
-	Use:   "update-account <email>",
-	Short: "Update account settings",
-	Long: `Update settings for an existing account.
+var updateAccountCmd = newUpdateAccountCmd()
 
-Currently supports updating the display name for an account.
+func newUpdateAccountCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "update-account [account]",
+		Short: "Update account settings",
+		Long: `Update settings for an existing account.
+
+Set a display name or archive alias. Provider credentials and identifiers
+remain unchanged. Beeper sources can be marked history-only, or have their
+re-anchor marker accepted after manual verification.
 
 Examples:
   msgvault update-account you@gmail.com --display-name "Work"
-  msgvault update-account you@gmail.com --display-name "Personal Email"`,
-	Args: cobra.ExactArgs(1),
-	RunE: runUpdateAccount,
+  msgvault update-account --source-id 42 --display-name "Personal Email"`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: runUpdateAccount,
+	}
+	cmd.Flags().StringVar(&updateDisplayName, "display-name", "", "Set the display name for the account")
+	cmd.Flags().Int64Var(&updateAccountSourceID, "source-id", 0, "Exact source ID to update")
+	cmd.Flags().String("alias", "", "Set an archive alias")
+	cmd.Flags().Bool("history-only", false, "Exclude a Beeper source from scheduled sync")
+	cmd.Flags().Bool("accept-reanchor", false, "Accept manual anchor verification and clear the Beeper marker")
+	return cmd
 }
 
 func runUpdateAccount(cmd *cobra.Command, args []string) error {
-	email := args[0]
-
-	if updateDisplayName == "" {
-		return usageErr(cmd, errors.New("nothing to update: use --display-name to set a display name"))
+	acceptReanchor, _ := cmd.Flags().GetBool("accept-reanchor")
+	if updateDisplayName == "" && !cmd.Flags().Changed("alias") && !cmd.Flags().Changed("history-only") && !acceptReanchor {
+		return usageErr(cmd, errors.New("nothing to update: set a display name, alias, history-only, or accept-reanchor"))
+	}
+	if cmd.Flags().Changed("alias") {
+		alias, _ := cmd.Flags().GetString("alias")
+		if alias == "" {
+			return usageErr(cmd, errors.New("alias must be nonempty"))
+		}
+	}
+	account := ""
+	if len(args) == 1 {
+		account = args[0]
+	}
+	sourceIDSet := cmd.Flags().Changed("source-id")
+	switch {
+	case sourceIDSet && updateAccountSourceID <= 0:
+		return usageErr(cmd, errors.New("source ID must be positive"))
+	case sourceIDSet && account != "":
+		return usageErr(cmd, errors.New("account and source ID are mutually exclusive"))
+	case !sourceIDSet && account == "":
+		return usageErr(cmd, errors.New("account or source ID is required"))
 	}
 
 	st, _, err := OpenHTTPStore(cmd.Context())
@@ -37,20 +70,36 @@ func runUpdateAccount(cmd *cobra.Command, args []string) error {
 	}
 	defer func() { _ = st.Close() }()
 
+	var alias *string
+	if cmd.Flags().Changed("alias") {
+		value, _ := cmd.Flags().GetString("alias")
+		alias = &value
+	}
+	var historyOnly *bool
+	if cmd.Flags().Changed("history-only") {
+		value, _ := cmd.Flags().GetBool("history-only")
+		historyOnly = &value
+	}
 	result, err := st.UpdateCLIAccount(cmd.Context(), daemonclient.CLIAccountUpdateRequest{
-		Email:       email,
+		Email:       account,
+		SourceID:    updateAccountSourceID,
+		SourceIDSet: sourceIDSet,
 		DisplayName: updateDisplayName,
+		Alias:       alias, HistoryOnly: historyOnly, AcceptReanchor: acceptReanchor,
 	})
 	if err != nil {
 		return err
 	}
 
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Updated account %s: display name set to %q\n",
-		result.Email, result.DisplayName)
+	if alias == nil && historyOnly == nil && !acceptReanchor {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Updated account %s: display name set to %q\n", result.Email, result.DisplayName)
+		return nil
+	}
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Updated account %s: display name %q, alias %q, history-only %t, re-anchor required %t\n",
+		result.Email, result.DisplayName, result.Alias, result.HistoryOnly, result.ReanchorRequired)
 	return nil
 }
 
 func init() {
 	rootCmd.AddCommand(updateAccountCmd)
-	updateAccountCmd.Flags().StringVar(&updateDisplayName, "display-name", "", "Set the display name for the account")
 }

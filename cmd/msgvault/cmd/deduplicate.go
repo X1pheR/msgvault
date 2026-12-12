@@ -6,10 +6,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -63,7 +64,7 @@ Scope:
                         is local-only and reversible with --undo;
                         --delete-dups-from-source-server only stages
                         remote deletion when the loser and the survivor
-                        share a source (same-source-only).
+                        share a source and matching normalized raw MIME.
   (no flag)             Dedup runs per-account independently for every
                         account. Source boundaries are never crossed.
 
@@ -94,6 +95,12 @@ var (
 )
 
 func runDeduplicate(cmd *cobra.Command, _ []string) error {
+	state := invocationFromCommand(cmd)
+	if state == nil || state.cfg == nil {
+		return errors.New("configuration is unavailable")
+	}
+	cfg := state.cfg
+	logger := state.logger
 	if !isDaemonCLISubprocess() {
 		if deduplicateCanUseDaemonRunner() {
 			return runDaemonCLICommandHTTPFromCobra(cmd, nil)
@@ -101,7 +108,7 @@ func runDeduplicate(cmd *cobra.Command, _ []string) error {
 		return runDeduplicateInteractiveHTTP(cmd)
 	}
 
-	st, cleanup, err := openWritableStoreAndInit()
+	st, cleanup, err := openWritableStoreAndInitForInvocation(cmd.Context(), state)
 	if err != nil {
 		return err
 	}
@@ -128,7 +135,7 @@ func runDeduplicate(cmd *cobra.Command, _ []string) error {
 		var allStillRunning []string
 		var undoErrs []error
 		for _, batchID := range dedupUndo {
-			restored, stillRunning, err := engine.Undo(batchID)
+			restored, stillRunning, err := engine.Undo(cmd.Context(), batchID)
 			// Undo is best-effort: database rows may have been restored
 			// even if cancelling pending manifests failed. Always report
 			// the restored count and any still-running manifests before
@@ -154,7 +161,7 @@ func runDeduplicate(cmd *cobra.Command, _ []string) error {
 		preferenceWarnings = nil
 	}
 	preference := deduplicateSourcePreference(dedupPrefer, preferenceWarnings)
-	scope, err := resolveDeduplicateScope(st, deduplicateScopeRequest{
+	scope, err := resolveDeduplicateScope(cmd.Context(), st, deduplicateScopeRequest{
 		Account:    dedupAccount,
 		Collection: dedupCollection,
 		SourceID:   dedupSourceID,
@@ -175,7 +182,7 @@ func runDeduplicate(cmd *cobra.Command, _ []string) error {
 	}
 
 	if len(scope.SourceIDs) > 0 {
-		bySource, err := loadPerSourceIdentities(st, scope.SourceIDs)
+		bySource, err := loadPerSourceIdentities(cmd.Context(), st, scope.SourceIDs)
 		if err != nil {
 			return fmt.Errorf("load per-source identities: %w", err)
 		}
@@ -193,7 +200,7 @@ func runDeduplicate(cmd *cobra.Command, _ []string) error {
 	if len(scope.SourceIDs) == 0 {
 		// Per-source path constructs its own scoped engines per
 		// source, so no top-level engine is needed here.
-		return runDeduplicatePerSource(cmd, st, dbPath, config)
+		return runDeduplicatePerSource(cmd, st, dbPath, config, logger)
 	}
 
 	// Single-account/single-collection path uses one engine shared
@@ -292,37 +299,50 @@ func runDeduplicateInteractiveHTTP(cmd *cobra.Command) error {
 }
 
 func printDeduplicateBackfillPromptNote(cmd *cobra.Command, item daemonclient.CLIDeduplicatePlanItem) {
-	if item.BackfilledCount <= 0 {
-		return
-	}
-	out := cmd.OutOrStdout()
-	if item.SourceID > 0 {
-		_, _ = fmt.Fprintf(
-			out,
-			"\nNote: scan already backfilled %d rfc822_message_id value(s) for %s from "+
-				"stored MIME. This is metadata derivation and is kept regardless of your answer.\n",
-			item.BackfilledCount,
-			item.ScopeLabel,
-		)
+	printDeduplicateBackfillPromptNoteTo(cmd.OutOrStdout(), item.PendingBackfillCount)
+}
+
+func printDeduplicateBackfillPromptNoteTo(out io.Writer, pending int64) {
+	if pending == 0 {
 		return
 	}
 	_, _ = fmt.Fprintf(
 		out,
-		"\nNote: scan already backfilled %d rfc822_message_id value(s) from stored MIME. "+
-			"This is metadata derivation and is kept regardless of your answer.\n",
-		item.BackfilledCount,
+		"\nThis will derive %d RFC822 Message-ID value(s) from stored MIME after confirmation. "+
+			"If that reveals a different duplicate plan, no messages will be hidden; "+
+			"rerun deduplicate to review it.\n",
+		pending,
 	)
 }
 
 func printDeduplicatePrompt(cmd *cobra.Command, item daemonclient.CLIDeduplicatePlanItem) {
-	out := cmd.OutOrStdout()
+	scopeLabel := ""
 	if item.SourceID > 0 {
+		scopeLabel = item.ScopeLabel
+	}
+	printDeduplicateConfirmationPrompt(cmd.OutOrStdout(), scopeLabel, item.DuplicateMessages)
+}
+
+func printDeduplicateConfirmationPrompt(out io.Writer, scopeLabel string, duplicateMessages int) {
+	if duplicateMessages == 0 {
+		if scopeLabel != "" {
+			_, _ = fmt.Fprintf(
+				out,
+				"\nProceed with RFC822 Message-ID derivation for %s? [y/N]: ",
+				scopeLabel,
+			)
+			return
+		}
+		_, _ = fmt.Fprint(out, "\nProceed with RFC822 Message-ID derivation? [y/N]: ")
+		return
+	}
+	if scopeLabel != "" {
 		_, _ = fmt.Fprintf(
 			out,
 			"\nProceed with deduplication for %s? This will hide %d duplicates "+
 				"(reversible with --undo). [y/N]: ",
-			item.ScopeLabel,
-			item.DuplicateMessages,
+			scopeLabel,
+			duplicateMessages,
 		)
 		return
 	}
@@ -330,7 +350,7 @@ func printDeduplicatePrompt(cmd *cobra.Command, item daemonclient.CLIDeduplicate
 		out,
 		"\nProceed with deduplication? This will hide %d duplicates "+
 			"(reversible with --undo). [y/N]: ",
-		item.DuplicateMessages,
+		duplicateMessages,
 	)
 }
 
@@ -365,10 +385,10 @@ func deduplicateSourcePreference(prefer string, warnings io.Writer) []string {
 	return preference
 }
 
-func resolveDeduplicateScope(st *store.Store, req deduplicateScopeRequest) (deduplicateScope, error) {
+func resolveDeduplicateScope(ctx context.Context, st *store.Store, req deduplicateScopeRequest) (deduplicateScope, error) {
 	switch {
 	case req.SourceID > 0:
-		src, err := st.GetSourceByID(req.SourceID)
+		src, err := st.GetSourceByIDContext(ctx, req.SourceID)
 		if err != nil {
 			return deduplicateScope{}, fmt.Errorf("load source %d: %w", req.SourceID, err)
 		}
@@ -380,7 +400,7 @@ func resolveDeduplicateScope(st *store.Store, req deduplicateScopeRequest) (dedu
 			DisplayName: src.Identifier,
 		}, nil
 	case req.Account != "":
-		scope, err := ResolveEmailAccountFlag(st, req.Account)
+		scope, err := ResolveEmailAccountFlag(ctx, st, req.Account)
 		if err != nil {
 			return deduplicateScope{}, err
 		}
@@ -397,14 +417,14 @@ func resolveDeduplicateScope(st *store.Store, req deduplicateScopeRequest) (dedu
 		if err != nil {
 			return deduplicateScope{}, err
 		}
-		sourceIDs, err := dedupEligibleSourceIDs(st, scope.SourceIDs())
+		sourceIDs, err := dedupEligibleSourceIDs(ctx, st, scope.SourceIDs())
 		if err != nil {
 			return deduplicateScope{}, err
 		}
 		if len(sourceIDs) == 0 {
 			return deduplicateScope{}, opserr.Invalid(fmt.Errorf("--collection %q has no member accounts", req.Collection))
 		}
-		intro, err := deduplicateCollectionIntro(st, scope.DisplayName(), sourceIDs)
+		intro, err := deduplicateCollectionIntro(ctx, st, scope.DisplayName(), sourceIDs)
 		if err != nil {
 			return deduplicateScope{}, err
 		}
@@ -419,8 +439,8 @@ func resolveDeduplicateScope(st *store.Store, req deduplicateScopeRequest) (dedu
 	}
 }
 
-func deduplicateCollectionIntro(st *store.Store, displayName string, sourceIDs []int64) (string, error) {
-	allSources, err := st.ListSources("")
+func deduplicateCollectionIntro(ctx context.Context, st *store.Store, displayName string, sourceIDs []int64) (string, error) {
+	allSources, err := st.ListSourcesContext(ctx, "")
 	if err != nil {
 		return "", fmt.Errorf("list sources: %w", err)
 	}
@@ -440,7 +460,7 @@ func deduplicateCollectionIntro(st *store.Store, displayName string, sourceIDs [
 	if len(memberNames) > 1 {
 		out.WriteString(
 			"  Note: cross-source dedup is reversible (--undo); " +
-				"remote deletion stays same-source-only. " +
+				"remote deletion requires equivalent same-source raw MIME. " +
 				"Re-run with --dry-run to preview.\n",
 		)
 	}
@@ -452,9 +472,15 @@ func planCLIDeduplicate(
 	st *store.Store,
 	req api.CLIDeduplicatePlanRequest,
 ) (api.CLIDeduplicatePlanResponse, error) {
+	state := invocationFromContext(ctx)
+	if state == nil || state.cfg == nil || state.logger == nil {
+		return api.CLIDeduplicatePlanResponse{}, errors.New("configuration is unavailable")
+	}
+	cfg := state.cfg
+	logger := state.logger
 	preference := deduplicateSourcePreference(req.Prefer, nil)
 	deletionsDir := filepath.Join(cfg.Data.DataDir, "deletions")
-	scope, err := resolveDeduplicateScope(st, deduplicateScopeRequest{
+	scope, err := resolveDeduplicateScope(ctx, st, deduplicateScopeRequest{
 		Account:    req.Account,
 		Collection: req.Collection,
 	})
@@ -473,7 +499,7 @@ func planCLIDeduplicate(
 	base.AccountSourceIDs = scope.SourceIDs
 	base.Account = scope.DisplayName
 	base.ScopeIsCollection = scope.IsCollection
-	bySource, err := loadPerSourceIdentities(st, scope.SourceIDs)
+	bySource, err := loadPerSourceIdentities(ctx, st, scope.SourceIDs)
 	if err != nil {
 		return api.CLIDeduplicatePlanResponse{}, fmt.Errorf("load per-source identities: %w", err)
 	}
@@ -494,7 +520,12 @@ func planCLIDeduplicatePerSource(
 	st *store.Store,
 	base dedup.Config,
 ) (api.CLIDeduplicatePlanResponse, error) {
-	sources, err := st.ListSources("")
+	state := invocationFromContext(ctx)
+	if state == nil || state.logger == nil {
+		return api.CLIDeduplicatePlanResponse{}, errors.New("configuration is unavailable")
+	}
+	logger := state.logger
+	sources, err := st.ListSourcesContext(ctx, "")
 	if err != nil {
 		return api.CLIDeduplicatePlanResponse{}, fmt.Errorf("list sources: %w", err)
 	}
@@ -513,7 +544,7 @@ func planCLIDeduplicatePerSource(
 		cfgScoped := base
 		cfgScoped.AccountSourceIDs = []int64{src.ID}
 		cfgScoped.Account = src.Identifier
-		bySource, err := loadPerSourceIdentities(st, []int64{src.ID})
+		bySource, err := loadPerSourceIdentities(ctx, st, []int64{src.ID})
 		if err != nil {
 			return api.CLIDeduplicatePlanResponse{}, fmt.Errorf("load identities for %s: %w", src.Identifier, err)
 		}
@@ -554,29 +585,31 @@ func planCLIDeduplicateItem(
 		out.WriteString("Scanning for duplicate messages...\n")
 		out.WriteString(engine.FormatMethodology())
 	}
-	if sourceID == 0 || report.DuplicateGroups > 0 || report.BackfilledCount != 0 {
+	if sourceID == 0 || report.DuplicateGroups > 0 || report.BackfillCandidates > 0 {
 		out.WriteString(engine.FormatReport(report))
 	}
 	if sourceID == 0 && report.DuplicateGroups == 0 {
 		out.WriteString("\nNo duplicates found.\n")
 	}
-	fingerprint, err := deduplicatePlanFingerprint(cfgScoped, report)
+	fingerprint, err := deduplicatePlanFingerprint(ctx, cfgScoped, report)
 	if err != nil {
 		return api.CLIDeduplicatePlanItem{}, err
 	}
 	return api.CLIDeduplicatePlanItem{
-		SourceID:          sourceID,
-		ScopeLabel:        scopeLabel,
-		ScopeIsCollection: scopeIsCollection,
-		Stdout:            out.String(),
-		DuplicateMessages: report.DuplicateMessages,
-		BackfilledCount:   report.BackfilledCount,
-		PlanFingerprint:   fingerprint,
-		NeedsConfirmation: report.DuplicateGroups > 0,
+		SourceID:             sourceID,
+		ScopeLabel:           scopeLabel,
+		ScopeIsCollection:    scopeIsCollection,
+		Stdout:               out.String(),
+		DuplicateMessages:    report.DuplicateMessages,
+		PendingBackfillCount: report.PendingRFC822IDBackfill(),
+		PlanFingerprint:      fingerprint,
+		NeedsConfirmation:    report.DuplicateGroups > 0 || report.PendingRFC822IDBackfill() > 0,
 	}, nil
 }
 
-func deduplicatePlanFingerprint(cfgScoped dedup.Config, report *dedup.Report) (string, error) {
+func deduplicatePlanFingerprint(
+	ctx context.Context, cfgScoped dedup.Config, report *dedup.Report,
+) (string, error) {
 	type fingerprintGroup struct {
 		Key          string  `json:"key"`
 		KeyType      string  `json:"key_type"`
@@ -584,13 +617,15 @@ func deduplicatePlanFingerprint(cfgScoped dedup.Config, report *dedup.Report) (s
 		DuplicateIDs []int64 `json:"duplicate_ids"`
 	}
 	type fingerprintPayload struct {
-		SourceIDs           []int64            `json:"source_ids"`
-		Account             string             `json:"account"`
-		ScopeIsCollection   bool               `json:"scope_is_collection"`
-		ContentHashFallback bool               `json:"content_hash_fallback"`
-		DeleteFromSource    bool               `json:"delete_from_source"`
-		SourcePreference    []string           `json:"source_preference"`
-		Groups              []fingerprintGroup `json:"groups"`
+		SourceIDs             []int64                      `json:"source_ids"`
+		Account               string                       `json:"account"`
+		ScopeIsCollection     bool                         `json:"scope_is_collection"`
+		ContentHashFallback   bool                         `json:"content_hash_fallback"`
+		DeleteFromSource      bool                         `json:"delete_from_source"`
+		SourcePreference      []string                     `json:"source_preference"`
+		BackfillPlanDigest    string                       `json:"backfill_plan_digest"`
+		Groups                []fingerprintGroup           `json:"groups"`
+		RemoteDeletionTargets []dedup.RemoteDeletionTarget `json:"remote_deletion_targets,omitempty"`
 	}
 	payload := fingerprintPayload{
 		SourceIDs:           append([]int64(nil), cfgScoped.AccountSourceIDs...),
@@ -599,8 +634,16 @@ func deduplicatePlanFingerprint(cfgScoped dedup.Config, report *dedup.Report) (s
 		ContentHashFallback: cfgScoped.ContentHashFallback,
 		DeleteFromSource:    cfgScoped.DeleteDupsFromSourceServer,
 		SourcePreference:    append([]string(nil), cfgScoped.SourcePreference...),
+		BackfillPlanDigest:  report.BackfillPlanDigest,
 	}
 	slices.Sort(payload.SourceIDs)
+	if cfgScoped.DeleteDupsFromSourceServer {
+		var err error
+		payload.RemoteDeletionTargets, err = dedup.PlannedRemoteDeletionTargets(ctx, report)
+		if err != nil {
+			return "", fmt.Errorf("plan remote deletion targets: %w", err)
+		}
+	}
 	for _, group := range report.Groups {
 		if len(group.Messages) == 0 || group.Survivor < 0 || group.Survivor >= len(group.Messages) {
 			continue
@@ -628,7 +671,7 @@ func deduplicatePlanFingerprint(cfgScoped dedup.Config, report *dedup.Report) (s
 		}
 		return payload.Groups[i].SurvivorID < payload.Groups[j].SurvivorID
 	})
-	data, err := json.Marshal(payload)
+	data, err := json.Marshal(payload, json.Deterministic(true))
 	if err != nil {
 		return "", fmt.Errorf("marshal dedup plan fingerprint: %w", err)
 	}
@@ -652,11 +695,13 @@ func parseDedupSourcePlans(values []string) (map[int64]string, error) {
 	return out, nil
 }
 
-func validateDeduplicatePlanFingerprint(cfgScoped dedup.Config, report *dedup.Report, expected string) error {
+func validateDeduplicatePlanFingerprint(
+	ctx context.Context, cfgScoped dedup.Config, report *dedup.Report, expected string,
+) error {
 	if expected == "" {
 		return errors.New("dedup confirmed plan did not include a fingerprint")
 	}
-	got, err := deduplicatePlanFingerprint(cfgScoped, report)
+	got, err := deduplicatePlanFingerprint(ctx, cfgScoped, report)
 	if err != nil {
 		return err
 	}
@@ -671,7 +716,9 @@ func runDeduplicatePerSource(
 	st *store.Store,
 	dbPath string,
 	cfgBase dedup.Config,
+	logger *slog.Logger,
 ) error {
+	logger = repairLogger(logger)
 	sources, err := st.ListSources("")
 	if err != nil {
 		return fmt.Errorf("list sources: %w", err)
@@ -717,7 +764,7 @@ func runDeduplicatePerSource(
 		cfgScoped := cfgBase
 		cfgScoped.AccountSourceIDs = []int64{src.ID}
 		cfgScoped.Account = src.Identifier
-		bySource, err := loadPerSourceIdentities(st, []int64{src.ID})
+		bySource, err := loadPerSourceIdentities(cmd.Context(), st, []int64{src.ID})
 		if err != nil {
 			return fmt.Errorf("load identities for %s: %w", src.Identifier, err)
 		}
@@ -732,22 +779,20 @@ func runDeduplicatePerSource(
 			return fmt.Errorf("scan %s: %w", src.Identifier, err)
 		}
 		if dedupPlanConfirmed {
-			if err := validateDeduplicatePlanFingerprint(cfgScoped, report, expectedFingerprint); err != nil {
+			if err := validateDeduplicatePlanFingerprint(cmd.Context(), cfgScoped, report, expectedFingerprint); err != nil {
 				return err
 			}
 		}
-		if report.DuplicateGroups == 0 {
+		hasExecutableWork := report.DuplicateGroups > 0 || report.PendingRFC822IDBackfill() > 0
+		if !hasExecutableWork {
 			if dedupPlanConfirmed {
 				return errors.New("deduplication plan changed; rerun deduplicate")
 			}
-			// Scan can backfill rfc822_message_id even when no duplicate
-			// groups are produced (idempotent metadata derivation). Report
-			// that side effect so the user knows the scan did something
-			// before falling through to the "No duplicates." message.
-			if report.BackfilledCount != 0 {
+			if report.BackfillCandidates > 0 {
 				fmt.Print(engineScoped.FormatReport(report))
+			} else {
+				fmt.Println("  No duplicates.")
 			}
-			fmt.Println("  No duplicates.")
 			fmt.Println()
 			continue
 		}
@@ -762,26 +807,8 @@ func runDeduplicatePerSource(
 		}
 
 		if !dedupYes && !dedupPlanConfirmed {
-			// See runDeduplicateOnce for the rationale on the
-			// rfc822-backfill note: scan already performed it
-			// (idempotent metadata derivation) regardless of the
-			// answer below, so the prompt explicitly scopes "hide N
-			// duplicates" to the merge that follows.
-			if report.BackfilledCount > 0 {
-				fmt.Printf(
-					"\nNote: scan already backfilled %d "+
-						"rfc822_message_id value(s) for %s from "+
-						"stored MIME. This is metadata derivation "+
-						"and is kept regardless of your answer.\n",
-					report.BackfilledCount, src.Identifier,
-				)
-			}
-			fmt.Printf(
-				"\nProceed with deduplication for %s? "+
-					"This will hide %d duplicates "+
-					"(reversible with --undo). [y/N]: ",
-				src.Identifier, report.DuplicateMessages,
-			)
+			printDeduplicateBackfillPromptNoteTo(os.Stdout, report.PendingRFC822IDBackfill())
+			printDeduplicateConfirmationPrompt(os.Stdout, src.Identifier, report.DuplicateMessages)
 			ok, err := readDedupYesNo(promptReader)
 			if err != nil {
 				return err
@@ -812,6 +839,7 @@ func runDeduplicatePerSource(
 			dedup.SanitizeFilenameComponent(src.Identifier),
 			randomBatchToken(),
 		)
+		printDedupExecutionPrelude(report)
 		summary, err := engineScoped.Execute(
 			cmd.Context(), report, batchID,
 		)
@@ -828,7 +856,9 @@ func runDeduplicatePerSource(
 			printAccumulatedUndoHint(executedBatches)
 			return fmt.Errorf("execute %s: %w", src.Identifier, err)
 		}
-		executedBatches = append(executedBatches, summary.BatchID)
+		if summary.GroupsMerged > 0 {
+			executedBatches = append(executedBatches, summary.BatchID)
+		}
 		printDedupSummary(summary)
 		fmt.Println()
 	}
@@ -847,10 +877,10 @@ func runDeduplicatePerSource(
 	return nil
 }
 
-func dedupEligibleSourceIDs(st *store.Store, sourceIDs []int64) ([]int64, error) {
+func dedupEligibleSourceIDs(ctx context.Context, st *store.Store, sourceIDs []int64) ([]int64, error) {
 	ids := make([]int64, 0, len(sourceIDs))
 	for _, id := range sourceIDs {
-		src, err := st.GetSourceByID(id)
+		src, err := st.GetSourceByIDContext(ctx, id)
 		if err != nil {
 			return nil, fmt.Errorf("load source %d: %w", id, err)
 		}
@@ -895,7 +925,7 @@ func runDeduplicateOnce(
 		return fmt.Errorf("scan: %w", err)
 	}
 	if dedupPlanConfirmed {
-		if err := validateDeduplicatePlanFingerprint(cfgScoped, report, dedupPlanFingerprint); err != nil {
+		if err := validateDeduplicatePlanFingerprint(cmd.Context(), cfgScoped, report, dedupPlanFingerprint); err != nil {
 			return err
 		}
 	}
@@ -909,7 +939,8 @@ func runDeduplicateOnce(
 		fmt.Println("\nDry run complete. No changes made.")
 		return nil
 	}
-	if report.DuplicateGroups == 0 {
+	hasExecutableWork := report.DuplicateGroups > 0 || report.PendingRFC822IDBackfill() > 0
+	if !hasExecutableWork {
 		if dedupPlanConfirmed {
 			return errors.New("deduplication plan changed; rerun deduplicate")
 		}
@@ -918,26 +949,8 @@ func runDeduplicateOnce(
 	}
 
 	if !dedupYes && !dedupPlanConfirmed {
-		// Surface the rfc822 backfill that scan already performed so
-		// the user knows what state the database is in before they
-		// answer. The backfill is idempotent metadata derivation
-		// (fills a previously-NULL column from stored MIME, never
-		// overwrites or changes content) and is kept regardless of
-		// this answer; the prompt and the backup that follows are
-		// scoped to the dedup merge itself.
-		if report.BackfilledCount > 0 {
-			fmt.Printf(
-				"\nNote: scan already backfilled %d rfc822_message_id "+
-					"value(s) from stored MIME. This is metadata "+
-					"derivation and is kept regardless of your answer.\n",
-				report.BackfilledCount,
-			)
-		}
-		fmt.Printf(
-			"\nProceed with deduplication? This will hide %d "+
-				"duplicates (reversible with --undo). [y/N]: ",
-			report.DuplicateMessages,
-		)
+		printDeduplicateBackfillPromptNoteTo(os.Stdout, report.PendingRFC822IDBackfill())
+		printDeduplicateConfirmationPrompt(os.Stdout, "", report.DuplicateMessages)
 		ok, err := readDedupYesNo(newDedupPromptReader(cmd))
 		if err != nil {
 			return err
@@ -965,7 +978,7 @@ func runDeduplicateOnce(
 		time.Now().Format("20060102-150405"),
 		randomBatchToken(),
 	)
-	fmt.Println("Merging duplicates...")
+	printDedupExecutionPrelude(report)
 	summary, err := engine.Execute(cmd.Context(), report, batchID)
 	if err != nil {
 		if summary != nil && summary.GroupsMerged > 0 {
@@ -982,12 +995,23 @@ func runDeduplicateOnce(
 	return nil
 }
 
+func printDedupExecutionPrelude(report *dedup.Report) {
+	if report.DuplicateGroups > 0 {
+		fmt.Println("Merging duplicates...")
+		return
+	}
+	fmt.Println("Deriving RFC822 Message-IDs...")
+}
+
 func printDedupSummary(summary *dedup.ExecutionSummary) {
 	fmt.Printf("\n=== Deduplication Complete ===\n")
-	fmt.Printf("Batch ID:            %s\n", summary.BatchID)
+	if summary.GroupsMerged > 0 {
+		fmt.Printf("Batch ID:            %s\n", summary.BatchID)
+	}
 	fmt.Printf("Groups merged:       %d\n", summary.GroupsMerged)
 	fmt.Printf("Messages pruned:     %d\n", summary.MessagesRemoved)
 	fmt.Printf("Labels transferred:  %d\n", summary.LabelsTransferred)
+	fmt.Printf("RFC822 Message-IDs derived: %d\n", summary.RFC822IDsBackfilled)
 	fmt.Printf("Raw MIME backfilled: %d\n", summary.RawMIMEBackfilled)
 
 	if len(summary.StagedManifests) > 0 {
@@ -998,12 +1022,16 @@ func printDedupSummary(summary *dedup.ExecutionSummary) {
 		}
 		fmt.Println(
 			"\nRun 'msgvault delete-staged --list' to inspect, or " +
-				"MSGVAULT_ENABLE_REMOTE_DELETE=1 msgvault delete-staged " +
-				"to remove the duplicates from the remote server.",
+				"enable '[deletion] remote_enabled = true' in the invoking CLI's " +
+				"config.toml and run 'msgvault delete-staged' to remove the " +
+				"duplicates from the remote server. For one command instead, run " +
+				"'MSGVAULT_ENABLE_REMOTE_DELETE=1 msgvault delete-staged'.",
 		)
 	}
-	fmt.Printf("\nTo undo: msgvault deduplicate --undo %s\n",
-		summary.BatchID)
+	if summary.GroupsMerged > 0 {
+		fmt.Printf("\nTo undo: msgvault deduplicate --undo %s\n",
+			summary.BatchID)
+	}
 }
 
 func newDedupPromptReader(cmd *cobra.Command) *bufio.Reader {
@@ -1052,10 +1080,10 @@ func backupDatabase(st *store.Store, dst string) error {
 // MXIDs, chat handles, phone E.164) preserve case. Without this,
 // blanket-lowercasing would misclassify case-sensitive synthetic
 // identifiers as sent copies.
-func loadPerSourceIdentities(st *store.Store, sourceIDs []int64) (map[int64]map[string]struct{}, error) {
+func loadPerSourceIdentities(ctx context.Context, st *store.Store, sourceIDs []int64) (map[int64]map[string]struct{}, error) {
 	out := make(map[int64]map[string]struct{}, len(sourceIDs))
 	for _, id := range sourceIDs {
-		addrs, err := st.GetIdentitiesForScope([]int64{id})
+		addrs, err := st.GetIdentitiesForScope(ctx, []int64{id})
 		if err != nil {
 			return nil, fmt.Errorf("get identities for source %d: %w", id, err)
 		}
@@ -1099,7 +1127,7 @@ func init() {
 		"Skip database backup before merging (backup covers pre-dedup state for all sources, not per-batch)")
 	deduplicateCmd.Flags().StringVar(&dedupPrefer, "prefer", "",
 		"Comma-separated source type preference order "+
-			"(default: gmail,imap,mbox,emlx,hey)")
+			"(default: gmail,imap,msmail,mbox,emlx,hey)")
 	deduplicateCmd.Flags().BoolVar(&dedupContentHash, "content-hash", false,
 		"Also detect duplicates by normalized raw MIME content")
 	deduplicateCmd.Flags().StringArrayVar(&dedupUndo, "undo", nil,
@@ -1123,8 +1151,9 @@ func init() {
 	deduplicateCmd.MarkFlagsMutuallyExclusive("undo", "collection")
 	deduplicateCmd.Flags().BoolVar(&dedupDeleteFromSourceSrvr,
 		"delete-dups-from-source-server", false,
-		"DESTRUCTIVE: stage pruned duplicates for remote deletion "+
-			"(execution requires MSGVAULT_ENABLE_REMOTE_DELETE=1)")
+		"DESTRUCTIVE: stage equivalent same-source duplicates for remote deletion "+
+			"(execution requires durable [deletion] remote_enabled = true in the "+
+			"invoking CLI config, or MSGVAULT_ENABLE_REMOTE_DELETE=1 for one command)")
 	deduplicateCmd.Flags().BoolVarP(&dedupYes, "yes", "y", false,
 		"Skip confirmation prompt")
 	deduplicateCmd.Flags().BoolVar(&dedupPlanConfirmed, "dedup-plan-confirmed", false,

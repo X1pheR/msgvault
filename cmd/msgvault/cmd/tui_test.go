@@ -19,36 +19,42 @@ import (
 	"go.kenn.io/msgvault/internal/api"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/daemonclient"
+	"go.kenn.io/msgvault/internal/peoplebrowser"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/tui"
 )
 
 func TestOpenTUIEngineUsesConfiguredRemoteHTTP(t *testing.T) {
+	cfg := lifecycleTestConfig(t.TempDir())
+
 	assert := assert.New(t)
 	require := require.New(t)
 
 	var requests atomic.Int32
 	srv := httptest.NewServer(tuiAccountsHandler(&requests, "remote@example.com"))
 	t.Cleanup(srv.Close)
-	withTUIConfig(t, lifecycleTestConfig(t.TempDir()))
+	ctx := withTUIConfig(t, cfg)
 	cfg.Remote.URL = srv.URL
 	cfg.Remote.AllowInsecure = true
 
-	backend, err := openTUIBackend(context.Background())
+	backend, err := openTUIBackend(ctx)
 	require.NoError(
 		err, "openTUIBackend")
 
 	t.Cleanup(backend.cleanup)
 
-	accounts, err := backend.engine.ListAccounts(context.Background())
+	accounts, err := backend.engine.ListAccounts(t.Context())
 	require.NoError(
 		err, "ListAccounts")
 
 	require.Len(accounts, 1, "accounts")
 	assert.Equal(HTTPStoreConfiguredRemote, backend.info.Kind)
 	assert.Equal(srv.URL, backend.info.URL)
-	_, ok := backend.engine.(query.TextEngine)
-	assert.True(ok, "TUI backend should expose daemon-backed text queries")
+	assert.Implements((*query.TextEngine)(nil), backend.engine,
+		"TUI backend should expose daemon-backed text queries")
+	assert.Implements((*peoplebrowser.Backend)(nil), daemonclient.NewPeopleBrowser(backend.engine),
+		"TUI backend should expose the daemon-backed People wrapper")
+	assert.NotNil(backend.settings, "TUI backend should expose daemon-backed settings")
 	assert.Equal("remote@example.com", accounts[0].Identifier)
 	assert.Equal("gmail", accounts[0].SourceType)
 	assert.Equal(int32(1), requests.Load())
@@ -63,7 +69,7 @@ func TestOpenTUIEngineLocalFlagUsesLocalDaemonHTTP(t *testing.T) {
 	localCfg.Remote.URL = "http://configured-daemonclient.example:8080"
 	localCfg.Remote.AllowInsecure = true
 	localCfg.Server.APIKey = "local-daemon-secret"
-	withTUIConfig(t, localCfg)
+	ctx := withTUIConfig(t, localCfg)
 	forceLocalTUI = true
 
 	var requests atomic.Int32
@@ -84,49 +90,47 @@ func TestOpenTUIEngineLocalFlagUsesLocalDaemonHTTP(t *testing.T) {
 		Service: daemonService,
 		Version: Version,
 		Metadata: map[string]string{
-			runtimeHost:            host,
-			runtimePort:            strconv.Itoa(port),
-			runtimeAPIVersion:      strconv.Itoa(daemonAPIVersion),
-			runtimeAuthFingerprint: daemonAPIKeyFingerprint(localCfg.Server.APIKey),
-			runtimeCreateTime:      matchingProcessCreateTime(t),
+			runtimeHost:             host,
+			runtimePort:             strconv.Itoa(port),
+			runtimeAPIVersion:       strconv.Itoa(daemonAPIVersion),
+			runtimeAPISchemaVersion: api.APISchemaVersion,
+			runtimeAuthFingerprint:  daemonAPIKeyFingerprint(localCfg.Server.APIKey),
+			runtimeCreateTime:       matchingProcessCreateTime(t),
 		},
 	})
 	require.NoError(
 		err, "write runtime")
 
-	backend, err := openTUIBackend(context.Background())
+	backend, err := openTUIBackend(ctx)
 	require.NoError(
 		err, "openTUIBackend")
 
 	t.Cleanup(backend.cleanup)
 
-	accounts, err := backend.engine.ListAccounts(context.Background())
+	accounts, err := backend.engine.ListAccounts(t.Context())
 	require.NoError(
 		err, "ListAccounts")
 
 	require.Len(accounts, 1, "accounts")
 	assert.Equal(HTTPStoreLocalDaemon, backend.info.Kind)
 	assert.Equal(srv.URL, backend.info.URL)
-	_, ok := backend.engine.(query.TextEngine)
-	assert.True(ok, "TUI backend should expose daemon-backed text queries")
+	assert.Implements((*query.TextEngine)(nil), backend.engine,
+		"TUI backend should expose daemon-backed text queries")
+	assert.Implements((*peoplebrowser.Backend)(nil), daemonclient.NewPeopleBrowser(backend.engine),
+		"TUI backend should expose the daemon-backed People wrapper")
 	assert.Equal("local@example.com", accounts[0].Identifier)
 	assert.Equal("gmail", accounts[0].SourceType)
 	assert.Equal(int32(1), requests.Load())
 }
 
-func withTUIConfig(t *testing.T, c *config.Config) {
+func withTUIConfig(t *testing.T, c *config.Config) context.Context {
 	t.Helper()
-	oldCfg := cfg
-	oldUseLocal := useLocal
 	oldForceLocalTUI := forceLocalTUI
-	cfg = c
-	useLocal = false
 	forceLocalTUI = false
 	t.Cleanup(func() {
-		cfg = oldCfg
-		useLocal = oldUseLocal
 		forceLocalTUI = oldForceLocalTUI
 	})
+	return testInvocationContext(t.Context(), c, invocationOptions{})
 }
 
 func tuiAccountsHandler(requests *atomic.Int32, email string) http.Handler {
@@ -157,6 +161,53 @@ func tuiAccountsHandler(requests *atomic.Int32, email string) http.Handler {
 		})
 	})
 	return mux
+}
+
+func TestTUISemanticSearcherRequiresEnabledVectorBackend(t *testing.T) {
+	tests := []struct {
+		name          string
+		stats         map[string]any
+		schemaVersion string
+		wantSearch    bool
+	}{
+		{name: "ready without message scope", stats: map[string]any{"vector_status": "ready"}, schemaVersion: api.APISchemaVersion, wantSearch: true},
+		{name: "ready with email message scope", stats: map[string]any{"vector_status": "ready", "vector_text_message_types": []string{"email"}}, schemaVersion: api.APISchemaVersion, wantSearch: true},
+		{name: "ready with text-only message scope", stats: map[string]any{"vector_status": "ready", "vector_text_message_types": []string{"sms", "mms"}}, schemaVersion: api.APISchemaVersion},
+		{name: "initializing remains callable", stats: map[string]any{"vector_status": "initializing"}, schemaVersion: api.APISchemaVersion, wantSearch: true},
+		{name: "disabled", stats: map[string]any{"vector_status": "disabled"}, schemaVersion: api.APISchemaVersion},
+		{name: "legacy disabled", stats: map[string]any{"vector_search": map[string]any{"enabled": false}}, schemaVersion: api.APISchemaVersion},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				body := map[string]any{"status": "ok"}
+				if tt.schemaVersion != "" {
+					body["api_schema_version"] = tt.schemaVersion
+				}
+				_ = json.NewEncoder(w).Encode(body)
+			})
+			mux.HandleFunc("/api/v1/stats", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(tt.stats)
+			})
+			srv := httptest.NewServer(mux)
+			t.Cleanup(srv.Close)
+
+			client, err := daemonclient.New(daemonclient.Config{URL: srv.URL, AllowInsecure: true})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, client.Close()) })
+			engine := daemonclient.NewEngineAdapter(client)
+
+			searcher := tuiSemanticSearcher(t.Context(), client, engine)
+			if tt.wantSearch {
+				assert.NotNil(t, searcher)
+			} else {
+				assert.Nil(t, searcher)
+			}
+		})
+	}
 }
 
 // TestAnalyticsCacheNotice verifies the pre-launch warning keys off the
@@ -199,7 +250,7 @@ func TestAnalyticsCacheNotice(t *testing.T) {
 			client, err := daemonclient.New(daemonclient.Config{URL: srv.URL, AllowInsecure: true})
 			require.NoError(t, err, "daemonclient.New")
 
-			notice := analyticsCacheNotice(context.Background(), client)
+			notice := analyticsCacheNotice(t.Context(), client)
 			if tt.wantNotice {
 				assert.Contains(t, notice, "msgvault build-cache")
 			} else {
@@ -230,10 +281,10 @@ func TestAnalyticsCacheNoticeClearsAfterBackgroundSwap(t *testing.T) {
 
 	client, err := daemonclient.New(daemonclient.Config{URL: srv.URL, AllowInsecure: true})
 	require.NoError(err, "daemonclient.New")
-	assert.NotEmpty(analyticsCacheNotice(context.Background(), client),
+	assert.NotEmpty(analyticsCacheNotice(t.Context(), client),
 		"launch during initialization must show the live-SQL notice")
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	messages := make(chan tea.Msg, 1)
 	go refreshAnalyticsCacheNotice(ctx, client, time.Millisecond, func(msg tea.Msg) {

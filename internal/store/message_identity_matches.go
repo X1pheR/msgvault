@@ -21,6 +21,8 @@ type MessageIdentityMatch struct {
 	SourceID   int64
 	Sender     []string
 	Recipients []string
+	// Visible holds the confirmed To/Cc matches, without Bcc.
+	Visible []string
 }
 
 // ResolvedAccountIdentity is one confirmed source identity and every
@@ -44,7 +46,17 @@ func (s *Store) ResolveAccountIdentityContext(
 	sourceID int64,
 	identifier string,
 ) (ResolvedAccountIdentity, error) {
-	identities, err := s.ListAccountIdentitiesContext(ctx, sourceID)
+	return resolveAccountIdentityWith(ctx, s.db, sourceID, identifier)
+}
+
+// accountIdentityQuerier keeps identity resolution on the caller's transaction.
+type accountIdentityQuerier interface {
+	chunkQuerier
+	contextStatementQuerier
+}
+
+func resolveAccountIdentityWith(ctx context.Context, q accountIdentityQuerier, sourceID int64, identifier string) (ResolvedAccountIdentity, error) {
+	identities, err := listAccountIdentitiesWith(ctx, q, sourceID)
 	if err != nil {
 		return ResolvedAccountIdentity{}, err
 	}
@@ -61,46 +73,11 @@ func (s *Store) ResolveAccountIdentityContext(
 			"source %d identity %q: %w", sourceID, identifier, ErrAccountIdentityNotFound)
 	}
 
-	// Mirrors messageIdentityAttributionMatch (messages.go) exactly: the
-	// email column compares case-insensitively, participant_identifiers rows
-	// compare per their own identifier_type (case-insensitive only when
-	// type = 'email'), and participants.phone_number is never consulted —
-	// EnsureParticipantByPhone always backs a phone identity with a
-	// participant_identifiers row, so that row is the parity-correct match
-	// surface. Do not reintroduce identifierMatch/EqualIdentifier here: their
-	// global, shape-based case rule is what this query replaces.
-	const query = `
-		SELECT p.id FROM participants p
-		WHERE p.email_address IS NOT NULL AND LOWER(p.email_address) = LOWER(?)
-		UNION
-		SELECT pi.participant_id FROM participant_identifiers pi
-		WHERE (pi.identifier_type = 'email' AND LOWER(pi.identifier_value) = LOWER(?))
-		   OR (pi.identifier_type <> 'email' AND pi.identifier_value = ?)
-		ORDER BY 1
-	`
-	rows, err := s.db.QueryContext(
-		ctx,
-		query,
-		storedIdentifier,
-		storedIdentifier,
-		storedIdentifier,
-	)
+	participantIDs, err := participantIDsForAddressesContext(ctx, q, []string{storedIdentifier})
 	if err != nil {
 		return ResolvedAccountIdentity{}, fmt.Errorf("resolve account identity participants: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-
-	participantIDs := make([]int64, 0)
-	for rows.Next() {
-		var participantID int64
-		if err := rows.Scan(&participantID); err != nil {
-			return ResolvedAccountIdentity{}, fmt.Errorf("scan account identity participant: %w", err)
-		}
-		participantIDs = append(participantIDs, participantID)
-	}
-	if err := rows.Err(); err != nil {
-		return ResolvedAccountIdentity{}, fmt.Errorf("iterate account identity participants: %w", err)
-	}
+	slices.Sort(participantIDs)
 
 	return ResolvedAccountIdentity{
 		SourceID:          sourceID,
@@ -111,10 +88,18 @@ func (s *Store) ResolveAccountIdentityContext(
 }
 
 type messageIdentityCandidates struct {
-	messageID  int64
-	sourceID   int64
-	sender     *identityCandidateSet
-	recipients *identityCandidateSet
+	messageID int64
+	sourceID  int64
+	// sender holds envelope-derived candidates; senderFallback holds
+	// participant-derived candidates from From rows without an envelope
+	// snapshot. Attribution's fallback is message-scoped — ANY non-empty
+	// From envelope suppresses participant matching for the sender — so
+	// senderFallback only applies when senderHasEnvelope is false.
+	sender            *identityCandidateSet
+	senderFallback    *identityCandidateSet
+	senderHasEnvelope bool
+	recipients        *identityCandidateSet
+	visible           *identityCandidateSet
 }
 
 // identityCandidateSet keeps one key set per comparison rule so the
@@ -144,10 +129,20 @@ func (s *Store) MatchMessageIdentitiesContext(
 	ctx context.Context,
 	messageIDs []int64,
 ) (map[int64]MessageIdentityMatch, error) {
+	return matchMessageIdentitiesWith(ctx, s.db, messageIDs)
+}
+
+// matchMessageIdentitiesWith is MatchMessageIdentitiesContext on any querier,
+// so account attribution can read it inside its transaction.
+func matchMessageIdentitiesWith(
+	ctx context.Context,
+	q chunkQuerier,
+	messageIDs []int64,
+) (map[int64]MessageIdentityMatch, error) {
 	candidatesByMessage := make(map[int64]*messageIdentityCandidates, len(messageIDs))
 	sourceSet := make(map[int64]struct{})
 
-	err := queryInChunksContext(ctx, s.db, messageIDs, nil, `
+	err := queryInChunksContext(ctx, q, messageIDs, nil, `
 		WITH requested_messages AS (
 			SELECT m.id, m.source_id, m.sender_id
 			FROM messages m
@@ -213,10 +208,12 @@ func (s *Store) MatchMessageIdentitiesContext(
 		candidates := candidatesByMessage[messageID]
 		if candidates == nil {
 			candidates = &messageIdentityCandidates{
-				messageID:  messageID,
-				sourceID:   sourceID,
-				sender:     newIdentityCandidateSet(),
-				recipients: newIdentityCandidateSet(),
+				messageID:      messageID,
+				sourceID:       sourceID,
+				sender:         newIdentityCandidateSet(),
+				senderFallback: newIdentityCandidateSet(),
+				recipients:     newIdentityCandidateSet(),
+				visible:        newIdentityCandidateSet(),
 			}
 			candidatesByMessage[messageID] = candidates
 			sourceSet[sourceID] = struct{}{}
@@ -225,8 +222,16 @@ func (s *Store) MatchMessageIdentitiesContext(
 		var target *identityCandidateSet
 		switch recipientType.String {
 		case "from":
-			target = candidates.sender
-		case "to", "cc", "bcc":
+			if envelopeAddress.Valid && strings.TrimSpace(envelopeAddress.String) != "" {
+				candidates.senderHasEnvelope = true
+				target = candidates.sender
+			} else {
+				target = candidates.senderFallback
+			}
+		case "to", "cc":
+			candidates.visible.addRow(envelopeAddress, emailAddress, identifierType, identifierValue)
+			target = candidates.recipients
+		case "bcc":
 			target = candidates.recipients
 		default:
 			return nil
@@ -245,7 +250,7 @@ func (s *Store) MatchMessageIdentitiesContext(
 	slices.Sort(sourceIDs)
 
 	identitiesBySource := make(map[int64]*storedIdentityIndex, len(sourceIDs))
-	err = queryInChunksContext(ctx, s.db, sourceIDs, nil, `
+	err = queryInChunksContext(ctx, q, sourceIDs, nil, `
 		SELECT source_id, address
 		FROM account_identities
 		WHERE source_id IN (%s)
@@ -271,11 +276,16 @@ func (s *Store) MatchMessageIdentitiesContext(
 	matches := make(map[int64]MessageIdentityMatch, len(candidatesByMessage))
 	for messageID, candidates := range candidatesByMessage {
 		identities := identitiesBySource[candidates.sourceID]
+		sender := candidates.sender
+		if !candidates.senderHasEnvelope {
+			sender = candidates.senderFallback
+		}
 		matches[messageID] = MessageIdentityMatch{
 			MessageID:  candidates.messageID,
 			SourceID:   candidates.sourceID,
-			Sender:     intersectStoredIdentities(candidates.sender, identities),
+			Sender:     intersectStoredIdentities(sender, identities),
 			Recipients: intersectStoredIdentities(candidates.recipients, identities),
+			Visible:    intersectStoredIdentities(candidates.visible, identities),
 		}
 	}
 	return matches, nil
