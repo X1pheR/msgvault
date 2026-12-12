@@ -1,0 +1,151 @@
+# Upstream convergence
+
+- Upstream: https://github.com/kenn-io/msgvault
+- Downstream: https://github.com/X1pheR/msgvault
+- Candidate comparison: v0.27.0, commit `830ce8f4f9966aeeca595b1164278579ebabf555`
+- Production acceptance is separate; this register does not grant release approval.
+
+The historical register is retained in Git at `52ddacd1ffc7a51dc99b370a59dc960865f0484c`. Stable IDs below identify retained logical patches, not all historical commits.
+
+## Released or removed source differences
+
+- MV-P08 (gRPC): merged #1220, issue #1218; v0.27.0 already uses gRPC 1.85.0 and no local Go module delta remains.
+- MV-P09 (previous web pins): merged #1222, issue #1221; v0.27.0 already has the newer sanitizer and Vitest baseline. The new security delta is MV-P14, not a revival of the old patch.
+- MV-P10 (docs dependency): merged #1265, issue #1264; v0.27.0 contains pymdown-extensions 12.3, no local lock delta.
+- MV-P12 (PCRE2 runtime package): merged #1270, issue #1269; stable Dockerfile explicitly installs libpcre2-8-0. The broader runtime security refresh is MV-P16.
+- MV-P13 (fixture hydration): #1277 was superseded by merged #1287, closing #1276. v0.27.0 fetches fixtures from official upstream; no local hydration delta remains.
+- MV-P04: earlier browser-reference and portable capture source differences are absent from this stable candidate. This is not a claim that the required Linux/macOS visual acceptance has passed; that separate gate remains outstanding.
+
+## Outstanding convergence
+
+The observation importer (#884), terminal history/deletion, mirror writer, CI/verifier adaptation and generic build/runtime security changes do not yet have complete upstream pairs. They intentionally remain blocking rather than being represented as approved divergence. MV-P11 and MV-P14 are upstream drafts. The distribution row cannot pass until its dependencies have valid links. No product divergence ADR is asserted.
+
+## Machine-readable patch register
+
+<!-- SDLC-UPSTREAM-REGISTER:1 -->
+```json
+{
+  "schema_version": 1,
+  "upstream": "kenn-io/msgvault",
+  "baseline": "v0.27.0",
+  "patches": [
+    {
+      "id": "MV-P01",
+      "kind": "upstream",
+      "scope": "Bounded local Discord observation ingestion, normal archive write admission and source-scoped read-only research commands",
+      "local_commits": [
+        "cade6dc",
+        "c8f6f8cf"
+      ],
+      "checked_on": "2026-12-12",
+      "issue": "https://github.com/kenn-io/msgvault/issues/884",
+      "pr": null
+    },
+    {
+      "id": "MV-P02",
+      "kind": "upstream",
+      "scope": "Observed Discord history, terminal-delete content scrub, native timestamp migration and derived-index convergence",
+      "local_commits": [
+        "8a3dc67",
+        "c8f6f8cf",
+        "b409d827"
+      ],
+      "checked_on": "2026-12-12",
+      "issue": null,
+      "pr": null
+    },
+    {
+      "id": "MV-P03",
+      "kind": "upstream",
+      "scope": "Mirror provenance capture and persistence, distinct from the allowlisted read projection",
+      "local_commits": [
+        "16ef0bd",
+        "c8f6f8cf"
+      ],
+      "checked_on": "2026-12-12",
+      "issue": null,
+      "pr": null
+    },
+    {
+      "id": "MV-P06",
+      "kind": "upstream",
+      "scope": "Candidate-local reusable CI, hosted runner portability and canonical downstream verifier adaptations",
+      "local_commits": [
+        "c8f6f8cf",
+        "b409d827"
+      ],
+      "checked_on": "2026-12-12",
+      "issue": null,
+      "pr": null
+    },
+    {
+      "id": "MV-P11",
+      "kind": "upstream",
+      "scope": "Allowlisted optional source provenance in normal message detail HTTP, MCP and daemon/client paths",
+      "local_commits": [
+        "ee363a4",
+        "c8f6f8cf"
+      ],
+      "checked_on": "2026-12-12",
+      "issue": "https://github.com/kenn-io/msgvault/issues/1268",
+      "pr": "https://github.com/kenn-io/msgvault/pull/1275",
+      "pr_state": "draft",
+      "pr_head_sha": "12ad17cae26a78e4c9a64bf1e8d6c4ad61aa5763"
+    },
+    {
+      "id": "MV-P14",
+      "kind": "upstream",
+      "scope": "Compatible pinned frontend security and build dependency refresh",
+      "local_commits": [
+        "11b81db0"
+      ],
+      "checked_on": "2026-12-12",
+      "issue": "https://github.com/kenn-io/msgvault/issues/2735",
+      "pr": "https://github.com/kenn-io/msgvault/pull/2736",
+      "pr_state": "draft",
+      "pr_head_sha": "8625995758327a79445c11c7cbd1d26a31536163"
+    },
+    {
+      "id": "MV-P15",
+      "kind": "upstream",
+      "scope": "Bounded reusable architecture-scoped Go build caches and compiler resources",
+      "local_commits": [
+        "11b81db0"
+      ],
+      "checked_on": "2026-12-12",
+      "issue": null,
+      "pr": null
+    },
+    {
+      "id": "MV-P16",
+      "kind": "upstream",
+      "scope": "Refresh all available runtime Debian security updates without changing upstream ABI",
+      "local_commits": [
+        "6f4d7a09"
+      ],
+      "checked_on": "2026-12-12",
+      "issue": null,
+      "pr": null
+    },
+    {
+      "id": "MV-P07",
+      "kind": "distribution",
+      "scope": "Temporary downstream release identity, source provenance and versioned image distribution only",
+      "local_commits": [
+        "51124c8",
+        "c8f6f8cf"
+      ],
+      "checked_on": "2026-12-12",
+      "temporary": true,
+      "depends_on": [
+        "MV-P01",
+        "MV-P02",
+        "MV-P03",
+        "MV-P11",
+        "MV-P14"
+      ],
+      "exit_when": "All retained application and dependency patches are included in a verified official release with accepted archive migration, runtime, consumer and rollback parity; then retire the downstream distribution."
+    }
+  ]
+}
+```
