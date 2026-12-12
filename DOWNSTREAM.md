@@ -117,3 +117,9 @@ Owned lifecycle tests follow the inherited local testify-helper lint policy. The
 The upstream static screenshots postdate the retained v0.19.3 UI: even the original August 25 asset revision uses a different theme, icon and control layout than the August 9 source baseline. The fixture rows match, and the downstream has no changes to UI source or screenshot capture code. Reference replacement therefore requires an explicit `capture_reference` workflow dispatch, visual review of both platform captures, and publication to the downstream asset branch before a normal strict comparison run. Capture-only success is not screenshot acceptance. Upstream generated assets remain pinned to `dedad6fe03b2b6d533011e970921ab303a951c80`.
 
 The reviewed downstream static reference is `6d0370369be1d4508f8b94fac3073113a0aa29e5` on `X1pheR/msgvault:docs-assets`. It retains the upstream non-browser assets and replaces all ten platform screenshots with visually reviewed captures from source `7d4830e01ad7855c86442010361e5f90b4bf5a12`. The workflow pins that exact reference and retains all default pixel tolerances. Capture uses the maintained Linux container and native macOS runner; fixture validation and functional smoke checks precede screenshots.
+
+## Candidate dependency security
+
+The frontend lockfile includes a DOMPurify update and narrowly pinned compatible transitive security fixes. All critical/high Bun audit findings are resolved. Two moderate advisories in TypeDoc's minimatch 10.x remain until the parent supports minimatch 11.0.8 or later; the documentation generator dependency is not shipped in the runtime image. Reassess the overrides at the next upstream sync.
+
+The build-only Go caches are architecture-scoped and locked, with bounded compiler parallelism; no cache or toolchain is copied into the runtime image.
