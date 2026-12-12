@@ -18,7 +18,7 @@ The historical register is retained in Git at `52ddacd1ffc7a51dc99b370a59dc96086
 
 ## Outstanding convergence
 
-The observation importer (#884), terminal history/deletion, mirror writer, CI/verifier adaptation and generic build/runtime security changes do not yet have complete upstream pairs. They intentionally remain blocking rather than being represented as approved divergence. MV-P11 and MV-P14 are upstream drafts. The distribution row cannot pass until its dependencies have valid links. No product divergence ADR is asserted.
+The observation importer (#884), terminal history/deletion, mirror writer, CI/verifier adaptation and generic build-cache changes do not yet have complete upstream pairs. They intentionally remain blocking rather than being represented as approved divergence. MV-P11, MV-P14 and MV-P16 are upstream drafts. The distribution row cannot pass until its dependencies have valid links. No product divergence ADR is asserted.
 
 ## Machine-readable patch register
 
@@ -124,8 +124,10 @@ The observation importer (#884), terminal history/deletion, mirror writer, CI/ve
         "6f4d7a09"
       ],
       "checked_on": "2026-12-12",
-      "issue": null,
-      "pr": null
+      "issue": "https://github.com/kenn-io/msgvault/issues/2737",
+      "pr": "https://github.com/kenn-io/msgvault/pull/2738",
+      "pr_state": "draft",
+      "pr_head_sha": "aea416772b67679d55f8989279a52eb9df10361a"
     },
     {
       "id": "MV-P07",
