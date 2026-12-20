@@ -18,7 +18,7 @@ The historical register is retained in Git at `52ddacd1ffc7a51dc99b370a59dc96086
 
 ## Outstanding convergence
 
-The observation importer (#884), terminal history/deletion, mirror writer, CI/verifier adaptation and generic build-cache changes do not yet have complete upstream pairs. They intentionally remain blocking rather than being represented as approved divergence. MV-P11, MV-P14 and MV-P16 are upstream drafts. The distribution row cannot pass until its dependencies have valid links. No product divergence ADR is asserted.
+The observation importer (#884), terminal history/deletion, mirror writer and CI/verifier adaptation do not yet have complete upstream pairs. They intentionally remain blocking rather than being represented as approved divergence. MV-P15 is linked to issue #2961 and draft PR #2962. MV-P11 remains a draft and MV-P16 merged upstream; the original MV-P14 draft was superseded by merged PR #2827, whose changed sanitizer/lock semantics still need local reconciliation. The distribution row cannot pass until its dependencies have valid links. No product divergence ADR is asserted.
 
 ## Machine-readable patch register
 
@@ -86,11 +86,11 @@ The observation importer (#884), terminal history/deletion, mirror writer, CI/ve
         "ee363a4",
         "c8f6f8cf"
       ],
-      "checked_on": "2026-12-12",
+      "checked_on": "2026-12-20",
       "issue": "https://github.com/kenn-io/msgvault/issues/1268",
       "pr": "https://github.com/kenn-io/msgvault/pull/1275",
       "pr_state": "draft",
-      "pr_head_sha": "12ad17cae26a78e4c9a64bf1e8d6c4ad61aa5763"
+      "pr_head_sha": "ee85061dc7755049d9f6bea1b9e78c336ecd5e62"
     },
     {
       "id": "MV-P14",
@@ -112,9 +112,11 @@ The observation importer (#884), terminal history/deletion, mirror writer, CI/ve
       "local_commits": [
         "11b81db0"
       ],
-      "checked_on": "2026-12-12",
-      "issue": null,
-      "pr": null
+      "checked_on": "2026-12-20",
+      "issue": "https://github.com/kenn-io/msgvault/issues/2961",
+      "pr": "https://github.com/kenn-io/msgvault/pull/2962",
+      "pr_state": "draft",
+      "pr_head_sha": "b0571a69143028a28cf779a22fe4971897bc1e4a"
     },
     {
       "id": "MV-P16",
@@ -123,10 +125,10 @@ The observation importer (#884), terminal history/deletion, mirror writer, CI/ve
       "local_commits": [
         "6f4d7a09"
       ],
-      "checked_on": "2026-12-12",
+      "checked_on": "2026-12-20",
       "issue": "https://github.com/kenn-io/msgvault/issues/2737",
       "pr": "https://github.com/kenn-io/msgvault/pull/2738",
-      "pr_state": "draft",
+      "pr_state": "merged",
       "pr_head_sha": "aea416772b67679d55f8989279a52eb9df10361a"
     },
     {
