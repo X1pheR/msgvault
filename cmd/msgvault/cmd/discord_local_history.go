@@ -1,7 +1,9 @@
 package cmd
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -16,7 +18,7 @@ func newDiscordLocalHistoryCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			state := invocationFromContext(cmd.Context())
 			if isAgentMode(state) {
-				return fmt.Errorf("local observation history requires owner access")
+				return errors.New("local observation history requires owner access")
 			}
 			st, cleanup, err := openReadOnlyStoreForInvocation(cmd.Context(), state)
 			if err != nil {
@@ -27,7 +29,7 @@ func newDiscordLocalHistoryCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return json.NewEncoder(cmd.OutOrStdout()).Encode(versions)
+			return json.MarshalEncode(jsontext.NewEncoder(cmd.OutOrStdout()), versions)
 		},
 	}
 }

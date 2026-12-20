@@ -1766,7 +1766,7 @@ func (imp *Importer) persistPageWithHistory(
 	version *store.DiscordLocalVersion,
 ) error {
 	if version != nil && (len(page) != 1 || media != nil) {
-		return fmt.Errorf("local observation requires exactly one message and no media archiver")
+		return errors.New("local observation requires exactly one message and no media archiver")
 	}
 	if len(page) == 0 {
 		return nil

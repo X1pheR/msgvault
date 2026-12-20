@@ -27,7 +27,7 @@ func TestSDDDLE022PassiveArchiveRecovery(t *testing.T) {
 	require.NoError(err)
 	defer func() { require.NoError(restored.Close()) }()
 	var integrity string
-	require.NoError(restored.DB().QueryRow("PRAGMA integrity_check").Scan(&integrity))
+	require.NoError(restored.DB().QueryRowContext(t.Context(), "PRAGMA integrity_check").Scan(&integrity))
 	require.Equal("ok", integrity)
 	for _, query := range []string{
 		"SELECT GROUP_CONCAT(name||':'||COALESCE(sql,''),char(10)) FROM (SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name)",
@@ -38,8 +38,8 @@ func TestSDDDLE022PassiveArchiveRecovery(t *testing.T) {
 		"SELECT COUNT(*) FROM discord_local_deletions",
 	} {
 		var original, recovered string
-		require.NoError(st.DB().QueryRow(query).Scan(&original))
-		require.NoError(restored.DB().QueryRow(query).Scan(&recovered))
+		require.NoError(st.DB().QueryRowContext(t.Context(), query).Scan(&original))
+		require.NoError(restored.DB().QueryRowContext(t.Context(), query).Scan(&recovered))
 		require.Equal(original, recovered)
 	}
 	original, err := st.DiscordLocalVersionsByIdentifier("700", "900")
@@ -55,8 +55,8 @@ func TestSDDDLE022PassiveArchiveRecovery(t *testing.T) {
 	require.NoError(err)
 	require.Empty(miss)
 	var body string
-	require.NoError(restored.DB().QueryRow("SELECT body_text FROM message_bodies").Scan(&body))
+	require.NoError(restored.DB().QueryRowContext(t.Context(), "SELECT body_text FROM message_bodies").Scan(&body))
 	require.Equal("latest recovery revision", body)
-	_, err = restored.DB().Exec("DELETE FROM discord_local_versions")
+	_, err = restored.DB().ExecContext(t.Context(), "DELETE FROM discord_local_versions")
 	require.Error(err, "restored consumer must remain read-only")
 }

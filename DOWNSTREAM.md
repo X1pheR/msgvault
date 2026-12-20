@@ -30,6 +30,8 @@ The downstream source adds the bounded local Discord observation path already re
 
 It does not add Discord credential acquisition, user-token/selfbot support, native history pagination, a local-observation sync cursor, an ingest daemon, a second archive or attachment-binary acquisition. External acquisition configuration and backup scheduling remain deployment-owned.
 
+The local history command is `msgvault discord-message-history <source-identifier> <message-id>`. It reads only the local archive. Unchanged observations do not duplicate versions; explicit local deletes scrub current/raw/prior bodies and stale replay cannot resurrect them. Only observed versions are represented. Attachment metadata remains; binaries are not acquired by this path.
+
 ## Versioning
 
 Downstream release tags use:

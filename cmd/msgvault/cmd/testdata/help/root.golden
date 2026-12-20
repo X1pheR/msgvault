@@ -21,21 +21,22 @@ Usage:
   msgvault [command]
 
 Search and read:
-  family        Read an email's related copies
-  find-chat     Find archived chats by name or title
-  list-accounts List archive accounts with type, message count, last sync
-  list-domains  List top sender domains by message count
-  list-labels   List all labels with message counts
-  list-senders  List top senders by message count
-  loops         List conversations waiting on a reply
-  media         Search transcripts and mirrored document text
-  meetings      Read archived meeting context, actions, and metrics
-  query         Run a SQL query against the analytics cache
-  search        Search messages using Gmail-like query syntax
-  show-message  Show full message details
-  show-thread   Show a message's thread in chronological order
-  stats         Show archive message, thread, attachment and account totals
-  tui           Open the interactive terminal UI
+  discord-message-history Read locally observed Discord message versions
+  family                  Read an email's related copies
+  find-chat               Find archived chats by name or title
+  list-accounts           List archive accounts with type, message count, last sync
+  list-domains            List top sender domains by message count
+  list-labels             List all labels with message counts
+  list-senders            List top senders by message count
+  loops                   List conversations waiting on a reply
+  media                   Search transcripts and mirrored document text
+  meetings                Read archived meeting context, actions, and metrics
+  query                   Run a SQL query against the analytics cache
+  search                  Search messages using Gmail-like query syntax
+  show-message            Show full message details
+  show-thread             Show a message's thread in chronological order
+  stats                   Show archive message, thread, attachment and account totals
+  tui                     Open the interactive terminal UI
 
 Export:
   create-subset      Create a smaller database from the archive
@@ -124,28 +125,29 @@ Add and sync sources:
   verify                   Verify archive integrity against Gmail
 
 Import local exports:
-  import-discord-package Import a Discord sent-message package
-  import-eml             Import a tree of RFC 5322 .eml files
-  import-emlx            Import Apple Mail .emlx files into msgvault
-  import-gvoice          Import Google Voice history from Takeout export
-  import-ics             Import local ICS events
-  import-imazing-csv     Import Messages CSV exports created by iMazing
-  import-imessage        Import iMessages from local database
-  import-line            Import LINE chats from iPhone backups
-  import-linkedin        Import a LinkedIn member data export
-  import-maildir         Import a Maildir or Maildir++ archive
-  import-mbox            Import an MBOX export into msgvault
-  import-messages        Import messages from a file of message import API requests
-  import-messenger       Import Facebook Messenger from a Meta data export
-  import-pst             Import a PST (Outlook) archive into msgvault
-  import-reddit          Import a Reddit account-data export
-  import-signal          Import a decrypted Signal Android backup
-  import-slackdump       Import a Slackdump export
-  import-synctech-sms    Import SMS Backup & Restore exports
-  import-telegram        Import a Telegram export
-  import-tiktok          Import TikTok DMs and your own comments from a data export
-  import-whatsapp        Import WhatsApp messages from an Android or Apple database
-  import-x               Import X direct-message archives
+  import-discord-observations Import locally acquired Discord observations
+  import-discord-package      Import a Discord sent-message package
+  import-eml                  Import a tree of RFC 5322 .eml files
+  import-emlx                 Import Apple Mail .emlx files into msgvault
+  import-gvoice               Import Google Voice history from Takeout export
+  import-ics                  Import local ICS events
+  import-imazing-csv          Import Messages CSV exports created by iMazing
+  import-imessage             Import iMessages from local database
+  import-line                 Import LINE chats from iPhone backups
+  import-linkedin             Import a LinkedIn member data export
+  import-maildir              Import a Maildir or Maildir++ archive
+  import-mbox                 Import an MBOX export into msgvault
+  import-messages             Import messages from a file of message import API requests
+  import-messenger            Import Facebook Messenger from a Meta data export
+  import-pst                  Import a PST (Outlook) archive into msgvault
+  import-reddit               Import a Reddit account-data export
+  import-signal               Import a decrypted Signal Android backup
+  import-slackdump            Import a Slackdump export
+  import-synctech-sms         Import SMS Backup & Restore exports
+  import-telegram             Import a Telegram export
+  import-tiktok               Import TikTok DMs and your own comments from a data export
+  import-whatsapp             Import WhatsApp messages from an Android or Apple database
+  import-x                    Import X direct-message archives
 
 Drafts, calendar, and Kata (write to providers):
   archive       Archive a Gmail message or a Beeper chat

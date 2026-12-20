@@ -1,10 +1,14 @@
 package discord
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"testing"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/testutil"
-	"testing"
 )
 
 func TestSDDDLE019ObservedHistoryReplay(t *testing.T) {
@@ -18,13 +22,13 @@ func TestSDDDLE019ObservedHistoryReplay(t *testing.T) {
 		importObservationsForTest(t, importer, "700", observationJSONL(t, "700", Observation{Version: 1, Kind: ObservationKindMessage, Channel: &channel, Message: &message}))
 	}
 	var exists int
-	require.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='discord_local_versions'").Scan(&exists))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='discord_local_versions'").Scan(&exists))
 	require.Equal(1, exists, "SDD-DLE-019 observed edit history is missing")
 	var count int
-	require.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM discord_local_versions WHERE source_message_id='900'").Scan(&count))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM discord_local_versions WHERE source_message_id='900'").Scan(&count))
 	assert.Equal(2, count, "unchanged replay must not duplicate versions")
 	var body string
-	require.NoError(st.DB().QueryRow("SELECT body_text FROM discord_local_versions WHERE source_message_id='900' ORDER BY observed_at, rowid LIMIT 1").Scan(&body))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT body_text FROM discord_local_versions WHERE source_message_id='900' ORDER BY observed_at, rowid LIMIT 1").Scan(&body))
 	assert.Equal("first revision", body)
 }
 
@@ -39,15 +43,15 @@ func TestSDDDLE020DeleteScrubsBodyAndTerminalReplay(t *testing.T) {
 	importObservationsForTest(t, importer, "700", input)
 	importObservationsForTest(t, importer, "700", observationJSONL(t, "700", Observation{Version: 1, Kind: ObservationKindDelete, MessageID: "900"}))
 	var bodyCount, rawCount, historyCount int
-	require.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM message_bodies WHERE COALESCE(body_text,'')<>''").Scan(&bodyCount))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM message_bodies WHERE COALESCE(body_text,'')<>''").Scan(&bodyCount))
 	assert.Zero(bodyCount, "deleted body must not be retained")
-	require.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM message_raw").Scan(&rawCount))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM message_raw").Scan(&rawCount))
 	assert.Zero(rawCount, "raw body must be removed")
-	require.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM discord_local_versions").Scan(&historyCount))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM discord_local_versions").Scan(&historyCount))
 	assert.Zero(historyCount, "prior bodies must be removed")
 	importObservationsForTest(t, importer, "700", input)
 	var resurrected int
-	require.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM messages WHERE deleted_from_source_at IS NULL").Scan(&resurrected))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM messages WHERE deleted_from_source_at IS NULL").Scan(&resurrected))
 	assert.Zero(resurrected, "stale replay must not resurrect")
 }
 
@@ -131,7 +135,7 @@ func TestSDDDLE020UnknownDeleteAndSourceIsolation(t *testing.T) {
 	importObservationsForTest(t, importer, "700", deletion)
 	importObservationsForTest(t, importer, "700", deletion)
 	var count int
-	require.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM discord_local_deletions").Scan(&count))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM discord_local_deletions").Scan(&count))
 	assert.Equal(1, count)
 	channel := Channel{ID: "800", GuildID: "700", Type: channelTypeGuildText, Name: "synthetic"}
 	message := observedMessage("900", channel.ID, channel.GuildID, "stale")
@@ -139,7 +143,7 @@ func TestSDDDLE020UnknownDeleteAndSourceIsolation(t *testing.T) {
 	channel.GuildID = "701"
 	message.GuildID = "701"
 	importObservationsForTest(t, importer, "701", observationJSONL(t, "701", Observation{Version: 1, Kind: ObservationKindMessage, Channel: &channel, Message: &message}))
-	require.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM messages").Scan(&count))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM messages").Scan(&count))
 	assert.Equal(1, count, "another source must remain independent")
 }
 
@@ -151,19 +155,19 @@ func TestSDDDLE020ScrubFailureRollsBack(t *testing.T) {
 	channel := Channel{ID: "800", GuildID: "700", Type: channelTypeGuildText, Name: "synthetic"}
 	message := observedMessage("900", channel.ID, channel.GuildID, "preserve on failed scrub")
 	importObservationsForTest(t, importer, "700", observationJSONL(t, "700", Observation{Version: 1, Kind: ObservationKindMessage, Channel: &channel, Message: &message}))
-	_, err := st.DB().Exec("CREATE TRIGGER fail_delete BEFORE DELETE ON message_raw BEGIN SELECT RAISE(ABORT,'synthetic_failure'); END")
+	_, err := st.DB().ExecContext(t.Context(), "CREATE TRIGGER fail_delete BEFORE DELETE ON message_raw BEGIN SELECT RAISE(ABORT,'synthetic_failure'); END")
 	require.NoError(err)
 	_, err = importer.ImportObservations(t.Context(), ObservationImportOptions{SourceIdentifier: "700", Reader: observationReader(t, "700", Observation{Version: 1, Kind: ObservationKindDelete, MessageID: "900"})})
 	require.Error(err)
 	var count int
-	require.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM discord_local_deletions").Scan(&count))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM discord_local_deletions").Scan(&count))
 	assert.Zero(count)
-	require.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM messages WHERE deleted_from_source_at IS NULL").Scan(&count))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM messages WHERE deleted_from_source_at IS NULL").Scan(&count))
 	assert.Equal(1, count)
-	require.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM discord_local_versions").Scan(&count))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM discord_local_versions").Scan(&count))
 	assert.Equal(1, count)
 	var body string
-	require.NoError(st.DB().QueryRow("SELECT body_text FROM message_bodies").Scan(&body))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT body_text FROM message_bodies").Scan(&body))
 	assert.Equal(message.Content, body)
 }
 
@@ -197,6 +201,31 @@ func TestSDDDLE017019OldVersionReplayKeepsCurrent(t *testing.T) {
 		importObservationsForTest(t, importer, "700", observationJSONL(t, "700", Observation{Version: 1, Kind: ObservationKindMessage, Channel: &channel, Message: &m}))
 	}
 	var body string
-	require.NoError(st.DB().QueryRow("SELECT body_text FROM message_bodies").Scan(&body))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT body_text FROM message_bodies").Scan(&body))
 	assert.Equal("latest", body, "old observed replay must not roll back current content")
+}
+
+func TestObservedHistoryLegacyJSONIdentity(t *testing.T) {
+	st := testutil.NewSQLiteTestStore(t)
+	importer := NewImporter(st, nil)
+	channel := Channel{ID: "800", GuildID: "700", Type: channelTypeGuildText, Name: "synthetic"}
+	message := observedMessage("900", channel.ID, channel.GuildID, "<>&\u2028\u2029")
+	message.Author.Username = "<legacy>&"
+	input := observationJSONL(t, "700", Observation{Version: 1, Kind: ObservationKindMessage, Channel: &channel, Message: &message})
+	importObservationsForTest(t, importer, "700", input)
+	metadata, err := json.Marshal(struct {
+		ChannelID        string            `json:"channel_id"`
+		Author           User              `json:"author"`
+		Attachments      []Attachment      `json:"attachments"`
+		Reference        *MessageReference `json:"reference,omitempty"`
+		MirrorProvenance *MirrorProvenance `json:"mirror_provenance,omitempty"`
+	}{message.ChannelID, message.Author, message.Attachments, message.MessageReference, message.MirrorProvenance})
+	require.NoError(t, err)
+	identity, err := json.Marshal([]string{message.Content, string(metadata), ""})
+	require.NoError(t, err)
+	hash := sha256.Sum256(identity)
+	var actualMetadata, actualHash string
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), "SELECT metadata,version_hash FROM discord_local_versions WHERE source_message_id='900'").Scan(&actualMetadata, &actualHash))
+	require.Equal(t, string(metadata), actualMetadata)
+	require.Equal(t, hex.EncodeToString(hash[:]), actualHash)
 }

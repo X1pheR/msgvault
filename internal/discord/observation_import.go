@@ -4,7 +4,8 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"go.kenn.io/msgvault/internal/store"
@@ -348,13 +349,14 @@ func (imp *Importer) importObservedMessage(
 		return err
 	}
 
+	// Preserve the pre-v2 persisted metadata representation for replay deduplication.
 	metadata, err := json.Marshal(struct {
 		ChannelID        string            `json:"channel_id"`
 		Author           User              `json:"author"`
 		Attachments      []Attachment      `json:"attachments"`
 		Reference        *MessageReference `json:"reference,omitempty"`
 		MirrorProvenance *MirrorProvenance `json:"mirror_provenance,omitempty"`
-	}{messageCopy.ChannelID, messageCopy.Author, messageCopy.Attachments, messageCopy.MessageReference, messageCopy.MirrorProvenance})
+	}{messageCopy.ChannelID, messageCopy.Author, messageCopy.Attachments, messageCopy.MessageReference, messageCopy.MirrorProvenance}, json.FormatNilSliceAsNull(true), jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true))
 	if err != nil {
 		return err
 	}

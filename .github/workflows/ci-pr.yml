@@ -28,6 +28,9 @@ jobs:
             README.md
             scripts/install.sh
             scripts/install.ps1
+          # These are inherited upstream installation examples, not downstream-only commands.
+          # The fork has no release assets yet; the downstream verifier checks its own commands.
+          repository: kenn-io/msgvault
           binaries: msgvault
           asset: msgvault_*[0-9]_linux_amd64.tar.gz
 

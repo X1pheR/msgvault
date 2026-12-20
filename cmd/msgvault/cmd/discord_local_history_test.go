@@ -62,8 +62,8 @@ func TestSDDDLE019ReadOnlyHistoryConsumer(t *testing.T) {
 	require.NoError(err)
 	defer func() { require.NoError(check.Close()) }()
 	var count int
-	require.NoError(check.DB().QueryRow("SELECT COUNT(*) FROM discord_local_versions").Scan(&count))
+	require.NoError(check.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM discord_local_versions").Scan(&count))
 	assert.Equal(1, count)
-	_, err = check.DB().Exec("DELETE FROM discord_local_versions")
+	_, err = check.DB().ExecContext(t.Context(), "DELETE FROM discord_local_versions")
 	require.Error(err)
 }

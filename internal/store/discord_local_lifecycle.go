@@ -5,7 +5,8 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"time"
@@ -20,7 +21,8 @@ type DiscordLocalVersion struct {
 }
 
 func (s *Store) insertDiscordLocalVersion(q querier, sourceID int64, messageID string, version DiscordLocalVersion) error {
-	identity, err := json.Marshal([]string{version.BodyText, version.Metadata, version.SourceEditedAt})
+	// Preserve legacy JSON escaping so existing observation hashes remain stable.
+	identity, err := json.Marshal([]string{version.BodyText, version.Metadata, version.SourceEditedAt}, jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true))
 	if err != nil {
 		return err
 	}
