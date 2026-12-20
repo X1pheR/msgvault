@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
 	"encoding/json"
 	"log/slog"
@@ -16,9 +15,12 @@ import (
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/testutil"
 )
 
 func TestDeletionStagingEndToEnd(t *testing.T) {
+	cfg := testConfigValue()
+
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -26,15 +28,14 @@ func TestDeletionStagingEndToEnd(t *testing.T) {
 	savedCfg := cfg
 	t.Cleanup(func() { cfg = savedCfg })
 	cfg = &config.Config{Data: config.DataConfig{DataDir: tmpDir}}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 
-	s, err := store.Open(tmpDir + "/msgvault.db")
-	require.NoError(err, "open store")
-	require.NoError(s.InitSchema(), "init schema")
-	t.Cleanup(func() { _ = s.Close() })
+	s := testutil.NewSQLiteTestStoreAt(t, tmpDir+"/msgvault.db")
 
 	src, err := s.GetOrCreateSource("gmail", "alice@example.com")
 	require.NoError(err, "create source")
-	conv, err := s.EnsureConversation(src.ID, "c1", "")
+	conv, err := s.EnsureConversation(t.Context(), src.ID, "c1", "")
 	require.NoError(err, "create conversation")
 	msgID, err := s.UpsertMessage(&store.Message{
 		SourceID: src.ID, ConversationID: conv,
@@ -48,8 +49,8 @@ func TestDeletionStagingEndToEnd(t *testing.T) {
 	t.Cleanup(func() { _ = engine.Close() })
 
 	srv := api.NewServerWithOptions(api.ServerOptions{
-		Config: &config.Config{Data: config.DataConfig{DataDir: tmpDir}},
-		Store:  &storeAPIAdapter{store: s},
+		Config: cfg,
+		Store:  &storeAPIAdapter{store: s, config: cfg},
 		Engine: engine,
 		Logger: slog.New(slog.DiscardHandler),
 	})
@@ -62,7 +63,10 @@ func TestDeletionStagingEndToEnd(t *testing.T) {
 		"description": "e2e staging",
 	})
 	require.NoError(err, "marshal request")
-	resp, err := http.Post(httpSrv.URL+"/api/v1/deletions", "application/json", bytes.NewReader(body))
+	stageReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, httpSrv.URL+"/api/v1/deletions", bytes.NewReader(body))
+	require.NoError(err, "build POST /deletions")
+	stageReq.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(stageReq)
 	require.NoError(err, "POST /deletions")
 	defer func() { _ = resp.Body.Close() }()
 	require.Equal(http.StatusCreated, resp.StatusCode, "stage status")
@@ -74,13 +78,15 @@ func TestDeletionStagingEndToEnd(t *testing.T) {
 
 	// The persisted manifest must carry the account delete-staged
 	// executes against.
-	adapter := &storeAPIAdapter{store: s}
-	persisted, _, err := adapter.GetDeletionManifest(context.Background(), staged.ID)
+	adapter := &storeAPIAdapter{store: s, config: cfg}
+	persisted, _, err := adapter.GetDeletionManifest(testCtx, staged.ID)
 	require.NoError(err, "load persisted manifest")
 	assert.Equal("alice@example.com", persisted.Filters.Account, "manifest account")
 
 	// List pending — the staged manifest appears.
-	listResp, err := http.Get(httpSrv.URL + "/api/v1/deletions?status=pending")
+	listReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, httpSrv.URL+"/api/v1/deletions?status=pending", nil)
+	require.NoError(err, "build GET /deletions")
+	listResp, err := http.DefaultClient.Do(listReq)
 	require.NoError(err, "GET /deletions")
 	defer func() { _ = listResp.Body.Close() }()
 	require.Equal(http.StatusOK, listResp.StatusCode, "list status")
@@ -91,7 +97,7 @@ func TestDeletionStagingEndToEnd(t *testing.T) {
 	assert.Equal("api", listed.Manifests[0].CreatedBy)
 
 	// Cancel it.
-	req, err := http.NewRequest(http.MethodDelete, httpSrv.URL+"/api/v1/deletions/"+staged.ID, nil)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, httpSrv.URL+"/api/v1/deletions/"+staged.ID, nil)
 	require.NoError(err, "build DELETE request")
 	cancelResp, err := http.DefaultClient.Do(req)
 	require.NoError(err, "DELETE /deletions/{id}")
@@ -99,7 +105,7 @@ func TestDeletionStagingEndToEnd(t *testing.T) {
 	require.Equal(http.StatusOK, cancelResp.StatusCode, "cancel status")
 
 	// Second cancel conflicts.
-	req2, err := http.NewRequest(http.MethodDelete, httpSrv.URL+"/api/v1/deletions/"+staged.ID, nil)
+	req2, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, httpSrv.URL+"/api/v1/deletions/"+staged.ID, nil)
 	require.NoError(err, "build second DELETE request")
 	conflictResp, err := http.DefaultClient.Do(req2)
 	require.NoError(err, "second DELETE")
@@ -107,7 +113,9 @@ func TestDeletionStagingEndToEnd(t *testing.T) {
 	assert.Equal(http.StatusConflict, conflictResp.StatusCode, "second cancel conflicts")
 
 	// Pending list is empty again.
-	list2, err := http.Get(httpSrv.URL + "/api/v1/deletions?status=pending")
+	list2Req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, httpSrv.URL+"/api/v1/deletions?status=pending", nil)
+	require.NoError(err, "build GET /deletions after cancel")
+	list2, err := http.DefaultClient.Do(list2Req)
 	require.NoError(err, "GET /deletions after cancel")
 	defer func() { _ = list2.Body.Close() }()
 	require.Equal(http.StatusOK, list2.StatusCode, "list after cancel status")

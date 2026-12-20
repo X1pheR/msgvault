@@ -41,7 +41,11 @@ Examples:
 			if !isDaemonCLISubprocess() {
 				return runDaemonCLICommandHTTPFromCobra(cmd, args)
 			}
-			return runImportDiscordObservations(cmd, deps, args[0], opts)
+			bound := deps
+			if deps.bind != nil {
+				bound = deps.bind(cmd.Context())
+			}
+			return runImportDiscordObservations(cmd, bound, args[0], opts)
 		},
 	}
 

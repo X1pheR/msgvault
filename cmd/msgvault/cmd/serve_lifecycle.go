@@ -2,10 +2,11 @@ package cmd
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -22,6 +23,8 @@ import (
 	"go.kenn.io/msgvault/internal/config"
 )
 
+const statusValue = "status"
+
 const (
 	backgroundServeReadyTimeout = 5 * time.Second
 	serveAPIShutdownTimeout     = 10 * time.Second
@@ -29,6 +32,8 @@ const (
 	serveOperationDrainTimeout  = 30 * time.Minute
 	serveStopGraceTimeout       = serveAPIShutdownTimeout + serveSchedulerStopTimeout + serveOperationDrainTimeout + 5*time.Second
 	serveBackgroundChildEnv     = "MSGVAULT_BACKGROUND_DAEMON"
+	// servePersistentChildEnv is an internal detached-child flag.
+	servePersistentChildEnv = "MSGVAULT_PERSISTENT_DAEMON"
 )
 
 // serveStopQuietWindow is how long `daemon stop` waits silently before
@@ -57,26 +62,50 @@ func newLifecycleCommand(name string, hidden bool) *cobra.Command {
 		Hidden: hidden,
 		Args:   cobra.NoArgs,
 	}
+	if name == "start" || name == "restart" {
+		markStrictConfig(cmd)
+	}
 	switch name {
 	case "start":
 		cmd.Short = "Start msgvault daemon in the background"
 		cmd.RunE = func(cmd *cobra.Command, _ []string) error {
-			return runServeStart(cmd, cfg)
+			state := invocationFromCommand(cmd)
+			if state == nil || state.cfg == nil {
+				return errors.New("configuration is unavailable")
+			}
+			return runServeStart(cmd, state.cfg)
 		}
-	case "status":
+	case statusValue:
 		cmd.Short = "Show msgvault daemon status"
+		cmd.Long = `Report the daemon for this machine's archive: URL, pid, version, API
+schema, and uptime, plus vector and operation health when it answers.
+Prints "No msgvault daemon is running." when there is none and exits 0
+either way. It never checks [remote].url. Text output only.`
+		cmd.Example = "  msgvault daemon status"
 		cmd.RunE = func(cmd *cobra.Command, _ []string) error {
-			return runServeStatusWithAPIKey(cmd, cfg.Data.DataDir, cfg.Server.APIKey)
+			state := invocationFromCommand(cmd)
+			if state == nil || state.cfg == nil {
+				return errors.New("configuration is unavailable")
+			}
+			return runServeStatusWithAPIKey(cmd, state.cfg.Data.DataDir, bestEffortLifecycleAPIKey(state.cfg))
 		}
 	case "stop":
 		cmd.Short = "Stop msgvault daemon"
 		cmd.RunE = func(cmd *cobra.Command, _ []string) error {
-			return runServeStopWithAPIKey(cmd, cfg.Data.DataDir, cfg.Server.APIKey)
+			state := invocationFromCommand(cmd)
+			if state == nil || state.cfg == nil {
+				return errors.New("configuration is unavailable")
+			}
+			return runServeStopWithAPIKey(cmd, state.cfg.Data.DataDir, bestEffortLifecycleAPIKey(state.cfg))
 		}
 	case "restart":
 		cmd.Short = "Restart msgvault daemon in the background"
 		cmd.RunE = func(cmd *cobra.Command, _ []string) error {
-			return runServeRestart(cmd, cfg)
+			state := invocationFromCommand(cmd)
+			if state == nil || state.cfg == nil {
+				return errors.New("configuration is unavailable")
+			}
+			return runServeRestart(cmd, state.cfg)
 		}
 	default:
 		panic("unknown daemon lifecycle command: " + name)
@@ -84,8 +113,17 @@ func newLifecycleCommand(name string, hidden bool) *cobra.Command {
 	return cmd
 }
 
+// bestEffortLifecycleAPIKey lets status omit authenticated health details and
+// stop use runtime shutdown credentials when the configured key is unavailable.
+func bestEffortLifecycleAPIKey(cfg *config.Config) string {
+	if err := cfg.ResolveServerKey(); err != nil {
+		return ""
+	}
+	return cfg.Server.AuthenticationKey()
+}
+
 func addServeLifecycleCommands(parent *cobra.Command) {
-	for _, name := range []string{"start", "status", "stop", "restart"} {
+	for _, name := range []string{"start", statusValue, "stop", "restart"} {
 		parent.AddCommand(newLifecycleCommand(name, true))
 	}
 }
@@ -94,9 +132,12 @@ func newDaemonCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "daemon",
 		Short: "Manage the background daemon",
-		Args:  cobra.NoArgs,
+		Long: `The daemon owns the archive. Commands that need it start it on demand and
+reuse it. 'msgvault serve' runs it in the foreground instead.`,
+		Example: `  msgvault daemon status
+  msgvault daemon restart`,
 	}
-	for _, name := range []string{"start", "status", "stop", "restart"} {
+	for _, name := range []string{"start", statusValue, "stop", "restart"} {
 		cmd.AddCommand(newLifecycleCommand(name, false))
 	}
 	return cmd
@@ -110,11 +151,12 @@ func runServeStatus(cmd *cobra.Command, dataDir string) error {
 
 func runServeStatusWithAPIKey(cmd *cobra.Command, dataDir string, apiKey string) error {
 	out := cmd.OutOrStdout()
-	if rt := findDaemonRuntime(dataDir); rt != nil {
+	if rt := findDaemonRuntime(cmd.Context(), dataDir); rt != nil {
 		lines := serveStatusLines(rt)
 		if health := fetchDaemonHealthWithAPIKey(cmd.Context(), urlFromDaemonRuntime(rt), apiKey); health != nil {
 			lines = append(lines, vectorStatusLines(health.Vector)...)
 			lines = append(lines, operationStatusLines(health.Operation)...)
+			lines = append(lines, failingSourceStatusLines(health)...)
 		}
 		for _, line := range lines {
 			_, _ = fmt.Fprintln(out, line)
@@ -148,8 +190,11 @@ func runServeStatusWithAPIKey(cmd *cobra.Command, dataDir string, apiKey string)
 func serveStatusLines(rt *DaemonRuntime) []string {
 	lines := []string{
 		"msgvault running at " + urlFromDaemonRuntime(rt),
-		fmt.Sprintf("  pid:     %d", rt.Record.PID),
 	}
+	if lifetime := daemonLifetimeLine(rt); lifetime != "" {
+		lines = append(lines, lifetime)
+	}
+	lines = append(lines, fmt.Sprintf("  pid:     %d", rt.Record.PID))
 	if rt.Record.Version != "" {
 		lines = append(lines, "  version: "+rt.Record.Version)
 	}
@@ -178,30 +223,33 @@ func fetchDaemonHealthWithAPIKey(ctx context.Context, baseURL string, apiKey str
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	if health := fetchDaemonHealthEndpoint(ctx, baseURL+"/api/v1/health", apiKey); health != nil {
+	if health := fetchDaemonHealthEndpoint(ctx, baseURL, apiKey, false); health != nil {
 		return health
 	}
-	return fetchDaemonHealthEndpoint(ctx, baseURL+"/health", "")
+	return fetchDaemonHealthEndpoint(ctx, baseURL, "", true)
 }
 
-func fetchDaemonHealthEndpoint(ctx context.Context, url string, apiKey string) *api.HealthResponse {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func fetchDaemonHealthEndpoint(ctx context.Context, baseURL, apiKey string, public bool) *api.HealthResponse {
+	client, err := localDaemonAPIClient(baseURL, apiKey)
 	if err != nil {
 		return nil
 	}
-	if apiKey != "" {
-		req.Header.Set("X-Api-Key", apiKey)
-	}
-	resp, err := localDaemonHTTPClient.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return nil
+	var body []byte
+	if public {
+		resp, err := client.HealthWithResponse(ctx)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			return nil
+		}
+		body = resp.Body
+	} else {
+		resp, err := client.GetHealthWithResponse(ctx)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			return nil
+		}
+		body = resp.Body
 	}
 	var health api.HealthResponse
-	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
+	if err := json.Unmarshal(body, &health); err != nil {
 		return nil
 	}
 	return &health
@@ -232,65 +280,130 @@ func operationStatusLines(op *api.OperationHealth) []string {
 		op.Label, time.Since(*op.StartedAt).Round(time.Second))}
 }
 
+// failingSourceStatusLines names each failing source and its last error. A
+// caller without the API key sees only that some source is failing.
+func failingSourceStatusLines(health *api.HealthResponse) []string {
+	if health.Status != api.HealthStatusDegraded {
+		return nil
+	}
+	if len(health.FailingSources) == 0 {
+		return []string{"  sync:    sources are failing; details need the daemon API key"}
+	}
+	lines := make([]string, 0, 2*len(health.FailingSources))
+	for _, src := range health.FailingSources {
+		line := fmt.Sprintf("  failing: %s %s, %d failed syncs in a row since %s",
+			src.SourceType, src.Identifier, src.ConsecutiveFailures, src.FailingSince.Local().Format(time.DateTime))
+		if src.LastSuccessAt != nil {
+			line += ", last success " + src.LastSuccessAt.Local().Format(time.DateTime)
+		}
+		lines = append(lines, line)
+		if src.LastError != "" {
+			lines = append(lines, "           "+src.LastError)
+		}
+	}
+	return lines
+}
+
 func daemonRunningLine(state string, rt *DaemonRuntime, pid int) string {
-	return fmt.Sprintf("msgvault %s at %s (pid %d)\n", state, urlFromDaemonRuntime(rt), pid)
+	line := fmt.Sprintf("msgvault %s at %s (pid %d)\n", state, urlFromDaemonRuntime(rt), pid)
+	if lifetime := daemonLifetimeLine(rt); lifetime != "" {
+		line += lifetime + "\n"
+	}
+	return line
+}
+
+func daemonLifetimeLine(rt *DaemonRuntime) string {
+	timeout, err := time.ParseDuration(rt.Record.Metadata[runtimeIdleTimeout])
+	if err != nil {
+		return ""
+	}
+	if rt.Record.Metadata[runtimePersistent] == runtimeBackgroundValue || rt.Record.Metadata[runtimeBackground] != runtimeBackgroundValue {
+		return "  Stays running until msgvault daemon stop"
+	}
+	if timeout > 0 {
+		return "  Exits after " + compactDuration(timeout) + " idle (started automatically)"
+	}
+	return "  Stays running (started automatically)"
+}
+
+func reportReusableDaemon(cmd *cobra.Command, rt *DaemonRuntime) {
+	reportedVersion := reportRetainedDaemonVersion(cmd.Context(), cmd.ErrOrStderr(), rt)
+	_, _ = fmt.Fprint(cmd.OutOrStdout(), daemonRunningLine("already running", rt, rt.Record.PID))
+	if !reportedVersion && rt.Record.Metadata[runtimePersistent] != runtimeBackgroundValue && rt.Record.Metadata[runtimeBackground] == runtimeBackgroundValue {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Run `%s` to keep it running until stopped.\n", daemonRestartCommand(cmd.Context()))
+	}
 }
 
 type backgroundDaemonStartPreparation struct {
-	Reusable *DaemonRuntime
+	Reusable   *DaemonRuntime
+	Persistent bool
 }
 
 type backgroundServeStartOptions struct {
+	Persistent       bool
 	ExecutablePath   string
 	CacheBuildIntent startupCacheBuildIntent
+	Invocation       *invocationOptions
 }
 
 func prepareBackgroundDaemonStart(
+	ctx context.Context,
 	c *config.Config,
+	restartPolicy string,
 	incompatibleGuidance string,
+	logger *slog.Logger,
 ) (backgroundDaemonStartPreparation, error) {
-	if rt := findDaemonRuntime(c.Data.DataDir); rt != nil {
-		if !shouldUpgradeDaemonRuntimeWithPolicy(rt, Version, c.Server.DaemonAutoRestart) {
+	var prep backgroundDaemonStartPreparation
+	if _, err := resolveServeBind(c.Server.BindAddr); err != nil {
+		return backgroundDaemonStartPreparation{}, err
+	}
+	if err := c.ResolveServerKey(); err != nil {
+		return backgroundDaemonStartPreparation{}, err
+	}
+	if rt := findDaemonRuntime(ctx, c.Data.DataDir); rt != nil {
+		if !shouldUpgradeDaemonRuntimeWithPolicy(rt, Version, restartPolicy) {
 			return backgroundDaemonStartPreparation{Reusable: rt}, nil
 		}
-		if err := stopDaemonRuntimeForUpgrade(*c, rt); err != nil {
+		if err := stopDaemonRuntimeForUpgrade(*c, rt, logger); err != nil {
 			return backgroundDaemonStartPreparation{}, fmt.Errorf("stop older daemon before restart: %w", err)
 		}
+		prep.Persistent = rt.Record.Metadata[runtimePersistent] == runtimeBackgroundValue
 	}
-	rt, foundIncompatible, compatErr := findIncompatibleDaemonRuntime(c.Data.DataDir)
+	rt, foundIncompatible, compatErr := findIncompatibleDaemonRuntime(ctx, c.Data.DataDir)
 	if compatErr != nil && !foundIncompatible {
 		return backgroundDaemonStartPreparation{}, fmt.Errorf("inspect daemon runtimes: %w", compatErr)
 	}
 	if foundIncompatible {
-		if !shouldUpgradeIncompatibleDaemonRuntimeWithPolicy(rt, Version, c.Server.DaemonAutoRestart) {
+		if !shouldUpgradeIncompatibleDaemonRuntimeWithPolicy(rt, Version, restartPolicy) {
 			return backgroundDaemonStartPreparation{}, incompatibleDaemonError(compatErr, incompatibleGuidance)
 		}
-		if err := stopDaemonRuntimeForUpgrade(*c, rt); err != nil {
+		if err := stopDaemonRuntimeForUpgrade(*c, rt, logger); err != nil {
 			return backgroundDaemonStartPreparation{}, fmt.Errorf("stop older daemon before restart: %w", err)
 		}
+		prep.Persistent = prep.Persistent || rt.Record.Metadata[runtimePersistent] == runtimeBackgroundValue
 	}
 	ownershipHeld, err := daemonOwnerLockHeld(c.Data.DataDir)
 	if err != nil {
 		return backgroundDaemonStartPreparation{}, fmt.Errorf("inspect daemon ownership: %w", err)
 	}
 	if ownershipHeld {
-		legacy, foundLegacy, legacyCompatErr := findLegacyDaemonRuntimeForLifecycle(c.Data.DataDir)
+		legacy, foundLegacy, legacyCompatErr := findLegacyDaemonRuntimeForLifecycle(ctx, c.Data.DataDir)
 		if legacyCompatErr != nil && !foundLegacy {
 			return backgroundDaemonStartPreparation{}, fmt.Errorf("inspect legacy daemon runtime: %w", legacyCompatErr)
 		}
 		if foundLegacy {
 			if legacyCompatErr == nil {
-				if !shouldUpgradeDaemonRuntimeWithPolicy(legacy, Version, c.Server.DaemonAutoRestart) {
+				if !shouldUpgradeDaemonRuntimeWithPolicy(legacy, Version, restartPolicy) {
 					return backgroundDaemonStartPreparation{Reusable: legacy}, nil
 				}
 			} else if !shouldUpgradeIncompatibleDaemonRuntimeWithPolicy(
-				legacy, Version, c.Server.DaemonAutoRestart,
+				legacy, Version, restartPolicy,
 			) {
 				return backgroundDaemonStartPreparation{}, incompatibleDaemonError(
 					legacyCompatErr, incompatibleGuidance,
 				)
 			}
-			if err := stopDaemonRuntimeForUpgrade(*c, legacy); err != nil {
+			if err := stopDaemonRuntimeForUpgrade(*c, legacy, logger); err != nil {
 				return backgroundDaemonStartPreparation{}, fmt.Errorf("stop older daemon before restart: %w", err)
 			}
 		}
@@ -304,20 +417,25 @@ func prepareBackgroundDaemonStart(
 			path: daemonOwnerLockPath(c.Data.DataDir),
 		}
 	}
-	return backgroundDaemonStartPreparation{}, nil
+	return prep, nil
 }
 
+var errIncompatibleDaemon = errors.New("incompatible daemon is already running")
+
 func incompatibleDaemonError(err error, guidance string) error {
-	return fmt.Errorf("incompatible daemon is already running: %w; %s", err, guidance)
+	return fmt.Errorf("%w: %w; %s", errIncompatibleDaemon, err, guidance)
 }
 
 func runServeStart(cmd *cobra.Command, c *config.Config) error {
-	return runServeStartWithOptions(cmd, c, backgroundServeStartOptions{})
+	return runServeStartWithOptions(cmd, c, backgroundServeStartOptions{Persistent: true})
 }
 
 func runServeStartWithOptions(cmd *cobra.Command, c *config.Config, opts backgroundServeStartOptions) error {
 	if c == nil {
 		return errors.New("nil config")
+	}
+	if inv := invocationFromCommand(cmd); inv != nil {
+		opts.Invocation = &inv.options
 	}
 	if err := os.MkdirAll(c.Data.DataDir, 0o700); err != nil {
 		return fmt.Errorf("create data directory: %w", err)
@@ -330,15 +448,16 @@ func runServeStartWithOptions(cmd *cobra.Command, c *config.Config, opts backgro
 	}
 	defer func() { _ = launchLock.Unlock() }()
 
-	prep, err := prepareBackgroundDaemonStart(c, "run `msgvault daemon stop` before starting this version")
+	prep, err := prepareBackgroundDaemonStart(cmd.Context(), c, c.Server.DaemonAutoRestart, "run `msgvault daemon stop` before starting this version", loggerFromContext(cmd.Context()))
 	if err != nil {
 		return err
 	}
 	if rt := prep.Reusable; rt != nil {
-		_, _ = fmt.Fprint(cmd.OutOrStdout(), daemonRunningLine("already running", rt, rt.Record.PID))
+		reportReusableDaemon(cmd, rt)
 		return nil
 	}
 
+	opts.Persistent = opts.Persistent || prep.Persistent
 	proc, err := startServeBackgroundProcessForRun(c, opts)
 	if err != nil {
 		return fmt.Errorf("start background daemon: %w", err)
@@ -386,7 +505,10 @@ func runServeRestart(cmd *cobra.Command, c *config.Config) error {
 	if c == nil {
 		return errors.New("nil config")
 	}
-	if err := stopLiveDaemonsWithAPIKey(cmd, c.Data.DataDir, c.Server.APIKey, true); err != nil {
+	if err := prepareServeConfig(c); err != nil {
+		return err
+	}
+	if err := stopLiveDaemonsWithAPIKey(cmd, c.Data.DataDir, c.Server.AuthenticationKey(), true); err != nil {
 		return err
 	}
 	return runServeStart(cmd, c)
@@ -397,6 +519,7 @@ func stopLiveDaemons(cmd *cobra.Command, dataDir string, quietNoDaemon bool) err
 }
 
 func stopLiveDaemonsWithAPIKey(cmd *cobra.Command, dataDir string, apiKey string, quietNoDaemon bool) error {
+	logger := loggerFromContext(cmd.Context())
 	records, err := listLiveDaemonRuntimeRecords(dataDir)
 	if err != nil {
 		return err
@@ -410,7 +533,7 @@ func stopLiveDaemonsWithAPIKey(cmd *cobra.Command, dataDir string, apiKey string
 	stopped := 0
 	skipped := 0
 	for _, rec := range records {
-		if err := stopDaemonRuntimeRecord(cmd.OutOrStdout(), dataDir, rec, apiKey, serveStopGraceTimeout); err != nil {
+		if err := stopDaemonRuntimeRecord(cmd.OutOrStdout(), dataDir, rec, apiKey, serveStopGraceTimeout, logger); err != nil {
 			if !errors.Is(err, errDaemonIdentityUnconfirmed) {
 				return fmt.Errorf("stop pid %d: %w", rec.PID, err)
 			}
@@ -430,12 +553,15 @@ func stopLiveDaemonsWithAPIKey(cmd *cobra.Command, dataDir string, apiKey string
 	return nil
 }
 
-func stopDaemonRuntimeForUpgradeImpl(c config.Config, rt *DaemonRuntime) error {
+func stopDaemonRuntimeForUpgradeImpl(c config.Config, rt *DaemonRuntime, logger *slog.Logger) error {
 	if rt == nil {
 		return nil
 	}
+	if err := prepareServeConfig(&c); err != nil {
+		return fmt.Errorf("validate replacement daemon: %w", err)
+	}
 	if err := stopDaemonRuntimeRecord(os.Stdout, c.Data.DataDir, rt.Record,
-		c.Server.APIKey, serveStopGraceTimeout); err != nil {
+		c.Server.AuthenticationKey(), serveStopGraceTimeout, logger); err != nil {
 		return fmt.Errorf("stop pid %d: %w", rt.Record.PID, err)
 	}
 	return nil
@@ -447,12 +573,21 @@ func stopDaemonRuntimeRecord(
 	rec daemon.RuntimeRecord,
 	apiKey string,
 	grace time.Duration,
+	logger *slog.Logger,
 ) error {
 	switch runtimeRecordIdentity(rec) {
 	case createTimeMatch:
-		return stopDaemonProcess(out, rec, apiKey, grace)
+		return stopDaemonProcess(out, rec, apiKey, grace, logger)
 	case createTimeMismatch:
-		return fmt.Errorf("%w: pid %d belongs to a different process", errDaemonIdentityUnconfirmed, rec.PID)
+		proof, err := probeDaemonRuntimeIdentity(context.Background(), rec)
+		if err != nil {
+			return fmt.Errorf("%w: prove pid %d endpoint: %w", errDaemonIdentityUnconfirmed, rec.PID, err)
+		}
+		if proof != daemonIdentityVerified {
+			return fmt.Errorf("%w: endpoint for pid %d did not prove the runtime secret",
+				errDaemonIdentityUnconfirmed, rec.PID)
+		}
+		return stopDaemonByAuthenticatedEndpoint(out, dataDir, rec, apiKey, grace)
 	case createTimeSkew, createTimeUnknown:
 		proof, err := probeDaemonRuntimeIdentity(context.Background(), rec)
 		if err != nil {
@@ -496,7 +631,8 @@ func processIdentityConfirmed(rec daemon.RuntimeRecord) bool {
 	return processCreateTimeMatches(rec.PID, rec.Metadata[runtimeCreateTime])
 }
 
-func stopDaemonProcess(out io.Writer, rec daemon.RuntimeRecord, apiKey string, grace time.Duration) error {
+func stopDaemonProcess(out io.Writer, rec daemon.RuntimeRecord, apiKey string, grace time.Duration, logger *slog.Logger) error {
+	logger = repairLogger(logger)
 	if !processIdentityConfirmed(rec) {
 		return fmt.Errorf("cannot confirm pid %d is the recorded msgvault daemon", rec.PID)
 	}
@@ -720,17 +856,17 @@ func requestDaemonShutdown(rec daemon.RuntimeRecord) (bool, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url+api.DaemonShutdownPath, nil)
+	client, err := localDaemonAPIClient(url, "")
 	if err != nil {
-		return false, fmt.Errorf("create shutdown request: %w", err)
+		return false, fmt.Errorf("create shutdown client: %w", err)
 	}
-	req.Header.Set(api.DaemonShutdownTokenHeader, rec.Metadata[runtimeShutdownToken])
-
-	resp, err := localDaemonHTTPClient.Do(req)
-	if err != nil {
+	resp, err := client.DaemonShutdownWithResponse(ctx, func(_ context.Context, req *http.Request) error {
+		req.Header.Set(api.DaemonShutdownTokenHeader, rec.Metadata[runtimeShutdownToken])
+		return nil
+	})
+	if resp == nil {
 		return false, fmt.Errorf("send shutdown request: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
 
 	switch resp.StatusCode {
 	case http.StatusAccepted, http.StatusOK, http.StatusNoContent:
@@ -738,7 +874,7 @@ func requestDaemonShutdown(rec daemon.RuntimeRecord) (bool, error) {
 	case http.StatusNotFound, http.StatusUnauthorized, http.StatusForbidden, http.StatusMethodNotAllowed:
 		return false, nil
 	default:
-		return false, fmt.Errorf("shutdown endpoint returned %s", resp.Status)
+		return false, fmt.Errorf("shutdown endpoint returned %s", resp.HTTPResponse.Status)
 	}
 }
 
@@ -776,7 +912,7 @@ func acquireBackgroundLaunchLock(dataDir string) (*flock.Flock, bool) {
 
 func reportBackgroundLaunchInProgress(cmd *cobra.Command, dataDir string) {
 	if rt := waitForBackgroundRuntime(cmd.Context(), dataDir, backgroundServeReadyTimeout); rt != nil {
-		_, _ = fmt.Fprint(cmd.OutOrStdout(), daemonRunningLine("already running", rt, rt.Record.PID))
+		reportReusableDaemon(cmd, rt)
 		return
 	}
 	_, _ = fmt.Fprintln(cmd.OutOrStdout(), "msgvault daemon start is already in progress.")
@@ -848,9 +984,13 @@ func startServeBackgroundProcess(c *config.Config, opts backgroundServeStartOpti
 	}
 	defer func() { _ = devNull.Close() }()
 
-	child := newServeBackgroundCommandForRun(exe, serveBackgroundChildArgs()...)
+	var childOptions invocationOptions
+	if opts.Invocation != nil {
+		childOptions = *opts.Invocation
+	}
+	child := newServeBackgroundCommandForRun(exe, serveBackgroundChildArgs(childOptions)...)
 	child.Env = withStartupCacheBuildIntent(
-		append(os.Environ(), "MSGVAULT_HOME="+c.HomeDir, serveBackgroundChildEnv+"=1"),
+		append(os.Environ(), "MSGVAULT_HOME="+c.HomeDir, serveBackgroundChildEnv+"=1", servePersistentChildEnv+"="+strconv.FormatBool(opts.Persistent)),
 		opts.CacheBuildIntent,
 	)
 	child.Stdin = devNull
@@ -941,33 +1081,41 @@ func stopBackgroundServeStartup(proc *backgroundServeProcess, grace time.Duratio
 	}
 }
 
-func serveBackgroundChildArgs() []string {
+func serveBackgroundChildArgs(options ...invocationOptions) []string {
+	var o invocationOptions
+	if len(options) > 0 {
+		o = options[0]
+	}
+	return append(invocationGlobalArgs(o), "serve")
+}
+
+func invocationGlobalArgs(o invocationOptions) []string {
 	args := make([]string, 0, 16)
-	if cfgFile != "" {
-		args = append(args, "--config", cfgFile)
+	if o.cfgFile != "" {
+		args = append(args, "--config", o.cfgFile)
 	}
-	if homeDir != "" {
-		args = append(args, "--home", homeDir)
+	if o.homeDir != "" {
+		args = append(args, "--home", o.homeDir)
 	}
-	if verbose {
+	if o.verbose {
 		args = append(args, "--verbose")
 	}
-	if logFile != "" {
-		args = append(args, "--log-file", logFile)
+	if o.logFile != "" {
+		args = append(args, "--log-file", o.logFile)
 	}
-	if logLevel != "" {
-		args = append(args, "--log-level", logLevel)
+	if o.logLevel != "" {
+		args = append(args, "--log-level", o.logLevel)
 	}
-	if noLogFile {
+	if o.noLogFile {
 		args = append(args, "--no-log-file")
 	}
-	if logSQL {
+	if o.logSQL {
 		args = append(args, "--log-sql")
 	}
-	if logSQLSlow != 0 {
-		args = append(args, "--log-sql-slow-ms", strconv.FormatInt(logSQLSlow, 10))
+	if o.logSQLSlow != 0 {
+		args = append(args, "--log-sql-slow-ms", strconv.FormatInt(o.logSQLSlow, 10))
 	}
-	return append(args, "serve")
+	return args
 }
 
 func waitForBackgroundServeReady(

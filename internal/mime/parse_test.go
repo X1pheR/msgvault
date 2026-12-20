@@ -1,10 +1,11 @@
 package mime
 
 import (
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/jhillyerd/enmime"
+	"github.com/jhillyerd/enmime/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	testemail "go.kenn.io/msgvault/internal/testutil/email"
@@ -30,6 +31,359 @@ func mustParse(t *testing.T, raw []byte) *Message {
 func parseEmail(t *testing.T, opts emailOptions) *Message {
 	t.Helper()
 	return mustParse(t, makeRawEmail(opts))
+}
+
+// TestNormalizeListID catches removal or regression of the List-Id normalizer.
+func TestNormalizeListID(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "display name plus bracketed identifier",
+			input: "Example List <list.example.org>",
+			want:  "<list.example.org>",
+		},
+		{
+			name:  "angle bracket in decoded display name",
+			input: `"Weekly <News>" <news.vendor.example>`,
+			want:  "<news.vendor.example>",
+		},
+		{
+			name:  "bare bracketed identifier",
+			input: "<list.example.org>",
+			want:  "<list.example.org>",
+		},
+		{
+			name:  "folded whitespace around bracketed identifier",
+			input: "\r\n\t <list.example.org> \r\n",
+			want:  "<list.example.org>",
+		},
+		{
+			name:  "internal token whitespace preserved",
+			input: "Example List < list.example.org >",
+			want:  "< list.example.org >",
+		},
+		{
+			name:  "raw identifier fallback",
+			input: "  list.example.org  ",
+			want:  "list.example.org",
+		},
+		{
+			name:  "empty identifier",
+			input: "",
+			want:  "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, NormalizeListID(tc.input))
+		})
+	}
+}
+
+// TestParseListID catches removal of ListID from the parsed message or its
+// assignment from the List-Id header.
+func TestParseListID(t *testing.T) {
+	msg := mustParse(t, []byte("From: sender@example.com\r\n"+
+		"To: recipient@example.com\r\n"+
+		"Subject: mailing list\r\n"+
+		"List-Id: Example List <list.example.org>\r\n"+
+		"\r\nbody\r\n"))
+
+	assert.Equal(t, "<list.example.org>", msg.ListID)
+}
+
+func TestParsePreservesAuthoritativeAttachmentEvidence(t *testing.T) {
+	assert := assert.New(t)
+	raw := []byte("From: sender@example.com\r\n" +
+		"To: recipient@example.com\r\n" +
+		"Subject: attachment evidence\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/mixed; boundary=outer\r\n\r\n" +
+		"--outer\r\nContent-Type: text/plain\r\n\r\nbody\r\n" +
+		"--outer\r\nContent-Type: application/pdf\r\n" +
+		"Content-Disposition: attachment; filename=report.pdf\r\n\r\npdf\r\n" +
+		"--outer\r\nContent-Type: image/png; name=inline.png\r\n" +
+		"Content-Disposition: inline; filename=inline.png\r\n" +
+		"Content-ID: <inline-1>\r\n\r\npng\r\n" +
+		"--outer--\r\n")
+
+	msg := mustParse(t, raw)
+	require.Len(t, msg.Attachments, 2)
+	assert.Equal("attachment", msg.Attachments[0].Disposition)
+	assert.False(msg.Attachments[0].IsInline)
+	assert.NotEmpty(msg.Attachments[0].PartKey)
+	assert.Equal("inline", msg.Attachments[1].Disposition)
+	assert.True(msg.Attachments[1].IsInline)
+	assert.Equal("inline-1", msg.Attachments[1].ContentID)
+	assert.NotEmpty(msg.Attachments[1].PartKey)
+	assert.NotEqual(msg.Attachments[0].PartKey, msg.Attachments[1].PartKey)
+
+	ambiguous := makeAttachment(&enmime.Part{
+		PartID: "4", ContentType: "image/jpeg", FileName: "ambiguous.jpg", Content: []byte("jpeg"),
+	}, false)
+	assert.Empty(ambiguous.Disposition)
+	assert.False(ambiguous.IsInline)
+	assert.Equal("mime:4", ambiguous.PartKey)
+}
+
+func TestParse_InvalidPartContentType(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	raw := []byte("From: sender@example.com\r\n" +
+		"To: recipient@example.com\r\n" +
+		"Subject: Statement ready\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/mixed; boundary=outer\r\n\r\n" +
+		"--outer\r\nContent-Type: text/plain\r\n\r\nAttached is a synthetic statement.\r\n" +
+		"--outer\r\nContent-Type: cannot open (No such file or directory)\r\n" +
+		"Content-Disposition: attachment; filename=statement.pdf\r\n" +
+		"Content-Transfer-Encoding: base64\r\n\r\nAAH+/w==\r\n" +
+		"--outer--\r\n")
+
+	msg, err := Parse(raw)
+	require.NoError(err)
+	assert.Equal("Statement ready", msg.Subject)
+	assert.Equal("Attached is a synthetic statement.", msg.BodyText)
+	require.Len(msg.Attachments, 1)
+	assert.Equal("statement.pdf", msg.Attachments[0].Filename)
+	assert.Equal("application/octet-stream", msg.Attachments[0].ContentType)
+	assert.Equal([]byte{0, 1, 254, 255}, msg.Attachments[0].Content)
+}
+
+func TestParse_InvalidTextPartContentTypeDefaultsToBody(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	raw := []byte("From: sender@example.com\r\n" +
+		"To: recipient@example.com\r\n" +
+		"Subject: malformed body type\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/mixed; boundary=outer\r\n\r\n" +
+		"--outer\r\nContent-Type: text plain\r\n\r\nsearchable body\r\n" +
+		"--outer--\r\n")
+
+	msg := mustParse(t, raw)
+	assert.Equal("searchable body", msg.BodyText)
+	assert.Empty(msg.Attachments)
+	require.Len(msg.Errors, 1)
+	assert.Contains(msg.Errors[0], "invalid Content-Type treated as text/plain")
+}
+
+func TestParse_TextPlainContentTypeWithTrailingSemicolon(t *testing.T) {
+	raw := []byte("From: sender@example.com\r\n" +
+		"To: recipient@example.com\r\n" +
+		"Subject: trailing semicolon\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: text/plain;\r\n\r\n" +
+		"searchable body\r\n")
+
+	msg := mustParse(t, raw)
+	assert.Equal(t, "searchable body", strings.TrimSpace(msg.BodyText))
+	assert.Empty(t, msg.Attachments)
+}
+
+func TestParse_InvalidPartContentTypePreservesNameParameter(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	raw := []byte("From: sender@example.com\r\n" +
+		"To: recipient@example.com\r\n" +
+		"Subject: name parameter\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/mixed; boundary=outer\r\n\r\n" +
+		"--outer\r\nContent-Type: text/plain\r\n\r\nbody\r\n" +
+		"--outer\r\nContent-Type: invalid value; name=named.pdf\r\n" +
+		"Content-Transfer-Encoding: base64\r\n\r\nc3ludGhldGljIHBkZiBieXRlcw==\r\n" +
+		"--outer--\r\n")
+
+	msg := mustParse(t, raw)
+	require.Len(msg.Attachments, 1)
+	assert.Equal("named.pdf", msg.Attachments[0].Filename)
+	assert.Equal("application/octet-stream", msg.Attachments[0].ContentType)
+	assert.Empty(msg.Attachments[0].Disposition)
+	assert.False(msg.Attachments[0].IsInline)
+	assert.Equal([]byte("synthetic pdf bytes"), msg.Attachments[0].Content)
+}
+
+func TestParse_InvalidPartContentTypePreservesContentIDAsInline(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	raw := []byte("From: sender@example.com\r\n" +
+		"To: recipient@example.com\r\n" +
+		"Subject: inline resource\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/related; boundary=outer\r\n\r\n" +
+		"--outer\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:image-1\">\r\n" +
+		"--outer\r\nContent-Type: invalid value\r\n" +
+		"Content-ID: <image-1>\r\n" +
+		"Content-Transfer-Encoding: base64\r\n\r\nAAH+/w==\r\n" +
+		"--outer--\r\n")
+
+	msg := mustParse(t, raw)
+	require.Len(msg.Attachments, 1)
+	assert.Equal("application/octet-stream", msg.Attachments[0].ContentType)
+	assert.Equal("image-1", msg.Attachments[0].ContentID)
+	assert.Empty(msg.Attachments[0].Disposition)
+	assert.True(msg.Attachments[0].IsInline)
+	assert.Equal([]byte{0, 1, 254, 255}, msg.Attachments[0].Content)
+}
+
+func TestParse_InvalidMultipartContentTypeWithBoundaryRemainsFatal(t *testing.T) {
+	raw := []byte("From: sender@example.com\r\n" +
+		"To: recipient@example.com\r\n" +
+		"Subject: malformed multipart\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart mixed; boundary=outer\r\n\r\n" +
+		"--outer\r\nContent-Type: text/plain\r\n\r\nbody\r\n" +
+		"--outer--\r\n")
+
+	msg, err := Parse(raw)
+	assert.Nil(t, msg)
+	require.ErrorContains(t, err, "expected slash after first token")
+}
+
+func TestParseWithRecovery_FatalMultipartSalvagesHeaders(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	raw := []byte("From: Sender Example <sender@example.test>\r\n" +
+		"To: Recipient Example <recipient@example.test>\r\n" +
+		"Cc: Copy Example <copy@example.test>\r\n" +
+		"Subject: =?UTF-8?Q?Recovered_=E2=9C=93?=\r\n" +
+		"Date: Tue, 02 Jan 2024 15:04:05 +0000\r\n" +
+		"Received: from relay.example.test by mx.example.test; Wed, 03 Jan 2024 15:04:05 +0000\r\n" +
+		"Received: from sender.example.test by relay.example.test; Tue, 02 Jan 2024 15:04:05 +0000\r\n" +
+		"Message-ID: <message@example.test>\r\n" +
+		"In-Reply-To: <parent@example.test>\r\n" +
+		"List-Id: Project Updates <updates.example.test>\r\n" +
+		"References: <root@example.test>\r\n" +
+		"\t<parent@example.test>\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart mixed; boundary=outer\r\n\r\n" +
+		"--outer\r\nContent-Type: text/plain\r\n\r\nbody\r\n" +
+		"--outer--\r\n")
+
+	msg, err := ParseWithRecovery(raw, "snippet fallback")
+	require.ErrorContains(err, "expected slash after first token")
+	require.NotNil(msg)
+	assert.Equal("Recovered ✓", msg.Subject)
+	assert.Equal(time.Date(2024, 1, 2, 15, 4, 5, 0, time.UTC), msg.Date)
+	assert.Equal("Tue, 02 Jan 2024 15:04:05 +0000", msg.RawDateHeader)
+	assert.Equal([]time.Time{
+		time.Date(2024, 1, 3, 15, 4, 5, 0, time.UTC),
+		time.Date(2024, 1, 2, 15, 4, 5, 0, time.UTC),
+	}, msg.ReceivedDates)
+	assert.Equal([]Address{{
+		Name: "Sender Example", Email: "sender@example.test", Domain: "example.test",
+	}}, msg.From)
+	assert.Equal([]Address{{
+		Name: "Recipient Example", Email: "recipient@example.test", Domain: "example.test",
+	}}, msg.To)
+	assert.Equal([]Address{{
+		Name: "Copy Example", Email: "copy@example.test", Domain: "example.test",
+	}}, msg.Cc)
+	assert.Equal("<message@example.test>", msg.MessageID)
+	assert.Equal("<parent@example.test>", msg.InReplyTo)
+	assert.Equal("<updates.example.test>", msg.ListID)
+	assert.Equal([]string{"root@example.test", "parent@example.test"}, msg.References)
+	assert.Contains(msg.BodyText, "MIME parsing failed")
+	assert.Contains(msg.BodyText, "Raw MIME data is preserved")
+	assert.Empty(msg.BodyHTML)
+	assert.Empty(msg.Attachments)
+}
+
+func TestParseWithRecovery_FatalMultipartSanitizesThreadingHeaders(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	raw := []byte("Message-ID: <message-\xff@example.test>\r\n" +
+		"In-Reply-To: <parent-\xfe@example.test>\r\n" +
+		"References: <root-\xfd@example.test>\r\n" +
+		"Content-Type: multipart mixed; boundary=outer\r\n\r\n" +
+		"--outer--\r\n")
+
+	msg, err := ParseWithRecovery(raw, "snippet fallback")
+
+	require.ErrorContains(err, "expected slash after first token")
+	assert.Equal("<message-\uFFFD@example.test>", msg.MessageID)
+	assert.Equal("<parent-\uFFFD@example.test>", msg.InReplyTo)
+	assert.Equal([]string{"root-\uFFFD@example.test"}, msg.References)
+}
+
+func TestParseWithRecovery_UsesFallbackWithoutRecoverableHeaders(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	msg, err := ParseWithRecovery(
+		[]byte("not valid mime at all - just garbage"),
+		"snippet fallback",
+	)
+
+	require.Error(err)
+	require.NotNil(msg)
+	assert.Equal("snippet fallback", msg.Subject)
+	assert.Empty(msg.From)
+	assert.True(msg.Date.IsZero())
+	assert.Contains(msg.BodyText, "MIME parsing failed")
+}
+
+func TestParseWithRecovery_DoesNotSalvageHeadersFromBody(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	raw := []byte("Content-Type: multipart mixed; boundary=outer\r\n\r\n" +
+		"Subject: body spoof\r\n" +
+		"From: body@example.test\r\n")
+
+	msg, err := ParseWithRecovery(raw, "snippet fallback")
+
+	require.Error(err)
+	require.NotNil(msg)
+	assert.Equal("snippet fallback", msg.Subject)
+	assert.Empty(msg.From)
+}
+
+func TestParseWithRecovery_SkipsMalformedTopLevelHeaderLine(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	raw := []byte("this is not a header\r\n" +
+		"From: sender@example.test\r\n" +
+		"Subject: recovered after malformed line\r\n\r\n" +
+		"body\r\n")
+
+	msg, err := ParseWithRecovery(raw, "snippet fallback")
+
+	require.Error(err)
+	require.NotNil(msg)
+	assert.Equal("recovered after malformed line", msg.Subject)
+	assert.Equal([]Address{{
+		Email: "sender@example.test", Domain: "example.test",
+	}}, msg.From)
+}
+
+func TestTokenizeHeaders_FoldedHeader(t *testing.T) {
+	raw := []byte("References: <root@example.test>\r\n" +
+		"\t<second@example.test>\r\n" +
+		" <third@example.test>\r\n\r\n")
+
+	headers := tokenizeHeaders(raw)
+	require.Len(t, headers["references"], 1)
+	assert.Equal(t, "<root@example.test> <second@example.test> <third@example.test>", headers["references"][0])
+}
+
+func BenchmarkTokenizeHeadersFolded(b *testing.B) {
+	var raw strings.Builder
+	raw.WriteString("References: <root@example.test>\r\n")
+	for range 4096 {
+		raw.WriteString("\t<next@example.test>\r\n")
+	}
+	raw.WriteString("\r\n")
+	rawBytes := []byte(raw.String())
+
+	var headers map[string][]string
+	b.ReportAllocs()
+	for b.Loop() {
+		headers = tokenizeHeaders(rawBytes)
+	}
+	require.Len(b, headers["references"], 1)
 }
 
 // assertAddress checks that got has exactly wantLen elements and got[idx] has the expected email and (optionally) domain.
@@ -59,8 +413,8 @@ func TestExtractDomain(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.email, func(t *testing.T) {
-			got := extractDomain(tc.email)
-			assert.Equal(t, tc.domain, got, "extractDomain(%q)", tc.email)
+			got := ExtractDomain(tc.email)
+			assert.Equal(t, tc.domain, got, "ExtractDomain(%q)", tc.email)
 		})
 	}
 }
@@ -310,6 +664,14 @@ func TestMessage_GetBodyText(t *testing.T) {
 	msg := &Message{BodyText: "plain", BodyHTML: "<p>html</p>"}
 	assert.Equal(t, "plain", msg.GetBodyText())
 
+	// Keeps the whitespace of plain text with content
+	msg = &Message{BodyText: "  plain\n", BodyHTML: "<p>html</p>"}
+	assert.Equal(t, "  plain\n", msg.GetBodyText())
+
+	// Keeps blank plain text when there is no HTML
+	msg = &Message{BodyText: " \n"}
+	assert.Equal(t, " \n", msg.GetBodyText())
+
 	// Falls back to HTML
 	msg = &Message{BodyHTML: "<p>html only</p>"}
 	assert.Equal(t, "html only", msg.GetBodyText())
@@ -319,21 +681,17 @@ func TestMessage_GetBodyText(t *testing.T) {
 	assert.Empty(t, msg.GetBodyText())
 }
 
-func TestMessage_GetFirstFrom(t *testing.T) {
-	msg := &Message{
-		From: []Address{
-			{Name: "Alice", Email: "alice@example.com", Domain: "example.com"},
-			{Name: "Bob", Email: "bob@example.com", Domain: "example.com"},
-		},
-	}
+func TestParse_BlankPlainPartUsesHTMLBody(t *testing.T) {
+	raw := []byte("From: sender@example.com\r\n" +
+		"Content-Type: multipart/alternative; boundary=b\r\n\r\n" +
+		"--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n \r\n\r\n" +
+		"--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Visible <b>text</b></p>\r\n" +
+		"--b--\r\n")
 
-	got := msg.GetFirstFrom()
-	assert.Equal(t, "alice@example.com", got.Email)
+	msg := mustParse(t, raw)
 
-	// Empty
-	msg = &Message{}
-	got = msg.GetFirstFrom()
-	assert.Empty(t, got.Email)
+	require.NotEmpty(t, msg.BodyText, "fixture must keep a blank plain part")
+	assert.Equal(t, "Visible text", msg.GetBodyText())
 }
 
 // TestParse_MinimalMessage tests our Parse wrapper with a minimal valid message.
@@ -410,23 +768,6 @@ func TestParse_MalformedContinuationLineAfterDate(t *testing.T) {
 	assert.True(t, msg.Date.Equal(time.Date(2004, 5, 27, 22, 6, 42, 0, time.UTC)),
 		"msg.Date = %v", msg.Date)
 	assert.Equal(t, "Thu, 27 May 2004 17:06:42 -0500 .", msg.RawDateHeader)
-}
-
-// TestParse_InvalidCharset verifies enmime handles malformed charsets gracefully.
-// Enmime should not fail on invalid charset - it attempts conversion and collects errors.
-func TestParse_InvalidCharset(t *testing.T) {
-	// Message with non-existent charset - enmime should handle this gracefully
-	msg := parseEmail(t, emailOptions{
-		ContentType: "text/plain; charset=invalid-charset-xyz",
-		Body:        "Body text",
-	})
-
-	// Should still be able to access subject and addresses
-	assert.Equal(t, "Test", msg.Subject)
-
-	// Body might be garbled or empty, but should not crash
-	t.Logf("Body text with invalid charset: %q", msg.BodyText)
-	t.Logf("Parsing errors: %v", msg.Errors)
 }
 
 // TestParse_Latin1Charset verifies Latin-1 (ISO-8859-1) charset is handled.

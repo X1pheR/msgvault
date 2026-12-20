@@ -1,7 +1,18 @@
 ---
+last_edited: "2026-10-08"
 title: Introduction
 description: Why msgvault was created and what problem it solves.
 ---
+
+msgvault is a local-first archive for your communications and relationships. To
+get started, follow [Setup](setup.md) or [Choose a source](guides/sources.md).
+For a current overview of the product, visit [msgvault.io](https://msgvault.io/).
+
+## Why I built msgvault
+
+The note below tells how the project started. For current capabilities and
+release status, check the [documentation index](index.md) and
+[changelog](changelog.md).
 
 I have been living in my e-mail inbox for more than 30 years since the
 beginning of the internet in the mid-1990s.
@@ -25,8 +36,9 @@ This means:
 
 I started with Gmail but I want all my life's messages in this system,
 including Google Calendar, Microsoft Teams, Discord guilds, Slack workspaces,
-Beeper Desktop chats, Granola and Circleback meeting notes, WhatsApp, iMessage,
-Google Voice, Facebook Messenger,
+Beeper Desktop chats, Omi, Granola, Plaud, Circleback, Notion, Hex, and Muesli meeting notes,
+Twilio, Bland, and Twenty call recordings,
+WhatsApp, Signal, iMessage, Google Voice, Facebook Messenger,
 SMS Backup & Restore archives, and old local email
 archives.
 

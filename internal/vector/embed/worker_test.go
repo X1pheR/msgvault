@@ -10,13 +10,16 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"go.kenn.io/msgvault/internal/jobctx"
+	"go.kenn.io/msgvault/internal/operations"
 	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/testutil"
 	"go.kenn.io/msgvault/internal/vector"
 )
 
@@ -48,9 +51,9 @@ type yieldingStampStore struct {
 	cancel context.CancelCauseFunc
 }
 
-func (s *yieldingStampStore) SetEmbedGenIfUnchanged(context.Context, []store.EmbedGenStamp, int64) ([]int64, error) {
+func (s *yieldingStampStore) SetEmbedGenIfUnchanged(context.Context, []store.EmbedGenStamp, int64) ([]int64, int, error) {
 	s.cancel(jobctx.ErrYieldedToWaiter)
-	return nil, errors.New("stamp operation failed")
+	return nil, 0, errors.New("stamp operation failed")
 }
 
 type captureLogHandler struct {
@@ -78,7 +81,22 @@ func newTestWorker(f *workerFixture, batchSize int) *Worker {
 		Store:     f.Store,
 		Client:    f.FakeClient,
 		BatchSize: batchSize,
+		Recorder:  f.Recorder,
 	})
+}
+
+func TestEmbeddingChunkPolicy_IsCanonicalForWorkerCallers(t *testing.T) {
+	policy := EmbeddingChunkPolicy(32768)
+	assert.Equal(t, 32768, policy.MaxRunes)
+	assert.Positive(t, policy.OverlapRunes)
+	assert.Positive(t, policy.MaxSpans)
+	assert.Positive(t, policy.MaxBodyRunes)
+	text := strings.Repeat("x", policy.MaxRunes+100)
+	spans, dropped := policy.Chunk(text)
+	assert.False(t, dropped)
+	require.Len(t, spans, 2)
+	assert.Equal(t, policy.OverlapRunes,
+		utf8.RuneCountInString(spans[0].Text)+utf8.RuneCountInString(spans[1].Text)-utf8.RuneCountInString(text))
 }
 
 // TestWorker_DrainsToZeroEndToEnd is the happy-path: a fresh corpus is
@@ -90,7 +108,7 @@ func TestWorker_DrainsToZeroEndToEnd(t *testing.T) {
 	f := newWorkerFixture(t, 5)
 
 	w := newTestWorker(f, 2)
-	res, err := w.RunOnce(context.Background(), f.BuildingGen)
+	res, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "RunOnce")
 
 	assert.Equal(5, res.Succeeded, "Succeeded")
@@ -98,20 +116,202 @@ func TestWorker_DrainsToZeroEndToEnd(t *testing.T) {
 	assert.Equal(0, countMissing(t, f.MainDB, int64(f.BuildingGen)), "missing after drain")
 }
 
-// TestWorker_StampsAfterUpsert verifies the ordered idempotent steps:
-// every embedded message has embed_gen stamped to the target generation.
-func TestWorker_StampsAfterUpsert(t *testing.T) {
-	require := require.New(t)
+// TestWorkerOperationPassOwnsOneInvocationAcrossProviderBatches catches
+// recorder ownership drifting inward from the bounded worker call to each
+// provider batch.
+func TestWorkerOperationPassOwnsOneInvocationAcrossProviderBatches(t *testing.T) {
+	f := newWorkerFixture(t, 5)
+	recorder := testutil.NewTestStore(t)
+	w := NewWorker(WorkerDeps{
+		Backend: f.Backend, VectorsDB: f.VectorsDB, MainDB: f.MainDB,
+		Store: f.Store, Client: f.FakeClient, BatchSize: 2, Recorder: recorder,
+	})
+	scope := operations.PassScope{
+		Key: "manual:message:provider-batches", Trigger: operations.TriggerManual,
+		StartedAt: time.Date(2026, 8, 30, 12, 0, 0, 0, time.UTC),
+	}
+
+	result, err := w.RunOnce(t.Context(), f.BuildingGen, scope)
+	require.NoError(t, err)
+	assert.Equal(t, RunResult{Claimed: 5, Succeeded: 5, ScanComplete: true}, result)
+	assert.Equal(t, 3, f.FakeClient.calls, "precondition: pass spans three provider batches")
+
+	runs := messageEmbeddingOperationRuns(t, recorder)
+	require.Len(t, runs, 1)
+	assert.Equal(t, operations.StateSucceeded, runs[0].State)
+	assert.Equal(t, int64(5), operationCounter(runs[0], operations.CounterAttempted))
+	assert.Equal(t, int64(5), operationCounter(runs[0], operations.CounterSucceeded))
+	assert.Equal(t, int64(0), operationCounter(runs[0], operations.CounterFailed))
+}
+
+func TestWorkerOperationPassRequiresRecorderBeforePrimaryWork(t *testing.T) {
+	f := newWorkerFixture(t, 1)
+	w := NewWorker(WorkerDeps{
+		Backend: f.Backend, VectorsDB: f.VectorsDB, MainDB: f.MainDB,
+		Store: f.Store, Client: f.FakeClient, BatchSize: 1,
+	})
+
+	result, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
+	require.ErrorContains(t, err, "recorder")
+	assert.Equal(t, RunResult{}, result)
+	assert.Zero(t, f.FakeClient.calls, "configuration failure must precede provider work")
+	assert.Equal(t, 1, countMissing(t, f.MainDB, int64(f.BuildingGen)))
+}
+
+func TestWorkerOperationPassBeginFailurePreventsPrimaryWork(t *testing.T) {
+	f := newWorkerFixture(t, 1)
+	f.Recorder.beginErr = errors.New("synthetic begin failure")
+
+	result, err := newTestWorker(f, 1).RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
+	require.ErrorContains(t, err, "synthetic begin failure")
+	assert.Equal(t, RunResult{}, result)
+	assert.Zero(t, f.FakeClient.calls, "begin failure must precede provider work")
+	assert.Equal(t, 1, countMissing(t, f.MainDB, int64(f.BuildingGen)))
+}
+
+func TestWorkerOperationPassCheckpointFailurePreservesPrimaryResult(t *testing.T) {
+	f := newWorkerFixture(t, 1)
+	f.Recorder.checkpointErr = errors.New("synthetic checkpoint failure")
+	logs := &captureLogHandler{}
+	w := NewWorker(WorkerDeps{
+		Backend: f.Backend, VectorsDB: f.VectorsDB, MainDB: f.MainDB,
+		Store: f.Store, Client: f.FakeClient, BatchSize: 1, Recorder: f.Recorder,
+		Log: slog.New(logs),
+	})
+	scope := testEmbeddingPassScope()
+
+	result, err := w.RunOnce(t.Context(), f.BuildingGen, scope)
+	require.NoError(t, err)
+	assert.Equal(t, RunResult{Claimed: 1, Succeeded: 1, ScanComplete: true}, result)
+	invocation, ok := f.Recorder.invocation(scope.Key)
+	require.True(t, ok)
+	require.NotNil(t, invocation.run)
+	assert.Equal(t, operations.StateSucceeded, invocation.run.State)
+	assert.Contains(t, operationLogMessages(logs), "operation recorder checkpoint failed")
+}
+
+func TestWorkerOperationPassFinishFailurePreservesPrimaryResult(t *testing.T) {
+	f := newWorkerFixture(t, 1)
+	f.Recorder.finishErr = errors.New("synthetic finish failure")
+	logs := &captureLogHandler{}
+	w := NewWorker(WorkerDeps{
+		Backend: f.Backend, VectorsDB: f.VectorsDB, MainDB: f.MainDB,
+		Store: f.Store, Client: f.FakeClient, BatchSize: 1, Recorder: f.Recorder,
+		Log: slog.New(logs),
+	})
+	scope := testEmbeddingPassScope()
+
+	result, err := w.RunOnce(t.Context(), f.BuildingGen, scope)
+	require.NoError(t, err)
+	assert.Equal(t, RunResult{Claimed: 1, Succeeded: 1, ScanComplete: true}, result)
+	invocation, ok := f.Recorder.invocation(scope.Key)
+	require.True(t, ok)
+	assert.Nil(t, invocation.run, "failed finish must leave the lifecycle active for recovery")
+	assert.Equal(t, operations.StateRunning, invocation.state)
+	assert.Contains(t, operationLogMessages(logs), "operation recorder finish failed")
+}
+
+func operationLogMessages(logs *captureLogHandler) []string {
+	messages := make([]string, 0, len(logs.records))
+	for _, record := range logs.records {
+		messages = append(messages, record.Message)
+	}
+	return messages
+}
+
+// TestWorkerOperationPassRecordsBackstopAsFreshInvocation catches a backstop
+// pass reopening or reusing the preceding forward-scan run.
+func TestWorkerOperationPassRecordsBackstopAsFreshInvocation(t *testing.T) {
+	f := newWorkerFixture(t, 1)
+	recorder := testutil.NewTestStore(t)
+	w := NewWorker(WorkerDeps{
+		Backend: f.Backend, VectorsDB: f.VectorsDB, MainDB: f.MainDB,
+		Store: f.Store, Client: f.FakeClient, BatchSize: 1, Recorder: recorder,
+	})
+	started := time.Date(2026, 8, 30, 12, 0, 0, 0, time.UTC)
+
+	_, err := w.RunOnce(t.Context(), f.BuildingGen, operations.PassScope{
+		Key: "manual:message:forward", Trigger: operations.TriggerManual, StartedAt: started,
+	})
+	require.NoError(t, err)
+	_, err = f.MainDB.ExecContext(t.Context(), `UPDATE messages SET embed_gen = NULL WHERE id = 1`)
+	require.NoError(t, err)
+	_, err = w.RunBackstop(t.Context(), f.BuildingGen, operations.PassScope{
+		Key: "manual:message:backstop", Trigger: operations.TriggerManual, StartedAt: started.Add(time.Second),
+	})
+	require.NoError(t, err)
+
+	runs := messageEmbeddingOperationRuns(t, recorder)
+	require.Len(t, runs, 2)
+	assert.Equal(t, []operations.State{operations.StateSucceeded, operations.StateSucceeded},
+		[]operations.State{runs[0].State, runs[1].State})
+}
+
+// TestWorkerOperationPassRecordsCancellation catches finish writes using the
+// already-cancelled caller context and leaving a public invocation running.
+func TestWorkerOperationPassRecordsCancellation(t *testing.T) {
+	f := newWorkerFixture(t, 1)
+	recorder := testutil.NewTestStore(t)
+	w := NewWorker(WorkerDeps{
+		Backend: f.Backend, VectorsDB: f.VectorsDB, MainDB: f.MainDB,
+		Store: f.Store, Client: f.FakeClient, BatchSize: 1, Recorder: recorder,
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	f.FakeClient.preReturn = cancel
+	t.Cleanup(cancel)
+
+	_, err := w.RunOnce(ctx, f.BuildingGen, operations.PassScope{
+		Key: "manual:message:cancelled", Trigger: operations.TriggerManual,
+		StartedAt: time.Date(2026, 8, 30, 12, 0, 0, 0, time.UTC),
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	runs := messageEmbeddingOperationRuns(t, recorder)
+	require.Len(t, runs, 1)
+	assert.Equal(t, operations.StateCancelled, runs[0].State)
+	assert.Equal(t, operations.PublicErrorInvocationCancelled, runs[0].Error.Code)
+}
+
+// TestWorkerOperationPassDoesNotCountRecoveredRetryAsFinalFailure catches
+// attempt-level errors leaking into final-item counters after the same items
+// durably succeed later in the pass.
+func TestWorkerOperationPassDoesNotCountRecoveredRetryAsFinalFailure(t *testing.T) {
 	f := newWorkerFixture(t, 3)
+	f.FakeClient.FailNext(1)
+	recorder := testutil.NewTestStore(t)
+	w := NewWorker(WorkerDeps{
+		Backend: f.Backend, VectorsDB: f.VectorsDB, MainDB: f.MainDB,
+		Store: f.Store, Client: f.FakeClient, BatchSize: 3, Recorder: recorder,
+	})
 
-	w := newTestWorker(f, 3)
-	_, err := w.RunOnce(context.Background(), f.BuildingGen)
-	require.NoError(err, "RunOnce")
+	_, err := w.RunOnce(t.Context(), f.BuildingGen, operations.PassScope{
+		Key: "manual:message:retry-recovers", Trigger: operations.TriggerManual,
+		StartedAt: time.Date(2026, 8, 30, 12, 0, 0, 0, time.UTC),
+	})
+	require.NoError(t, err)
+	runs := messageEmbeddingOperationRuns(t, recorder)
+	require.Len(t, runs, 1)
+	assert.Equal(t, operations.StateSucceeded, runs[0].State)
+	assert.Equal(t, int64(3), operationCounter(runs[0], operations.CounterAttempted))
+	assert.Equal(t, int64(3), operationCounter(runs[0], operations.CounterSucceeded))
+	assert.Equal(t, int64(0), operationCounter(runs[0], operations.CounterFailed))
+}
 
-	var stamped int
-	require.NoError(f.MainDB.QueryRow(
-		`SELECT COUNT(*) FROM messages WHERE embed_gen = ?`, int64(f.BuildingGen)).Scan(&stamped))
-	require.Equal(3, stamped, "stamped messages")
+func messageEmbeddingOperationRuns(t *testing.T, recorder *store.Store) []operations.Run {
+	t.Helper()
+	snapshot, err := recorder.ListRuns(t.Context(), operations.Query{
+		Kinds: []operations.Kind{operations.KindMessageEmbedding}, Limit: 100,
+	})
+	require.NoError(t, err)
+	return snapshot.Runs
+}
+
+func operationCounter(run operations.Run, name operations.CounterName) int64 {
+	for _, counter := range run.Counters {
+		if counter.Name == name {
+			return counter.Value
+		}
+	}
+	return 0
 }
 
 // TestWorker_EmptyCorpusReturnsZero: scanning an empty corpus returns a
@@ -119,7 +319,7 @@ func TestWorker_StampsAfterUpsert(t *testing.T) {
 func TestWorker_EmptyCorpusReturnsZero(t *testing.T) {
 	f := newWorkerFixture(t, 0)
 	w := newTestWorker(f, 8)
-	res, err := w.RunOnce(context.Background(), f.BuildingGen)
+	res, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(t, err, "RunOnce")
 	assert.Equal(t, 0, res.Claimed, "Claimed")
 	assert.Equal(t, 0, res.Succeeded, "Succeeded")
@@ -144,8 +344,9 @@ func TestWorker_AbortsAfterConsecutiveFailures(t *testing.T) {
 		Client:                 f.FakeClient,
 		BatchSize:              2,
 		MaxConsecutiveFailures: 3,
+		Recorder:               f.Recorder,
 	})
-	res, err := w.RunOnce(context.Background(), f.BuildingGen)
+	res, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.Error(err, "expected abort")
 	require.ErrorContains(err, "consecutive failures")
 	assert.Equal(0, res.Succeeded, "nothing should succeed")
@@ -157,7 +358,7 @@ func TestWorker_YieldCancellationDuringUpsertStopsCleanly(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
 	f := newWorkerFixture(t, 1)
-	ctx, cancel := context.WithCancelCause(context.Background())
+	ctx, cancel := context.WithCancelCause(t.Context())
 	t.Cleanup(func() { cancel(nil) })
 	logs := &captureLogHandler{}
 	w := NewWorker(WorkerDeps{
@@ -169,16 +370,17 @@ func TestWorker_YieldCancellationDuringUpsertStopsCleanly(t *testing.T) {
 		BatchSize:              1,
 		MaxConsecutiveFailures: 1,
 		Log:                    slog.New(logs),
+		Recorder:               f.Recorder,
 	})
 
-	res, err := w.RunOnce(ctx, f.BuildingGen)
+	res, err := w.RunOnce(ctx, f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "yield cancellation must stop cleanly")
 	assert.Equal(1, res.Claimed, "Claimed")
 	assert.Equal(0, res.Succeeded, "Succeeded")
 	assert.Equal(0, res.Failed, "Failed")
 	assert.Equal(1, countMissing(t, f.MainDB, int64(f.BuildingGen)), "row remains unstamped")
 	var embedGen sql.NullInt64
-	require.NoError(f.MainDB.QueryRow(`SELECT embed_gen FROM messages WHERE id = 1`).Scan(&embedGen))
+	require.NoError(f.MainDB.QueryRowContext(t.Context(), `SELECT embed_gen FROM messages WHERE id = 1`).Scan(&embedGen))
 	assert.False(embedGen.Valid, "row remains unstamped")
 	assert.Equal(int64(0), readWatermark(t, f.VectorsDB, int64(f.BuildingGen)), "watermark does not advance")
 	for _, record := range logs.records {
@@ -187,7 +389,7 @@ func TestWorker_YieldCancellationDuringUpsertStopsCleanly(t *testing.T) {
 	}
 
 	healthy := newTestWorker(f, 1)
-	res, err = healthy.RunOnce(context.Background(), f.BuildingGen)
+	res, err = healthy.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "healthy worker retry")
 	assert.Equal(1, res.Succeeded, "healthy worker succeeds")
 	assert.Equal(0, countMissing(t, f.MainDB, int64(f.BuildingGen)), "row stamped after retry")
@@ -197,7 +399,7 @@ func TestWorker_YieldCancellationDuringEmbedStopsCleanly(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
 	f := newWorkerFixture(t, 1)
-	ctx, cancel := context.WithCancelCause(context.Background())
+	ctx, cancel := context.WithCancelCause(t.Context())
 	t.Cleanup(func() { cancel(nil) })
 	logs := &captureLogHandler{}
 	w := NewWorker(WorkerDeps{
@@ -209,9 +411,10 @@ func TestWorker_YieldCancellationDuringEmbedStopsCleanly(t *testing.T) {
 		BatchSize:              1,
 		MaxConsecutiveFailures: 1,
 		Log:                    slog.New(logs),
+		Recorder:               f.Recorder,
 	})
 
-	res, err := w.RunOnce(ctx, f.BuildingGen)
+	res, err := w.RunOnce(ctx, f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "yield cancellation during embed must stop cleanly")
 	assert.Equal(1, res.Claimed, "Claimed")
 	assert.Equal(0, res.Succeeded, "Succeeded")
@@ -233,7 +436,7 @@ func TestWorker_YieldCancellationDuringDownshiftStampLogsOnce(t *testing.T) {
 		}
 		return [][]float32{make([]float32, f.FakeClient.dim)}, nil
 	}
-	ctx, cancel := context.WithCancelCause(context.Background())
+	ctx, cancel := context.WithCancelCause(t.Context())
 	t.Cleanup(func() { cancel(nil) })
 	logs := &captureLogHandler{}
 	w := NewWorker(WorkerDeps{
@@ -245,9 +448,10 @@ func TestWorker_YieldCancellationDuringDownshiftStampLogsOnce(t *testing.T) {
 		BatchSize:              2,
 		MaxConsecutiveFailures: 1,
 		Log:                    slog.New(logs),
+		Recorder:               f.Recorder,
 	})
 
-	res, err := w.RunOnce(ctx, f.BuildingGen)
+	res, err := w.RunOnce(ctx, f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "yield cancellation during downshift stamp must stop cleanly")
 	assert.Equal(0, res.Failed, "Failed")
 	yieldInfo := 0
@@ -278,10 +482,11 @@ func TestWorker_FailureLeavesUnstampedThenRecovers(t *testing.T) {
 		Client:                 f.FakeClient,
 		BatchSize:              3,
 		MaxConsecutiveFailures: 5,
+		Recorder:               f.Recorder,
 	})
 	// First run: the single batch fails once, then the loop re-scans the
 	// same (unstamped) ids and succeeds.
-	res, err := w.RunOnce(context.Background(), f.BuildingGen)
+	res, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(t, err, "RunOnce")
 	assert.Equal(t, 3, res.Succeeded, "Succeeded after recovery")
 	assert.Equal(t, 0, countMissing(t, f.MainDB, int64(f.BuildingGen)), "missing after recovery")
@@ -290,10 +495,10 @@ func TestWorker_FailureLeavesUnstampedThenRecovers(t *testing.T) {
 // TestWorker_RespectsContextCancel: a cancelled context aborts RunOnce.
 func TestWorker_RespectsContextCancel(t *testing.T) {
 	f := newWorkerFixture(t, 3)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	w := newTestWorker(f, 2)
-	_, err := w.RunOnce(ctx, f.BuildingGen)
+	_, err := w.RunOnce(ctx, f.BuildingGen, testEmbeddingPassScope())
 	require.Error(t, err, "expected context error")
 }
 
@@ -307,7 +512,7 @@ func TestWorker_MissingMessagesSkipMarked(t *testing.T) {
 	f := newWorkerFixture(t, 3)
 	// Delete message 2's row entirely (gone from main DB) but leave its
 	// embed_gen NULL so the scan still finds it.
-	_, err := f.MainDB.Exec(`DELETE FROM messages WHERE id = 2`)
+	_, err := f.MainDB.ExecContext(t.Context(), `DELETE FROM messages WHERE id = 2`)
 	require.NoError(
 		err, "delete msg 2")
 
@@ -316,17 +521,18 @@ func TestWorker_MissingMessagesSkipMarked(t *testing.T) {
 	// present-but-empty. Instead, simulate "missing" by inserting an id
 	// the scan returns but messages has no row: not possible after delete.
 	// So this test covers the empty case via a blank body.
-	_, err = f.MainDB.Exec(
+	_, err = f.MainDB.ExecContext(
+		t.Context(),
 		`INSERT INTO messages (id, subject, embed_gen) VALUES (2, '', NULL)`)
 	require.NoError(
 		err, "reinsert msg 2 empty")
 
-	_, err = f.MainDB.Exec(`DELETE FROM message_bodies WHERE message_id = 2`)
+	_, err = f.MainDB.ExecContext(t.Context(), `DELETE FROM message_bodies WHERE message_id = 2`)
 	require.NoError(
 		err, "delete body 2")
 
 	w := newTestWorker(f, 8)
-	_, err = w.RunOnce(context.Background(), f.BuildingGen)
+	_, err = w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(
 		err, "RunOnce")
 
@@ -341,44 +547,130 @@ func TestWorker_EmptyMessageSkipMarkedNotReprocessed(t *testing.T) {
 	require := require.New(t)
 	f := newWorkerFixture(t, 1)
 	// Blank out the only message so it preprocesses to empty.
-	_, err := f.MainDB.Exec(`UPDATE messages SET subject = '' WHERE id = 1`)
+	_, err := f.MainDB.ExecContext(t.Context(), `UPDATE messages SET subject = '' WHERE id = 1`)
 	require.NoError(err, "blank subject")
-	_, err = f.MainDB.Exec(`UPDATE message_bodies SET body_text = '' WHERE message_id = 1`)
+	_, err = f.MainDB.ExecContext(t.Context(), `UPDATE message_bodies SET body_text = '' WHERE message_id = 1`)
 	require.NoError(err, "blank body")
 
 	w := newTestWorker(f, 8)
-	_, err = w.RunOnce(context.Background(), f.BuildingGen)
+	_, err = w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "RunOnce 1")
 	require.Equal(0, countMissing(t, f.MainDB, int64(f.BuildingGen)), "skip-marked")
 
 	callsBefore := f.FakeClient.calls
-	_, err = w.RunOnce(context.Background(), f.BuildingGen)
+	_, err = w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "RunOnce 2")
 	// Second run finds nothing (the empty message is stamped), so the
 	// embedder is not called again.
 	assert.Equal(t, callsBefore, f.FakeClient.calls, "no re-processing of skip-marked message")
 }
 
+func TestWorker_SkipsInvisibleOnlyContent(t *testing.T) {
+	type message struct {
+		text string
+		html string
+	}
+	type chunk struct {
+		messageID int64
+		index     int
+		start     int
+		end       int
+	}
+	blankWindow := strings.Repeat("\x7f", 8)
+	for _, tc := range []struct {
+		name          string
+		messages      []message
+		stripQuotes   bool
+		maxInputChars int
+		want          [][]string
+		wantSucceeded int
+		wantChunks    []chunk
+	}{
+		{
+			name: "quoted-only then HTML control then visible message",
+			messages: []message{
+				{text: "> quoted text only"},
+				{html: "<p>\x7f</p>"},
+				{text: "visible message"},
+			},
+			stripQuotes:   true,
+			want:          [][]string{{"visible message"}},
+			wantSucceeded: 1,
+			wantChunks:    []chunk{{messageID: 3, index: 0, start: 0, end: 15}},
+		},
+		{
+			name:          "visible windows",
+			messages:      []message{{text: blankWindow + "界abcdefg" + blankWindow + "終hijklmn" + blankWindow}},
+			maxInputChars: 8,
+			want:          [][]string{{"界abcdefg", "終hijklmn"}},
+			wantSucceeded: 1,
+			wantChunks: []chunk{
+				{messageID: 1, index: 0, start: 8, end: 16},
+				{messageID: 1, index: 1, start: 24, end: 32},
+			},
+		},
+		{
+			name:          "only blank windows retained",
+			messages:      []message{{text: strings.Repeat(blankWindow, maxSpansPerMessage+1) + "visible tail"}},
+			maxInputChars: 8,
+			want:          [][]string{},
+			wantSucceeded: 0,
+			wantChunks:    []chunk{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWorkerFixture(t, len(tc.messages))
+			_, err := f.MainDB.ExecContext(t.Context(), `UPDATE messages SET subject = ''`)
+			require.NoError(t, err)
+			for i, msg := range tc.messages {
+				_, err = f.MainDB.ExecContext(t.Context(), `UPDATE message_bodies SET body_text = ?, body_html = ? WHERE message_id = ?`, msg.text, msg.html, i+1)
+				require.NoError(t, err)
+			}
+			client, calls := newRecordingOpenAIClient(t, 4)
+			w := newTestWorker(f, 8)
+			w.deps.Client = client
+			w.deps.Preprocess.StripQuotes = tc.stripQuotes
+			w.deps.MaxInputChars = tc.maxInputChars
+			res, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, *calls)
+			assert.Equal(t, tc.wantSucceeded, res.Succeeded)
+			assert.Zero(t, countMissing(t, f.MainDB, int64(f.BuildingGen)))
+			rows, err := f.VectorsDB.QueryContext(t.Context(), `SELECT message_id, chunk_index, chunk_char_start, chunk_char_end FROM embeddings WHERE generation_id = ? ORDER BY message_id, chunk_index`, f.BuildingGen)
+			require.NoError(t, err)
+			defer func() { _ = rows.Close() }()
+			chunks := []chunk{}
+			for rows.Next() {
+				var got chunk
+				require.NoError(t, rows.Scan(&got.messageID, &got.index, &got.start, &got.end))
+				chunks = append(chunks, got)
+			}
+			require.NoError(t, rows.Err())
+			assert.Equal(t, tc.wantChunks, chunks)
+		})
+	}
+}
+
 func TestWorker_EmptyMessageDeletesExistingEmbeddingBeforeSkipMark(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	f := newWorkerFixture(t, 1)
 	w := newTestWorker(f, 1)
 
-	_, err := w.RunOnce(ctx, f.BuildingGen)
+	_, err := w.RunOnce(ctx, f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "initial RunOnce")
 
 	embedded, err := f.Backend.EmbeddedMessageCount(ctx, f.BuildingGen)
 	require.NoError(err, "EmbeddedMessageCount before empty")
 	require.Equal(int64(1), embedded, "precondition: message has an embedding")
 
-	_, err = f.MainDB.Exec(`UPDATE messages SET subject = '', embed_gen = NULL WHERE id = 1`)
+	_, err = f.MainDB.ExecContext(t.Context(), `UPDATE messages SET subject = '', embed_gen = NULL WHERE id = 1`)
 	require.NoError(err, "blank subject and invalidate")
-	_, err = f.MainDB.Exec(`UPDATE message_bodies SET body_text = '', body_html = '' WHERE message_id = 1`)
+	_, err = f.MainDB.ExecContext(t.Context(), `UPDATE message_bodies SET body_text = '', body_html = '' WHERE message_id = 1`)
 	require.NoError(err, "blank body")
 
-	res, err := w.RunBackstop(ctx, f.BuildingGen)
+	res, err := w.RunBackstop(ctx, f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "RunBackstop after message became empty")
 	assert.Equal(0, res.Succeeded, "empty message is skip-marked, not embedded")
 	assert.Equal(0, countMissing(t, f.MainDB, int64(f.BuildingGen)), "empty message is covered")
@@ -399,29 +691,29 @@ func TestWorker_EmptyMessageDeletesExistingEmbeddingBeforeSkipMark(t *testing.T)
 func TestWorker_EmptyMessageCASMissDoesNotDeleteExistingEmbedding(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	f := newWorkerFixture(t, 2)
 	w := newTestWorker(f, 2)
 
-	_, err := w.RunOnce(ctx, f.BuildingGen)
+	_, err := w.RunOnce(ctx, f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "initial RunOnce")
 
-	_, err = f.MainDB.Exec(`UPDATE messages SET subject = '', embed_gen = NULL WHERE id = 1`)
+	_, err = f.MainDB.ExecContext(t.Context(), `UPDATE messages SET subject = '', embed_gen = NULL WHERE id = 1`)
 	require.NoError(err, "blank subject and invalidate msg 1")
-	_, err = f.MainDB.Exec(`UPDATE message_bodies SET body_text = '', body_html = '' WHERE message_id = 1`)
+	_, err = f.MainDB.ExecContext(t.Context(), `UPDATE message_bodies SET body_text = '', body_html = '' WHERE message_id = 1`)
 	require.NoError(err, "blank body msg 1")
-	_, err = f.MainDB.Exec(`UPDATE messages SET embed_gen = NULL WHERE id = 2`)
+	_, err = f.MainDB.ExecContext(t.Context(), `UPDATE messages SET embed_gen = NULL WHERE id = 2`)
 	require.NoError(err, "invalidate msg 2 to force mixed batch embed")
 
 	f.FakeClient.preReturn = func() {
-		_, err := f.MainDB.Exec(`UPDATE messages SET subject = ?, embed_gen = NULL WHERE id = 1`, "repaired subject")
+		_, err := f.MainDB.ExecContext(t.Context(), `UPDATE messages SET subject = ?, embed_gen = NULL WHERE id = 1`, "repaired subject")
 		require.NoError(err, "race update subject")
-		_, err = f.MainDB.Exec(`UPDATE message_bodies SET body_text = ? WHERE message_id = 1`, "repaired body")
+		_, err = f.MainDB.ExecContext(t.Context(), `UPDATE message_bodies SET body_text = ? WHERE message_id = 1`, "repaired body")
 		require.NoError(err, "race update body")
-		_, err = f.MainDB.Exec(`UPDATE messages SET last_modified = '2099-01-01 00:00:00' WHERE id = 1`)
+		_, err = f.MainDB.ExecContext(t.Context(), `UPDATE messages SET last_modified = '2099-01-01 00:00:00' WHERE id = 1`)
 		require.NoError(err, "force CAS token change")
 	}
-	res, err := w.RunBackstop(ctx, f.BuildingGen)
+	res, err := w.RunBackstop(ctx, f.BuildingGen, testEmbeddingPassScope())
 	f.FakeClient.preReturn = nil
 	require.NoError(err, "RunBackstop with skip CAS miss")
 	assert.Equal(1, res.Succeeded, "only msg 2 is embedded and stamped")
@@ -440,15 +732,16 @@ func TestWorker_EmptyMessageCASMissDoesNotDeleteExistingEmbedding(t *testing.T) 
 func TestWorker_FallsBackToHTMLWhenBodyTextEmpty(t *testing.T) {
 	require := require.New(t)
 	f := newWorkerFixture(t, 1)
-	_, err := f.MainDB.Exec(`UPDATE messages SET subject = 'hi' WHERE id = 1`)
+	_, err := f.MainDB.ExecContext(t.Context(), `UPDATE messages SET subject = 'hi' WHERE id = 1`)
 	require.NoError(err)
-	_, err = f.MainDB.Exec(
+	_, err = f.MainDB.ExecContext(
+		t.Context(),
 		`UPDATE message_bodies SET body_text = '', body_html = ? WHERE message_id = 1`,
 		"<p>distinctive html body content</p>")
 	require.NoError(err)
 
 	w := newTestWorker(f, 1)
-	_, err = w.RunOnce(context.Background(), f.BuildingGen)
+	_, err = w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "RunOnce")
 	joined := strings.Join(f.FakeClient.LastInputs, " ")
 	assert.Contains(t, joined, "distinctive html body content", "HTML fallback text embedded")
@@ -460,17 +753,18 @@ func TestWorker_RuneCountUsedForSourceCharLen(t *testing.T) {
 	require := require.New(t)
 	f := newWorkerFixture(t, 1)
 	body := strings.Repeat("é", 50) // 50 runes, 100 bytes
-	_, err := f.MainDB.Exec(`UPDATE messages SET subject = '' WHERE id = 1`)
+	_, err := f.MainDB.ExecContext(t.Context(), `UPDATE messages SET subject = '' WHERE id = 1`)
 	require.NoError(err)
-	_, err = f.MainDB.Exec(`UPDATE message_bodies SET body_text = ? WHERE message_id = 1`, body)
+	_, err = f.MainDB.ExecContext(t.Context(), `UPDATE message_bodies SET body_text = ? WHERE message_id = 1`, body)
 	require.NoError(err)
 
 	w := newTestWorker(f, 1)
-	_, err = w.RunOnce(context.Background(), f.BuildingGen)
+	_, err = w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "RunOnce")
 
 	var srcLen int
-	require.NoError(f.VectorsDB.QueryRow(
+	require.NoError(f.VectorsDB.QueryRowContext(
+		t.Context(),
 		`SELECT source_char_len FROM embeddings WHERE message_id = 1 AND chunk_index = 0`).Scan(&srcLen))
 	assert.LessOrEqual(t, srcLen, utf8.RuneCountInString(body), "source_char_len in runes")
 	assert.Positive(t, srcLen, "non-zero")
@@ -484,7 +778,7 @@ func TestWorker_SplitsChunkInputsAcrossSubBatches(t *testing.T) {
 	assert := assert.New(t)
 	f := newWorkerFixture(t, 1)
 	body := strings.Repeat("lorem ipsum dolor sit amet consectetur adipiscing elit. ", 40)
-	_, err := f.MainDB.Exec(`UPDATE message_bodies SET body_text = ? WHERE message_id = 1`, body)
+	_, err := f.MainDB.ExecContext(t.Context(), `UPDATE message_bodies SET body_text = ? WHERE message_id = 1`, body)
 	require.NoError(err, "update body")
 
 	const batchSize = 4
@@ -507,8 +801,9 @@ func TestWorker_SplitsChunkInputsAcrossSubBatches(t *testing.T) {
 		Client:        f.FakeClient,
 		MaxInputChars: 80,
 		BatchSize:     batchSize,
+		Recorder:      f.Recorder,
 	})
-	_, err = w.RunOnce(context.Background(), f.BuildingGen)
+	_, err = w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "RunOnce")
 	require.GreaterOrEqual(len(sizes), 2, "expected >= 2 sub-batches, got %v", sizes)
 	for i, n := range sizes {
@@ -536,8 +831,9 @@ func TestWorker_Progress(t *testing.T) {
 		BatchSize:    2,
 		TotalPending: 5,
 		Progress:     func(p ProgressReport) { reports = append(reports, p) },
+		Recorder:     f.Recorder,
 	})
-	_, err := w.RunOnce(context.Background(), f.BuildingGen)
+	_, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(
 		err, "RunOnce")
 
@@ -555,7 +851,7 @@ func TestWorker_Progress(t *testing.T) {
 func TestWorker_AdvancesWatermark(t *testing.T) {
 	f := newWorkerFixture(t, 5)
 	w := newTestWorker(f, 2)
-	_, err := w.RunOnce(context.Background(), f.BuildingGen)
+	_, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(t, err, "RunOnce")
 	assert.Equal(t, int64(5), readWatermark(t, f.VectorsDB, int64(f.BuildingGen)), "watermark at max id")
 }
@@ -566,16 +862,16 @@ func TestWorker_WatermarkLossHarmless(t *testing.T) {
 	require := require.New(t)
 	f := newWorkerFixture(t, 4)
 	w := newTestWorker(f, 4)
-	_, err := w.RunOnce(context.Background(), f.BuildingGen)
+	_, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "RunOnce 1")
 	require.Equal(0, countMissing(t, f.MainDB, int64(f.BuildingGen)), "all stamped")
 
 	// Simulate watermark loss.
-	_, err = f.VectorsDB.Exec(`DELETE FROM embed_watermark`)
+	_, err = f.VectorsDB.ExecContext(t.Context(), `DELETE FROM embed_watermark`)
 	require.NoError(err, "drop watermark")
 
 	callsBefore := f.FakeClient.calls
-	res, err := w.RunOnce(context.Background(), f.BuildingGen)
+	res, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "RunOnce 2 (watermark lost)")
 	assert.Equal(t, 0, res.Succeeded, "nothing to re-embed")
 	assert.Equal(t, callsBefore, f.FakeClient.calls, "no re-embed after watermark loss")
@@ -591,7 +887,7 @@ func TestWorker_BackstopCatchesSubWatermarkStraggler(t *testing.T) {
 	require := require.New(t)
 	f := newWorkerFixture(t, 5)
 	w := newTestWorker(f, 5)
-	_, err := w.RunOnce(context.Background(), f.BuildingGen)
+	_, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "RunOnce 1")
 	require.Equal(0, countMissing(t, f.MainDB, int64(f.BuildingGen)), "all stamped")
 	require.Equal(int64(5), readWatermark(t, f.VectorsDB, int64(f.BuildingGen)), "watermark")
@@ -599,17 +895,17 @@ func TestWorker_BackstopCatchesSubWatermarkStraggler(t *testing.T) {
 	// Manually un-stamp message 2 (a sub-watermark straggler) — as if a
 	// prior run dropped it during a transient fault while the watermark
 	// advanced past it.
-	_, err = f.MainDB.Exec(`UPDATE messages SET embed_gen = NULL WHERE id = 2`)
+	_, err = f.MainDB.ExecContext(t.Context(), `UPDATE messages SET embed_gen = NULL WHERE id = 2`)
 	require.NoError(err, "unstamp msg 2")
 
 	// RunOnce resumes from the watermark (id > 5) and does NOT see id 2.
-	res, err := w.RunOnce(context.Background(), f.BuildingGen)
+	res, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "RunOnce 2")
 	assert.Equal(0, res.Succeeded, "RunOnce misses sub-watermark straggler")
 	assert.Equal(1, countMissing(t, f.MainDB, int64(f.BuildingGen)), "straggler still missing")
 
 	// Backstop scans from 0 and catches it.
-	res, err = w.RunBackstop(context.Background(), f.BuildingGen)
+	res, err = w.RunBackstop(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "RunBackstop")
 	assert.Equal(1, res.Succeeded, "backstop embeds the straggler")
 	assert.Equal(0, countMissing(t, f.MainDB, int64(f.BuildingGen)), "straggler covered")
@@ -621,54 +917,74 @@ func TestWorker_BackstopDoesNotPersistWatermark(t *testing.T) {
 	require := require.New(t)
 	f := newWorkerFixture(t, 3)
 	w := newTestWorker(f, 3)
-	_, err := w.RunOnce(context.Background(), f.BuildingGen)
+	_, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "RunOnce")
 	wmBefore := readWatermark(t, f.VectorsDB, int64(f.BuildingGen))
 
 	// Un-stamp one and run the backstop; the watermark must be unchanged.
-	_, err = f.MainDB.Exec(`UPDATE messages SET embed_gen = NULL WHERE id = 1`)
+	_, err = f.MainDB.ExecContext(t.Context(), `UPDATE messages SET embed_gen = NULL WHERE id = 1`)
 	require.NoError(err)
-	_, err = w.RunBackstop(context.Background(), f.BuildingGen)
+	_, err = w.RunBackstop(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "RunBackstop")
 	assert.Equal(t, wmBefore, readWatermark(t, f.VectorsDB, int64(f.BuildingGen)), "watermark unchanged by backstop")
 }
 
-// TestWorker_ReclaimStaleIsNoOp: ReclaimStale always returns (0, nil)
-// under the scan-and-fill design (kept for the EmbedRunner interface).
-func TestWorker_ReclaimStaleIsNoOp(t *testing.T) {
-	f := newWorkerFixture(t, 1)
-	w := newTestWorker(f, 1)
-	n, err := w.ReclaimStale(context.Background())
-	require.NoError(t, err, "ReclaimStale")
-	assert.Equal(t, 0, n, "no-op returns 0")
-}
-
 // --- Downshift / 4xx behavior ---
 
-// TestWorker_Downshift_MessageSpecific4xxStampedDropped: when a batch
-// 4xxs but singletons embed, the failing message is a message-specific
-// 4xx and gets stamped (dropped) so the run completes.
-func TestWorker_Downshift_MessageSpecific4xxStampedDropped(t *testing.T) {
-	f := newWorkerFixture(t, 3)
-	var singletonSeen int
-	f.FakeClient.OnEmbed = func(inputs []string) ([][]float32, error) {
-		if len(inputs) > 1 {
-			return nil, fmt.Errorf("embed: HTTP 400: too long: %w", ErrPermanent4xx)
-		}
-		singletonSeen++
-		if singletonSeen == 2 {
-			return nil, fmt.Errorf("embed: HTTP 400: blocked: %w", ErrPermanent4xx)
-		}
-		v := make([]float32, 4)
-		v[0] = 1
-		return [][]float32{v}, nil
+// A message-specific 4xx is recorded only if its skip stamp succeeds.
+func TestWorker_Downshift_MessageSpecific4xxSkipStamp(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stampMiss bool
+	}{
+		{name: "stamped drop"},
+		{name: "skip-stamp CAS miss", stampMiss: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := assert.New(t)
+			require := require.New(t)
+			f := newWorkerFixture(t, 3)
+			var singletonSeen int
+			f.FakeClient.OnEmbed = func(inputs []string) ([][]float32, error) {
+				if len(inputs) > 1 {
+					return nil, fmt.Errorf("embed: HTTP 400: too long: %w", ErrPermanent4xx)
+				}
+				singletonSeen++
+				if singletonSeen == 2 {
+					return nil, fmt.Errorf("embed: HTTP 400: blocked: %w", ErrPermanent4xx)
+				}
+				v := make([]float32, 4)
+				v[0] = 1
+				return [][]float32{v}, nil
+			}
+			capture := &diagnosticCapture{}
+			w := newTestWorker(f, 3)
+			w.deps.Diagnostics = capture
+			if tc.stampMiss {
+				w.deps.beforeSkipStamp = func(_ context.Context, ids []int64) {
+					for _, id := range ids {
+						_, err := f.MainDB.ExecContext(t.Context(), `UPDATE messages SET last_modified = '2099-01-01 00:00:00' WHERE id = ?`, id)
+						require.NoError(err)
+					}
+				}
+			}
+			res, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
+			require.NoError(err, "RunOnce")
+			got := capture.read(t)
+			require.NotEmpty(got.RecentBatches)
+			if tc.stampMiss {
+				assert.Nil(got.LastError, "a skip-stamp miss is not a pass failure")
+				for _, batch := range got.RecentBatches {
+					assert.Nil(batch.Error)
+				}
+			} else {
+				assert.NotNil(got.LastError)
+				assert.NotNil(got.RecentBatches[0].Error)
+				assert.Equal(0, countMissing(t, f.MainDB, int64(f.BuildingGen)), "all stamped")
+			}
+			assert.Equal(2, res.Succeeded, "Succeeded")
+		})
 	}
-	w := newTestWorker(f, 3)
-	res, err := w.RunOnce(context.Background(), f.BuildingGen)
-	require.NoError(t, err, "RunOnce")
-	assert.Equal(t, 2, res.Succeeded, "Succeeded")
-	// All three stamped (2 embedded + 1 message-specific drop).
-	assert.Equal(t, 0, countMissing(t, f.MainDB, int64(f.BuildingGen)), "all stamped")
 }
 
 // TestWorker_Downshift_AllDropNoSilentDelete: a fully misconfigured
@@ -687,8 +1003,9 @@ func TestWorker_Downshift_AllDropNoSilentDelete(t *testing.T) {
 		Client:                 f.FakeClient,
 		BatchSize:              4,
 		MaxConsecutiveFailures: 2,
+		Recorder:               f.Recorder,
 	})
-	_, err := w.RunOnce(context.Background(), f.BuildingGen)
+	_, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.Error(t, err, "expected abort")
 	// No message stamped — the misconfigured endpoint did not silently
 	// drop work.
@@ -739,8 +1056,9 @@ func TestWorker_Downshift_Non4xxDoesNotStrandStraggler(t *testing.T) {
 		Client:                 f.FakeClient,
 		BatchSize:              3,
 		MaxConsecutiveFailures: 5,
+		Recorder:               f.Recorder,
 	})
-	_, err := w.RunOnce(context.Background(), f.BuildingGen)
+	_, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.Error(err, "expected a transient drain error")
 
 	// (a) Watermark must stay at the contiguously-stamped id (1), NOT
@@ -753,7 +1071,7 @@ func TestWorker_Downshift_Non4xxDoesNotStrandStraggler(t *testing.T) {
 	// (c) A subsequent RunOnce (NO backstop) with a healthy embedder
 	// re-finds the stragglers (scan id > watermark==1) and embeds them.
 	f.FakeClient.OnEmbed = nil // restore default healthy behavior
-	res, err := w.RunOnce(context.Background(), f.BuildingGen)
+	res, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "second RunOnce")
 	assert.Equal(2, res.Succeeded, "stragglers embedded on retry")
 	assert.Equal(0, countMissing(t, f.MainDB, int64(f.BuildingGen)),
@@ -768,14 +1086,15 @@ func TestWorker_EmbedRunLifecycle(t *testing.T) {
 	require := require.New(t)
 	f := newWorkerFixture(t, 2)
 	w := newTestWorker(f, 2)
-	res, err := w.RunOnce(context.Background(), f.BuildingGen)
+	res, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
 	require.NoError(err, "RunOnce")
 
 	var n int
-	require.NoError(f.VectorsDB.QueryRow(`SELECT COUNT(*) FROM embed_runs`).Scan(&n))
+	require.NoError(f.VectorsDB.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM embed_runs`).Scan(&n))
 	require.Equal(1, n, "exactly one embed_runs row")
 	var ended, succeeded int
-	require.NoError(f.VectorsDB.QueryRow(
+	require.NoError(f.VectorsDB.QueryRowContext(
+		t.Context(),
 		`SELECT COALESCE(ended_at, 0), succeeded FROM embed_runs LIMIT 1`).Scan(&ended, &succeeded))
 	assert.NotZero(t, ended, "ended_at stamped")
 	assert.Equal(t, res.Succeeded, succeeded, "succeeded counter")
@@ -784,31 +1103,33 @@ func TestWorker_EmbedRunLifecycle(t *testing.T) {
 // --- retired generation ---
 
 // TestWorker_RetiredGenerationStopsCleanly: if the generation is retired
-// mid-run, Upsert returns ErrGenerationRetired and RunOnce returns nil
-// (benign stop), leaving no embed_gen stamps for the retired gen.
+// mid-run, Upsert returns ErrGenerationRetired and RunOnce reports cancellation,
+// leaving no embed_gen stamps for the retired gen.
 func TestWorker_RetiredGenerationStopsCleanly(t *testing.T) {
 	require := require.New(t)
 	f := newWorkerFixture(t, 3)
 	// Retire the building generation directly so the next Upsert observes
 	// state='retired'.
-	_, err := f.VectorsDB.Exec(
+	_, err := f.VectorsDB.ExecContext(
+		t.Context(),
 		`UPDATE index_generations SET state = 'retired' WHERE id = ?`, int64(f.BuildingGen))
 	require.NoError(err, "retire gen")
 
 	w := newTestWorker(f, 3)
-	res, err := w.RunOnce(context.Background(), f.BuildingGen)
-	require.NoError(err, "RunOnce must return nil for a retired generation (benign stop)")
+	res, err := w.RunOnce(t.Context(), f.BuildingGen, testEmbeddingPassScope())
+	require.ErrorIs(err, context.Canceled, "a retired generation cancels the operation")
 	assert.Equal(t, 0, res.Succeeded, "nothing embedded into retired gen")
 	// No message stamped to the retired generation.
 	var stamped int
-	require.NoError(f.MainDB.QueryRow(
+	require.NoError(f.MainDB.QueryRowContext(
+		t.Context(),
 		`SELECT COUNT(*) FROM messages WHERE embed_gen = ?`, int64(f.BuildingGen)).Scan(&stamped))
 	assert.Equal(t, 0, stamped, "no stamps for retired gen")
 }
 
 // compile-time: *Worker satisfies the embed runner shape used elsewhere.
 var _ interface {
-	RunOnce(ctx context.Context, gen vector.GenerationID) (RunResult, error)
-	RunBackstop(ctx context.Context, gen vector.GenerationID) (RunResult, error)
+	RunOnce(ctx context.Context, gen vector.GenerationID, scope operations.PassScope) (RunResult, error)
+	RunBackstop(ctx context.Context, gen vector.GenerationID, scope operations.PassScope) (RunResult, error)
 	ReclaimStale(ctx context.Context) (int, error)
 } = (*Worker)(nil)

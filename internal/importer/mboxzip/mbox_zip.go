@@ -329,16 +329,16 @@ func ExtractMboxFromZipWithLimits(zipPath, destDir string, limits ExtractLimits,
 			return nil, fmt.Errorf("remove temp file: %w", err)
 		}
 
-		if err := os.Rename(destDir, oldDir); err != nil {
+		if err := os.Rename(destDir, oldDir); err != nil { //nolint:forbidigo // directory move
 			return nil, fmt.Errorf("move old extract dir out of the way: %w", err)
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, fmt.Errorf("lstat extract dir: %w", err)
 	}
 
-	if err := os.Rename(tmpDir, destDir); err != nil {
+	if err := os.Rename(tmpDir, destDir); err != nil { //nolint:forbidigo // directory move
 		if oldDir != "" {
-			_ = os.Rename(oldDir, destDir)
+			_ = os.Rename(oldDir, destDir) //nolint:forbidigo // directory move
 		}
 		return nil, fmt.Errorf("rename extracted dir into place: %w", err)
 	}
@@ -372,9 +372,30 @@ func ExtractMboxFromZipWithLimits(zipPath, destDir string, limits ExtractLimits,
 
 type expectedMboxFile struct {
 	Path      string
+	Member    string
 	Size      int64
 	SizeKnown bool
 	CRC32     uint32
+}
+
+// MboxMembers maps each extracted MBOX file name to its path inside the ZIP.
+// A ZIP that repeats a path is rejected, since import failures are named by
+// that path.
+func MboxMembers(zipPath string) (map[string]string, error) {
+	files, err := expectedMboxFilesFromZip(zipPath, ".", ExtractLimits{})
+	if err != nil {
+		return nil, err
+	}
+	members := make(map[string]string, len(files))
+	seen := make(map[string]bool, len(files))
+	for _, file := range files {
+		if seen[file.Member] {
+			return nil, fmt.Errorf("%s has more than one entry named %q; extract it and import each file separately", filepath.Base(zipPath), file.Member)
+		}
+		seen[file.Member] = true
+		members[filepath.Base(file.Path)] = file.Member
+	}
+	return members, nil
 }
 
 func zipCacheValidateCRC32() bool {
@@ -558,6 +579,7 @@ func expectedMboxFilesFromZip(zipPath, destDir string, limits ExtractLimits) ([]
 		}
 		expected = append(expected, expectedMboxFile{
 			Path:      outPath,
+			Member:    path.Clean(strings.ReplaceAll(zf.Name, "\\", "/")),
 			Size:      int64(zf.UncompressedSize64),
 			SizeKnown: zf.UncompressedSize64 != 0 || (zf.UncompressedSize64 == 0 && zf.CompressedSize64 == 0),
 			CRC32:     zf.CRC32,

@@ -9,13 +9,23 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"go.kenn.io/msgvault/internal/personenrichment"
 )
 
 var (
-	ErrPersonNotFound         = errors.New("person not found")
-	ErrPersonRevisionConflict = errors.New("person revision conflict")
-	ErrPersonBindingConflict  = errors.New("participant clusters belong to different persons")
-	ErrPersonReferenced       = errors.New("person is referenced by another profile")
+	ErrPersonNotFound                     = errors.New("person not found")
+	ErrPersonRevisionConflict             = errors.New("person revision conflict")
+	ErrPersonBindingConflict              = errors.New("participant clusters belong to different persons")
+	ErrIdentifierAddressConflict          = errors.New("identifier address belongs to another participant")
+	ErrPersonReferenced                   = errors.New("person is referenced by another profile")
+	ErrPersonCardDAVPublished             = errors.New("person has CardDAV publication state")
+	ErrPersonMergeActive                  = errors.New("person has active merge lineage")
+	ErrPersonUIDAmbiguous                 = errors.New("person UID resolves to multiple people")
+	ErrPersonEnrichmentDispatchInProgress = errors.New("person enrichment provider dispatch is in progress")
+	ErrInvalidDirectoryQuery              = errors.New("invalid directory query")
+	ErrInvalidDirectoryCursor             = errors.New("invalid directory cursor")
+	ErrDirectoryProjectionStale           = errors.New("directory projection is stale")
 )
 
 // PersonBindingConflictError reports the curated people that would be
@@ -38,13 +48,15 @@ func (e *PersonBindingConflictError) Unwrap() error {
 // edge never deletes or moves them, so one person may intentionally span
 // multiple clusters until the user re-links or unbinds those participants.
 type Person struct {
-	ID             int64     `json:"id"`
-	VCardUID       string    `json:"vcard_uid"`
-	DisplayName    *string   `json:"display_name,omitempty"`
-	Revision       int64     `json:"revision"`
-	ParticipantIDs []int64   `json:"participant_ids"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	Ensure          *PersonEnsureInfo `json:"ensure,omitempty"`
+	ID              int64             `json:"id"`
+	VCardUID        string            `json:"vcard_uid"`
+	CardDAVBindings []CardDAVBinding  `json:"carddav_bindings,omitempty"`
+	DisplayName     *string           `json:"display_name,omitzero" nullable:"false"`
+	Revision        int64             `json:"revision"`
+	ParticipantIDs  []int64           `json:"participant_ids"`
+	CreatedAt       time.Time         `json:"created_at"`
+	UpdatedAt       time.Time         `json:"updated_at"`
 }
 
 func (s *Store) CreatePersonFromParticipant(participantID int64) (*Person, bool, error) {
@@ -59,8 +71,22 @@ func (s *Store) CreatePersonFromParticipant(participantID int64) (*Person, bool,
 func (s *Store) CreatePersonFromParticipantContext(
 	ctx context.Context, participantID int64,
 ) (*Person, bool, error) {
+	return s.CreatePersonFromParticipantWithDisplayNameContext(ctx, participantID, nil)
+}
+
+// CreatePersonFromParticipantWithDisplayNameContext promotes a cluster with
+// an optional initial name. A nil name seeds the first observed cluster name;
+// an explicit blank stores no name. Existing profiles retain their saved name.
+func (s *Store) CreatePersonFromParticipantWithDisplayNameContext(
+	ctx context.Context, participantID int64, displayName *string,
+) (*Person, bool, error) {
 	if participantID <= 0 {
 		return nil, false, fmt.Errorf("promote participant %d: %w", participantID, ErrInvalidParticipantID)
+	}
+	if displayName != nil {
+		if err := validatePersonNameText("display_name", *displayName); err != nil {
+			return nil, false, err
+		}
 	}
 
 	var personID int64
@@ -80,7 +106,7 @@ func (s *Store) CreatePersonFromParticipantContext(
 			return fmt.Errorf("participant %d: %w", participantID, ErrParticipantNotFound)
 		}
 
-		edges, err := s.loadLinkEdgesTx(tx)
+		edges, err := s.loadLinkEdgesTxContext(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -94,17 +120,27 @@ func (s *Store) CreatePersonFromParticipantContext(
 		}
 		created = len(personIDs) == 0
 		if created {
+			if displayName == nil {
+				displayName, err = observedPersonDisplayNameTx(ctx, tx, members)
+				if err != nil {
+					return err
+				}
+			}
+			displayName = normalizePersonDisplayName(displayName)
 			uid, err := newVCardUID()
 			if err != nil {
 				return err
 			}
 			if err := tx.QueryRowContext(ctx,
-				`INSERT INTO persons (vcard_uid) VALUES (?) RETURNING id`, uid,
+				`INSERT INTO persons (vcard_uid, display_name) VALUES (?, ?) RETURNING id`, uid, displayName,
 			).Scan(&personID); err != nil {
 				return fmt.Errorf("create person: %w", err)
 			}
 		} else {
 			personID = personIDs[0]
+		}
+		if err := confirmCardDAVParticipantBindingsTx(ctx, tx, personID, members); err != nil {
+			return err
 		}
 		bindingsChanged, err := s.bindPersonParticipantsTx(ctx, tx, personID, members)
 		if err != nil {
@@ -112,6 +148,20 @@ func (s *Store) CreatePersonFromParticipantContext(
 		}
 		if !created && bindingsChanged {
 			if err := s.bumpPersonRevisionsTx(ctx, tx, personID); err != nil {
+				return err
+			}
+			if err := s.invalidatePersonEnrichmentIdentitiesAfterRevisionTx(
+				ctx, tx, personID); err != nil {
+				return err
+			}
+		}
+		if created || bindingsChanged {
+			if _, err := s.bumpIdentityRevisionContext(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if bindingsChanged {
+			if err := s.coalescePersonSweepPeopleTx(ctx, tx, []int64{personID}); err != nil {
 				return err
 			}
 		}
@@ -124,18 +174,68 @@ func (s *Store) CreatePersonFromParticipantContext(
 	return person, created, nil
 }
 
-// bindPersonParticipantsTx binds every member to the person, ignoring
-// members already bound to it, and reports whether any binding was added.
-// Callers must have verified that no member is bound to a different person.
+// observedPersonDisplayNameTx follows the observed cluster label's name tier:
+// the first named participant by ID wins. Normalize before selection so a
+// whitespace-only member cannot hide a named alias.
+func observedPersonDisplayNameTx(ctx context.Context, tx *loggedTx, members []int64) (*string, error) {
+	placeholders, args := sortedIDPlaceholders(members)
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+		SELECT display_name FROM participants WHERE id IN (%s) ORDER BY id
+	`, placeholders), args...)
+	if err != nil {
+		return nil, fmt.Errorf("look up observed person display name: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var name sql.NullString
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("scan observed person display name: %w", err)
+		}
+		if name.Valid {
+			if normalized := normalizePersonDisplayName(&name.String); normalized != nil {
+				return normalized, nil
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate observed person display names: %w", err)
+	}
+	return nil, nil //nolint:nilnil // A cluster without an observed name has no default.
+}
+
+// bindPersonParticipantsTx binds every member to the person and keeps
+// membership ownership uniform: an all-automatic component stays automatic,
+// while any manual member makes the combined component manual. It reports
+// whether any binding was added. Callers must have verified that no member is
+// bound to a different person.
 func (s *Store) bindPersonParticipantsTx(
 	ctx context.Context, tx *loggedTx, personID int64, members []int64,
 ) (bool, error) {
+	owned, err := cardDAVBindingOwnershipTx(ctx, tx, personID, members)
+	if err != nil {
+		return false, err
+	}
+	changed, err := s.bindPersonParticipantsOwnedTx(ctx, tx, personID, members, owned)
+	if err != nil {
+		return false, err
+	}
+	if !owned {
+		if err := confirmCardDAVParticipantBindingsTx(ctx, tx, personID, members); err != nil {
+			return false, err
+		}
+	}
+	return changed, nil
+}
+
+// bindPersonParticipantsOwnedTx preserves existing ownership; only newly inserted
+// membership receives the supplied policy.
+func (s *Store) bindPersonParticipantsOwnedTx(ctx context.Context, tx *loggedTx, personID int64, members []int64, owned bool) (bool, error) {
 	insert := s.dialect.InsertOrIgnore(
-		`INSERT OR IGNORE INTO person_participants (person_id, participant_id) VALUES (?, ?)`,
+		`INSERT OR IGNORE INTO person_participants (person_id, participant_id, carddav_owned) VALUES (?, ?, ?)`,
 	)
 	bindingsChanged := false
 	for _, memberID := range members {
-		result, err := tx.ExecContext(ctx, insert, personID, memberID)
+		result, err := tx.ExecContext(ctx, insert, personID, memberID, owned)
 		if err != nil {
 			return false, fmt.Errorf("bind person %d to participant %d: %w", personID, memberID, err)
 		}
@@ -145,6 +245,11 @@ func (s *Store) bindPersonParticipantsTx(
 		}
 		bindingsChanged = bindingsChanged || changed > 0
 	}
+	if bindingsChanged {
+		if err := s.markContactStateDirtyTx(ctx, tx, personID); err != nil {
+			return false, err
+		}
+	}
 	return bindingsChanged, nil
 }
 
@@ -152,14 +257,87 @@ func (s *Store) DeletePerson(id, expectedRevision int64) error {
 	return s.DeletePersonContext(context.Background(), id, expectedRevision)
 }
 
+// DeletePersonEnrichmentInput is the digest-only privacy boundary for person
+// deletion. CurrentIdentifiers must already have been normalized and hashed by
+// the service boundary; Store never accepts their raw values.
+type DeletePersonEnrichmentInput struct {
+	PersonID           int64
+	ExpectedRevision   int64
+	Actor              string
+	Reason             PersonEnrichmentSuppressionReason
+	ConfiguredKeyID    string
+	CurrentIdentifiers []PersonEnrichmentSuppressionInput
+}
+
 // DeletePersonContext permanently deletes a person and its participant
 // bindings under revision compare-and-swap. Deletion retires the person's
 // vCard UID forever: UIDs are random and never reused, so re-promoting the
 // same cluster afterwards creates a new person with a new UID. Returns
 // ErrPersonNotFound if no such person exists and ErrPersonRevisionConflict
-// if expectedRevision is stale.
+// if expectedRevision is stale. ErrPersonCardDAVPublished requires callers to
+// recover and explicitly unpublish remote-owned state before deletion.
 func (s *Store) DeletePersonContext(ctx context.Context, id, expectedRevision int64) error {
+	return s.DeletePersonWithEnrichmentSuppressionsContext(ctx, DeletePersonEnrichmentInput{
+		PersonID: id, ExpectedRevision: expectedRevision, Actor: "system",
+		Reason: PersonEnrichmentSuppressionDeletion,
+	})
+}
+
+// DeletePersonWithEnrichmentSuppressionsContext copies every digest recorded
+// by person-owned attempts, inserts freshly hashed current identifiers, and
+// deletes the person in one transaction. Any validation, suppression, CAS, or
+// cascade failure rolls the whole operation back; suppression rows themselves
+// deliberately have no person foreign key and survive the delete.
+func (s *Store) DeletePersonWithEnrichmentSuppressionsContext(
+	ctx context.Context,
+	input DeletePersonEnrichmentInput,
+) error {
+	if input.PersonID <= 0 || input.ExpectedRevision < 0 {
+		return errors.New("person enrichment deletion requires a positive person ID and non-negative revision")
+	}
+	input.Actor = strings.TrimSpace(input.Actor)
+	if input.Actor == "" {
+		return errors.New("person enrichment deletion actor is required")
+	}
+	switch input.Reason {
+	case PersonEnrichmentSuppressionDeletion, PersonEnrichmentSuppressionOptOut,
+		PersonEnrichmentSuppressionDataSubjectRequest:
+	default:
+		return fmt.Errorf("invalid person enrichment deletion reason %q", input.Reason)
+	}
+	if input.ConfiguredKeyID != "" && !validLowerSHA256(input.ConfiguredKeyID) {
+		return personenrichment.ErrSuppressionKeyMismatch
+	}
+	validated := make([]PersonEnrichmentSuppressionInput, len(input.CurrentIdentifiers))
+	for i := range input.CurrentIdentifiers {
+		candidate := input.CurrentIdentifiers[i]
+		candidate.Reason = input.Reason
+		candidate.Actor = input.Actor
+		var err error
+		validated[i], err = validatePersonEnrichmentSuppressionInput(candidate)
+		if err != nil {
+			return fmt.Errorf("validate current person enrichment identifier %d: %w", i, err)
+		}
+		if input.ConfiguredKeyID != "" && validated[i].KeyID != input.ConfiguredKeyID {
+			return personenrichment.ErrSuppressionKeyMismatch
+		}
+	}
+	input.CurrentIdentifiers = validated
+	// The deletion locks this person and then, through the counterpart bump,
+	// everyone they share an edge with; relationship writes bump the same
+	// rows in a different order. On PostgreSQL the two can deadlock, so a
+	// deadlock victim starts over from a clean transaction.
+	return retryContendedWriteErr(ctx, s, "delete person", func() error {
+		return s.deletePersonOnce(ctx, input)
+	})
+}
+
+func (s *Store) deletePersonOnce(ctx context.Context, input DeletePersonEnrichmentInput) error {
+	id, expectedRevision := input.PersonID, input.ExpectedRevision
 	return s.withTxContext(ctx, func(tx *loggedTx) error {
+		if err := s.lockPersonEnrichmentAuthorityMutationTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := s.lockIdentityMutationTxContext(ctx, tx); err != nil {
 			return err
 		}
@@ -176,6 +354,64 @@ func (s *Store) DeletePersonContext(ctx context.Context, id, expectedRevision in
 		if revision != expectedRevision {
 			return ErrPersonRevisionConflict
 		}
+		if err := s.forceInvalidatePersonEnrichmentTx(ctx, tx, id); err != nil {
+			return err
+		}
+		var hasCardDAVPublication bool
+		if err := tx.QueryRowContext(ctx,
+			`SELECT EXISTS (SELECT 1 FROM carddav_publications WHERE person_id = ? UNION ALL SELECT 1 FROM carddav_conflicts c JOIN carddav_resources r ON r.address_book_id=c.address_book_id AND r.href=c.href WHERE c.status='unresolved' AND c.local_mutation_intent IS NOT NULL AND r.person_id=?)`, id, id,
+		).Scan(&hasCardDAVPublication); err != nil {
+			return fmt.Errorf("check CardDAV publication for person %d: %w", id, err)
+		}
+		if hasCardDAVPublication {
+			return fmt.Errorf("delete person %d: %w", id, ErrPersonCardDAVPublished)
+		}
+		if input.ConfiguredKeyID != "" {
+			if err := s.validatePersonEnrichmentSuppressionKeyStateTx(
+				ctx, tx, input.ConfiguredKeyID); err != nil {
+				return err
+			}
+		}
+		suppressions := append([]PersonEnrichmentSuppressionInput(nil), input.CurrentIdentifiers...)
+		rows, err := tx.QueryContext(ctx, `
+		SELECT i.provider_namespace, i.identifier_class,
+		       i.normalization_version, i.key_id, i.digest
+		FROM person_enrichment_attempt_identifiers i
+		WHERE i.attempt_id IN (
+			SELECT id FROM person_enrichment_attempts WHERE person_id = ?
+		)
+		GROUP BY i.provider_namespace, i.identifier_class,
+		         i.normalization_version, i.key_id, i.digest`, id)
+		if err != nil {
+			return fmt.Errorf("list recorded person enrichment identifiers before delete: %w", err)
+		}
+		for rows.Next() {
+			item := PersonEnrichmentSuppressionInput{Reason: input.Reason, Actor: input.Actor}
+			if err := rows.Scan(&item.ProviderNamespace, &item.IdentifierClass,
+				&item.NormalizationVersion, &item.KeyID, &item.Digest); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("read recorded person enrichment identifier before delete: %w", err)
+			}
+			validated, err := validatePersonEnrichmentSuppressionInput(item)
+			if err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("validate recorded person enrichment identifier before delete: %w", err)
+			}
+			if input.ConfiguredKeyID != "" && validated.KeyID != input.ConfiguredKeyID {
+				_ = rows.Close()
+				return personenrichment.ErrSuppressionKeyMismatch
+			}
+			suppressions = append(suppressions, validated)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close recorded person enrichment identifiers before delete: %w", err)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate recorded person enrichment identifiers before delete: %w", err)
+		}
+		if err := s.insertPersonEnrichmentSuppressionsTx(ctx, tx, suppressions); err != nil {
+			return err
+		}
 		var references int
 		if err := tx.QueryRowContext(ctx, `
 			SELECT COUNT(*)
@@ -189,18 +425,117 @@ func (s *Store) DeletePersonContext(ctx context.Context, id, expectedRevision in
 		if references > 0 {
 			return fmt.Errorf("delete person %d: %w", id, ErrPersonReferenced)
 		}
-		var deletedID int64
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM organization_attribute_values
+			WHERE value_record_type = 'person' AND value_record_id = ?
+			  AND active_until IS NULL AND superseded_at IS NULL
+		`, id).Scan(&references); err != nil {
+			return fmt.Errorf("check organization references to person %d: %w", id, err)
+		}
+		if references > 0 {
+			return fmt.Errorf("delete person %d: %w", id, ErrPersonReferenced)
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*)
+			FROM person_merge_review_candidates candidate
+			WHERE candidate.state = 'pending' AND EXISTS (
+				SELECT 1 FROM person_attribute_values value
+				WHERE value.id IN (
+					candidate.survivor_value_id,
+					candidate.absorbed_value_id,
+					candidate.resolution_value_id
+				)
+				  AND value.value_record_type = 'person'
+				  AND value.value_record_id = ?
+			)`, id).Scan(&references); err != nil {
+			return fmt.Errorf("check merge-review references to person %d: %w", id, err)
+		}
+		if references > 0 {
+			return fmt.Errorf("delete person %d: %w", id, ErrPersonReferenced)
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM person_merges
+			WHERE current_person_id = ?`, id).Scan(&references); err != nil {
+			return fmt.Errorf("check active merge lineage for person %d: %w", id, err)
+		}
+		if references > 0 {
+			return fmt.Errorf("delete person %d: %w", id, ErrPersonMergeActive)
+		}
+		// A completed split releases the active lineage. Its review candidates
+		// are no longer actionable and must leave with the profile before the
+		// profile-value cascade reaches their RESTRICT references.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM person_merge_review_candidates
+			WHERE survivor_person_id = ?
+			   OR (merge_id IN (SELECT merge_record.id FROM person_merges merge_record
+					WHERE merge_record.current_person_id IS NULL)
+				AND EXISTS (SELECT 1 FROM person_attribute_values value
+					WHERE value.person_id = ? AND value.id IN (
+						person_merge_review_candidates.survivor_value_id,
+						person_merge_review_candidates.absorbed_value_id,
+						person_merge_review_candidates.resolution_value_id
+					)))`, id, id); err != nil {
+			return fmt.Errorf("delete completed merge candidates for person %d: %w", id, err)
+		}
+		if err := s.deleteIdentityMatchCandidatesForPersonTx(ctx, tx, id); err != nil {
+			return err
+		}
+		// Before the cascade: the edges this person stands at either end of
+		// and the reviews that matched them are projected onto the surviving
+		// counterpart's card, which the deletion otherwise never touches.
+		if err := s.bumpPersonDeletionCounterpartVCardProjectionsTx(ctx, tx, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE carddav_resources SET owns_display_name = FALSE WHERE person_id = ?`, id); err != nil {
+			return fmt.Errorf("clear deleted person's display-name ownership: %w", err)
+		}
+
+		var deletedUID string
 		err = tx.QueryRowContext(ctx,
-			`DELETE FROM persons WHERE id = ? AND revision = ? RETURNING id`,
-			id, expectedRevision).Scan(&deletedID)
+			`DELETE FROM persons WHERE id = ? AND revision = ? RETURNING vcard_uid`,
+			id, expectedRevision).Scan(&deletedUID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return s.personCASMissTx(ctx, tx, id)
 		}
 		if err != nil {
 			return fmt.Errorf("delete person %d: %w", id, err)
 		}
-		return nil
+		if err := retireDeletedPersonUIDTx(ctx, tx, deletedUID); err != nil {
+			return err
+		}
+		_, err = s.bumpIdentityRevisionContext(ctx, tx)
+		return err
 	})
+}
+
+// retireDeletedPersonUIDTx reserves a deleted person's UID so no later
+// person, including one imported from a CardDAV card, can adopt it.
+func retireDeletedPersonUIDTx(ctx context.Context, tx *loggedTx, uid string) error {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO person_uid_aliases
+		(retired_uid, surviving_person_id, reason) VALUES (?, NULL, 'deletion')
+		ON CONFLICT (retired_uid) DO NOTHING`, uid); err != nil {
+		return fmt.Errorf("retire deleted person UID: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) deleteIdentityMatchCandidatesForPersonTx(
+	ctx context.Context, tx *loggedTx, personID int64,
+) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM identity_match_candidates
+		WHERE (left_kind = ? AND left_id = ?)
+		   OR (right_kind = ? AND right_id = ?)
+		   OR (left_kind = ? AND left_id IN (
+			SELECT id FROM person_contact_points WHERE person_id = ?
+		   ))
+		   OR (right_kind = ? AND right_id IN (
+			SELECT id FROM person_contact_points WHERE person_id = ?
+		   ))`,
+		IdentityMatchPerson, personID, IdentityMatchPerson, personID,
+		IdentityMatchContactPoint, personID,
+		IdentityMatchContactPoint, personID,
+	); err != nil {
+		return fmt.Errorf("delete identity match candidates for person %d: %w", personID, err)
+	}
+	return nil
 }
 
 func (s *Store) GetPerson(id int64) (*Person, error) {
@@ -209,7 +544,7 @@ func (s *Store) GetPerson(id int64) (*Person, error) {
 
 func (s *Store) GetPersonContext(ctx context.Context, id int64) (*Person, error) {
 	var person *Person
-	err := s.withTxContext(ctx, func(tx *loggedTx) error {
+	err := s.withReadSnapshotContext(ctx, func(tx *loggedTx) error {
 		var err error
 		person, err = s.getPersonTx(ctx, tx, id)
 		return err
@@ -218,6 +553,96 @@ func (s *Store) GetPersonContext(ctx context.Context, id int64) (*Person, error)
 		return nil, err
 	}
 	return person, nil
+}
+
+// GetPersonByUIDContext resolves a current person UID, a retired UID that
+// still aliases a surviving person, or a UID on a CardDAV resource bound to
+// one person. It rejects a remote UID that identifies different people in
+// different address books.
+func (s *Store) GetPersonByUIDContext(ctx context.Context, uid string) (*Person, error) {
+	uid = strings.TrimSpace(uid)
+	if uid == "" {
+		return nil, ErrPersonNotFound
+	}
+	var person *Person
+	err := s.withReadSnapshotContext(ctx, func(tx *loggedTx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT person_id FROM (
+			SELECT id AS person_id FROM persons WHERE vcard_uid = ?
+			UNION
+			SELECT surviving_person_id AS person_id FROM person_uid_aliases
+				WHERE retired_uid = ? AND surviving_person_id IS NOT NULL
+			UNION
+			SELECT person_id FROM carddav_resources
+				WHERE remote_uid = ? AND person_id IS NOT NULL
+		) resolved ORDER BY person_id`, uid, uid, uid)
+		if err != nil {
+			return fmt.Errorf("resolve person UID: %w", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var personID int64
+		count := 0
+		for rows.Next() {
+			if err := rows.Scan(&personID); err != nil {
+				return fmt.Errorf("scan person UID resolution: %w", err)
+			}
+			count++
+			if count > 1 {
+				return ErrPersonUIDAmbiguous
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate person UID resolution: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close person UID resolution: %w", err)
+		}
+		if count == 0 {
+			return ErrPersonNotFound
+		}
+		person, err = s.getPersonTx(ctx, tx, personID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return person, nil
+}
+
+// ListPersonUIDsContext returns the person's canonical vCard UID followed by
+// every retired UID that currently resolves to that person. Cross-system
+// links can keep using an old UID across a merge and split reversal.
+func (s *Store) ListPersonUIDsContext(ctx context.Context, id int64) ([]string, error) {
+	var result []string
+	err := s.withTxContext(ctx, func(tx *loggedTx) error {
+		person, err := s.getPersonTx(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		result = append(result, person.VCardUID)
+		rows, err := tx.QueryContext(ctx, `SELECT retired_uid
+			FROM person_uid_aliases
+			WHERE surviving_person_id = ?
+			ORDER BY retired_uid`, id)
+		if err != nil {
+			return fmt.Errorf("list retired UIDs for person %d: %w", id, err)
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var uid string
+			if err := rows.Scan(&uid); err != nil {
+				return fmt.Errorf("scan retired UID for person %d: %w", id, err)
+			}
+			result = append(result, uid)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate retired UIDs for person %d: %w", id, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (s *Store) ListPersons() ([]Person, error) {
@@ -246,27 +671,99 @@ func (s *Store) UpdatePersonDisplayName(
 func (s *Store) UpdatePersonDisplayNameContext(
 	ctx context.Context, id, expectedRevision int64, displayName *string,
 ) (*Person, error) {
+	if displayName != nil {
+		if err := validatePersonNameText("display_name", *displayName); err != nil {
+			return nil, err
+		}
+	}
 	displayName = normalizePersonDisplayName(displayName)
+	// The rename locks the identity row, this person, and then every
+	// relationship counterpart; relationship writes lock the same person
+	// rows in their own order. On PostgreSQL the two can deadlock, so a
+	// deadlock victim starts over from a clean transaction.
+	return retryContendedWrite(ctx, s, "update person display name",
+		func() (*Person, error) {
+			return s.updatePersonDisplayNameOnce(ctx, id, expectedRevision, displayName)
+		})
+}
+
+func (s *Store) updatePersonDisplayNameOnce(
+	ctx context.Context, id, expectedRevision int64, displayName *string,
+) (*Person, error) {
 	var person *Person
 	err := s.withTxContext(ctx, func(tx *loggedTx) error {
 		if err := s.lockIdentityMutationTxContext(ctx, tx); err != nil {
 			return err
 		}
-		var updatedID int64
-		err := tx.QueryRowContext(ctx, fmt.Sprintf(`
-			UPDATE persons
-			SET display_name = ?, revision = revision + 1, updated_at = %s
-			WHERE id = ? AND revision = ?
-			RETURNING id
-		`, s.dialect.Now()), displayName, id, expectedRevision).Scan(&updatedID)
+		var previousName sql.NullString
+		var ownerID sql.NullInt64
+		err := tx.QueryRowContext(ctx,
+			`SELECT display_name, display_name_source_name_id FROM persons WHERE id = ? AND revision = ?`,
+			id, expectedRevision,
+		).Scan(&previousName, &ownerID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return s.personCASMissTx(ctx, tx, id)
 		}
 		if err != nil {
-			return fmt.Errorf("update person %d: %w", id, err)
+			return fmt.Errorf("read person %d display name: %w", id, err)
+		}
+		nameChanged := previousName.Valid
+		if displayName != nil {
+			nameChanged = !previousName.Valid || previousName.String != *displayName
+		}
+
+		// An unchanged name keeps its owning inferred row, so the link stays.
+		releaseOwner := ""
+		if nameChanged {
+			releaseOwner = "display_name_source_name_id = NULL,"
+		}
+		var updatedID int64
+		if err := s.reviewInferenceExportChangesTx(ctx, tx, id, func() error {
+			err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+				UPDATE persons
+				SET display_name = ?, %s
+				    revision = revision + 1,
+				    vcard_projection_revision = vcard_projection_revision + 1,
+				    updated_at = %s
+				WHERE id = ? AND revision = ?
+				RETURNING id
+			`, releaseOwner, s.dialect.Now()), displayName, id, expectedRevision).Scan(&updatedID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return s.personCASMissTx(ctx, tx, id)
+			}
+			if err != nil {
+				return fmt.Errorf("update person %d: %w", id, err)
+			}
+			if nameChanged && ownerID.Valid {
+				if err := s.supersedePersonNameTx(ctx, tx, id, ownerID.Int64, nil); err != nil {
+					return fmt.Errorf("supersede formatted name for person %d: %w", id, err)
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE carddav_resources SET owns_display_name = FALSE WHERE person_id = ?`, updatedID); err != nil {
+				return fmt.Errorf("retain local display-name ownership: %w", err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+
+		// Preserve the person revision contract, but invalidate analytics only
+		// when the normalized display name actually changed.
+		if nameChanged {
+			if err := s.bumpPersonDisplayNameRevisionContext(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if err := s.bumpDisplayNameCounterpartVCardProjectionsTx(
+			ctx, tx, updatedID,
+		); err != nil {
+			return err
 		}
 		person, err = s.getPersonTx(ctx, tx, updatedID)
-		return err
+		if err != nil {
+			return err
+		}
+		return s.invalidatePersonEnrichmentIdentitiesAfterRevisionTx(ctx, tx, updatedID)
 	})
 	if err != nil {
 		return nil, err
@@ -320,6 +817,16 @@ func (s *Store) getPersonTx(ctx context.Context, tx *loggedTx, id int64) (*Perso
 	if person == nil {
 		return nil, ErrPersonNotFound
 	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close person %d rows: %w", id, err)
+	}
+	bindings, err := s.listCardDAVBindingsTx(ctx, tx, []int64{id})
+	if err != nil {
+		return nil, err
+	}
+	if len(bindings[id]) > 0 {
+		person.CardDAVBindings = bindings[id]
+	}
 	return person, nil
 }
 
@@ -354,6 +861,18 @@ func (s *Store) listPersonsTx(ctx context.Context, tx *loggedTx) ([]Person, erro
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate persons: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close person list rows: %w", err)
+	}
+	bindings, err := s.listAllCardDAVBindingsTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	for index := range persons {
+		if len(bindings[persons[index].ID]) > 0 {
+			persons[index].CardDAVBindings = bindings[persons[index].ID]
+		}
 	}
 	return persons, nil
 }
@@ -465,6 +984,10 @@ func (s *Store) PersonForParticipantsContext(
 func (s *Store) mergePersonBindingsTx(
 	ctx context.Context, tx *loggedTx, personID, absorbed int64, members []int64,
 ) (bool, error) {
+	owned, err := cardDAVBindingOwnershipTx(ctx, tx, personID, members)
+	if err != nil {
+		return false, err
+	}
 	result, err := tx.ExecContext(ctx,
 		`DELETE FROM person_participants WHERE participant_id = ?`, absorbed)
 	if err != nil {
@@ -480,30 +1003,59 @@ func (s *Store) mergePersonBindingsTx(
 			survivors = append(survivors, memberID)
 		}
 	}
-	filled, err := s.bindPersonParticipantsTx(ctx, tx, personID, survivors)
+	filled, err := s.bindPersonParticipantsOwnedTx(ctx, tx, personID, survivors, owned)
+	if err == nil && !owned {
+		err = confirmCardDAVParticipantBindingsTx(ctx, tx, personID, survivors)
+	}
 	if err != nil {
 		return false, err
+	}
+	if removed > 0 {
+		if err := s.markContactStateDirtyTx(ctx, tx, personID); err != nil {
+			return false, err
+		}
 	}
 	return removed > 0 || filled, nil
 }
 
+// bumpPersonRevisionsTx advances the person record's compare-and-swap token
+// after a component or binding write. Every such write also changes the
+// person's native vCard projection, so the projection revision moves in the
+// same statement — keeping the two together means a new profile-component
+// writer cannot pick up the CAS bump and silently miss the projection one.
 func (s *Store) bumpPersonRevisionsTx(ctx context.Context, tx *loggedTx, personIDs ...int64) error {
-	slices.Sort(personIDs)
-	personIDs = slices.Compact(personIDs)
-	if len(personIDs) == 0 {
+	placeholders, args := sortedIDPlaceholders(personIDs)
+	if placeholders == "" {
 		return nil
-	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(personIDs)), ",")
-	args := make([]any, len(personIDs))
-	for i, id := range personIDs {
-		args[i] = id
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
 		UPDATE persons
-		SET revision = revision + 1, updated_at = %s
+		SET revision = revision + 1,
+		    vcard_projection_revision = vcard_projection_revision + 1,
+		    updated_at = %s
 		WHERE id IN (%s)
 	`, s.dialect.Now(), placeholders), args...); err != nil {
 		return fmt.Errorf("bump person revisions: %w", err)
+	}
+	return nil
+}
+
+// bumpPersonRecordRevisionsTx advances only the person's enrichment/CAS
+// generation. Callers whose mutation already owns the vCard projection bump
+// use this instead of bumpPersonRevisionsTx to avoid moving that projection
+// token twice.
+func (s *Store) bumpPersonRecordRevisionsTx(
+	ctx context.Context, tx *loggedTx, personIDs ...int64,
+) error {
+	placeholders, args := sortedIDPlaceholders(personIDs)
+	if placeholders == "" {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+		UPDATE persons SET revision = revision + 1, updated_at = %s
+		WHERE id IN (%s)
+	`, s.dialect.Now(), placeholders), args...); err != nil {
+		return fmt.Errorf("bump person record revisions: %w", err)
 	}
 	return nil
 }
@@ -561,4 +1113,29 @@ func scanPersonBinding(row scanner) (*Person, sql.NullInt64, error) {
 		person.DisplayName = &displayName.String
 	}
 	return &person, participantID, nil
+}
+
+// PersonInSources reports whether any participant appears in a granted source.
+func (s *Store) PersonInSources(ctx context.Context, participantIDs, sourceIDs []int64) (bool, error) {
+	if len(participantIDs) == 0 || len(sourceIDs) == 0 {
+		return false, nil
+	}
+	ps, ss := placeholders(len(participantIDs)), placeholders(len(sourceIDs))
+	query := fmt.Sprintf(`SELECT EXISTS (SELECT 1 FROM messages m WHERE m.sender_id IN (%s) AND m.source_id IN (%s)) OR
+ EXISTS (SELECT 1 FROM message_recipients r JOIN messages m ON m.id = r.message_id WHERE r.participant_id IN (%s) AND m.source_id IN (%s)) OR
+ EXISTS (SELECT 1 FROM conversation_participants cp JOIN conversations c ON c.id = cp.conversation_id WHERE cp.participant_id IN (%s) AND c.source_id IN (%s))`, ps, ss, ps, ss, ps, ss)
+	args := make([]any, 0, 3*(len(participantIDs)+len(sourceIDs)))
+	for range 3 {
+		for _, id := range participantIDs {
+			args = append(args, id)
+		}
+		for _, id := range sourceIDs {
+			args = append(args, id)
+		}
+	}
+	var found bool
+	if err := s.db.QueryRowContext(ctx, s.Rebind(query), args...).Scan(&found); err != nil {
+		return false, fmt.Errorf("check person in sources: %w", err)
+	}
+	return found, nil
 }

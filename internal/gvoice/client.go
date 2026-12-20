@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"go.kenn.io/msgvault/internal/attachmentpolicy"
+	"go.kenn.io/msgvault/internal/export"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/textimport"
 )
@@ -20,16 +22,17 @@ const defaultPageSize = 500
 // Client reads from a Google Voice Takeout export and imports messages
 // into the msgvault store.
 type Client struct {
-	takeoutDir string
-	owner      ownerPhones
-	identifier string // GV phone number used as source identifier
-	afterDate  time.Time
-	beforeDate time.Time
-	limit      int
-	index      []indexEntry
-	indexBuilt bool
-	logger     *slog.Logger
-	pageSize   int
+	takeoutDir     string
+	owner          ownerPhones
+	identifier     string // GV phone number used as source identifier
+	afterDate      time.Time
+	beforeDate     time.Time
+	limit          int
+	index          []indexEntry
+	indexBuilt     bool
+	logger         *slog.Logger
+	pageSize       int
+	attachmentsDir string
 
 	// LRU cache for parsed HTML files (avoid re-parsing when
 	// consecutive messages come from the same file)
@@ -59,6 +62,12 @@ func WithLimit(n int) ClientOption {
 // WithLogger sets the logger for the client.
 func WithLogger(l *slog.Logger) ClientOption {
 	return func(c *Client) { c.logger = l }
+}
+
+// WithAttachmentsDir sets the archive attachment root. When it is empty the
+// client stores no voicemail audio and behaves as before.
+func WithAttachmentsDir(dir string) ClientOption {
+	return func(c *Client) { c.attachmentsDir = dir }
 }
 
 // NewClient creates a Client from a Google Voice Takeout directory.
@@ -132,8 +141,13 @@ func (c *Client) Import(
 
 	summary := &ImportSummary{}
 
+	var maxMessageID int64
+	if err := s.DB().QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM messages`).Scan(&maxMessageID); err != nil {
+		return nil, fmt.Errorf("read message boundary: %w", err)
+	}
+
 	// Ensure labels
-	labelIDs, err := c.ensureLabels(s, sourceID)
+	labelIDs, err := c.ensureLabels(ctx, s, sourceID)
 	if err != nil {
 		return nil, err
 	}
@@ -145,6 +159,7 @@ func (c *Client) Import(
 
 	// Resolve owner participant once for all messages
 	ownerID, err := c.resolveParticipant(
+		ctx,
 		s, c.owner.GoogleVoice, "",
 		phoneCache, summary,
 	)
@@ -163,7 +178,7 @@ func (c *Client) Import(
 		switch entry.FileType {
 		case fileTypeText, fileTypeGroup:
 			n, err := c.importTextEntry(
-				s, sourceID, &entry, ownerID,
+				ctx, s, sourceID, &entry, ownerID,
 				labelIDs, phoneCache, convCache, summary,
 			)
 			if err != nil {
@@ -179,8 +194,9 @@ func (c *Client) Import(
 
 		default:
 			if err := c.importCallEntry(
-				s, sourceID, &entry, ownerID,
+				ctx, s, sourceID, &entry, ownerID,
 				labelIDs, phoneCache, convCache, summary,
+				maxMessageID,
 			); err != nil {
 				c.logger.Warn(
 					"failed to import call entry",
@@ -194,7 +210,7 @@ func (c *Client) Import(
 		}
 	}
 
-	if err := s.RecomputeConversationStats(sourceID); err != nil {
+	if err := s.RecomputeConversationStatsContext(ctx, sourceID); err != nil {
 		return summary, fmt.Errorf("recompute stats: %w", err)
 	}
 
@@ -202,6 +218,7 @@ func (c *Client) Import(
 }
 
 func (c *Client) ensureLabels(
+	ctx context.Context,
 	s *store.Store, sourceID int64,
 ) (map[string]int64, error) {
 	labels := map[string]int64{}
@@ -209,7 +226,7 @@ func (c *Client) ensureLabels(
 		"sms", "mms", "call_received",
 		"call_placed", "call_missed", "voicemail",
 	} {
-		id, err := s.EnsureLabel(sourceID, name, name, "user")
+		id, err := s.EnsureLabel(ctx, sourceID, name, name, "user")
 		if err != nil {
 			return nil, fmt.Errorf("ensure label %q: %w", name, err)
 		}
@@ -219,6 +236,7 @@ func (c *Client) ensureLabels(
 }
 
 func (c *Client) importTextEntry(
+	ctx context.Context,
 	s *store.Store,
 	sourceID int64,
 	entry *indexEntry,
@@ -253,6 +271,7 @@ func (c *Client) importTextEntry(
 	}
 
 	convID, err := c.ensureConv(
+		ctx,
 		s, sourceID, entry.ThreadID, convType, title,
 		convCache, summary,
 	)
@@ -262,6 +281,7 @@ func (c *Client) importTextEntry(
 
 	// Resolve sender
 	senderID, err := c.resolveParticipant(
+		ctx,
 		s, msg.SenderPhone, msg.SenderName,
 		phoneCache, summary,
 	)
@@ -275,32 +295,35 @@ func (c *Client) importTextEntry(
 	contactID := senderID
 	if entry.FileType == fileTypeText && msg.IsMe {
 		contactID = c.resolveContactID(
+			ctx,
 			s, messages, phoneCache, summary,
 		)
 	}
 
 	// Ensure conversation participant
 	if senderID > 0 {
-		_ = s.EnsureConversationParticipant(convID, senderID, "member")
+		_ = s.EnsureConversationParticipantContext(ctx, convID, senderID, "member")
 	}
 
 	// Ensure the resolved contact is a conversation participant.
 	if contactID > 0 && contactID != senderID {
-		_ = s.EnsureConversationParticipant(convID, contactID, "member")
+		_ = s.EnsureConversationParticipantContext(ctx, convID, contactID, "member")
 	}
 
 	// Ensure owner as conversation participant
 	if ownerID > 0 {
-		_ = s.EnsureConversationParticipant(convID, ownerID, "member")
+		_ = s.EnsureConversationParticipantContext(ctx, convID, ownerID, "member")
 	}
 
 	// Ensure group participants
 	for _, phone := range groupParticipants {
 		pid, pErr := c.resolveParticipant(
+			ctx,
 			s, phone, "", phoneCache, summary,
 		)
 		if pErr == nil && pid > 0 {
-			_ = s.EnsureConversationParticipant(
+			_ = s.EnsureConversationParticipantContext(
+				ctx,
 				convID, pid, "member",
 			)
 		}
@@ -322,7 +345,7 @@ func (c *Client) importTextEntry(
 
 	hasAttachments := len(msg.Attachments) > 0
 
-	msgID, err := s.UpsertMessage(&store.Message{
+	msgID, err := s.UpsertMessageContext(ctx, &store.Message{
 		SourceID:        sourceID,
 		SourceMessageID: entry.ID,
 		ConversationID:  convID,
@@ -339,7 +362,8 @@ func (c *Client) importTextEntry(
 	}
 
 	// Store body
-	if err := s.UpsertMessageBody(
+	if err := s.UpsertMessageBodyContext(
+		ctx,
 		msgID,
 		sql.NullString{String: msg.Body, Valid: msg.Body != ""},
 		sql.NullString{},
@@ -350,29 +374,34 @@ func (c *Client) importTextEntry(
 	// Store raw HTML
 	rawData, rErr := os.ReadFile(entry.FilePath)
 	if rErr == nil {
-		_ = s.UpsertMessageRawWithFormat(
+		_ = s.UpsertMessageRawWithFormatContext(
+			ctx,
 			msgID, rawData, "gvoice_html",
 		)
 	}
 
 	// Write message_recipients
 	if err := c.writeTextRecipients(
+		ctx,
 		s, msgID, msg, ownerID, senderID, contactID, entry.FileType,
 		groupParticipants, phoneCache, summary,
 	); err != nil {
 		return 0, fmt.Errorf("write message recipients: %w", err)
 	}
+	if err := s.IndexStoredMessageContext(ctx, msgID); err != nil {
+		c.logger.Warn("failed to index message for search", "message_id", msgID, "error", err)
+	}
 
 	// Link labels
 	for _, labelName := range entry.Labels {
 		if lid, ok := labelIDs[labelName]; ok {
-			_ = s.LinkMessageLabel(msgID, lid)
+			_ = s.LinkMessageLabel(ctx, msgID, lid)
 		}
 	}
 	// Add mms label if has attachments
 	if hasAttachments {
 		if lid, ok := labelIDs["mms"]; ok {
-			_ = s.LinkMessageLabel(msgID, lid)
+			_ = s.LinkMessageLabel(ctx, msgID, lid)
 		}
 	}
 
@@ -381,6 +410,7 @@ func (c *Client) importTextEntry(
 }
 
 func (c *Client) importCallEntry(
+	ctx context.Context,
 	s *store.Store,
 	sourceID int64,
 	entry *indexEntry,
@@ -389,6 +419,7 @@ func (c *Client) importCallEntry(
 	phoneCache map[string]int64,
 	convCache map[string]int64,
 	summary *ImportSummary,
+	maxMessageID int64,
 ) error {
 	f, err := os.Open(entry.FilePath)
 	if err != nil {
@@ -403,6 +434,7 @@ func (c *Client) importCallEntry(
 
 	// Resolve conversation
 	convID, err := c.ensureConv(
+		ctx,
 		s, sourceID, entry.ThreadID, "direct_chat", "",
 		convCache, summary,
 	)
@@ -412,6 +444,7 @@ func (c *Client) importCallEntry(
 
 	// Resolve contact
 	contactID, err := c.resolveParticipant(
+		ctx,
 		s, record.Phone, record.Name,
 		phoneCache, summary,
 	)
@@ -419,14 +452,16 @@ func (c *Client) importCallEntry(
 		return fmt.Errorf("resolve contact: %w", err)
 	}
 	if contactID > 0 {
-		_ = s.EnsureConversationParticipant(
+		_ = s.EnsureConversationParticipantContext(
+			ctx,
 			convID, contactID, "member",
 		)
 	}
 
 	// Ensure owner as conversation participant
 	if ownerID > 0 {
-		_ = s.EnsureConversationParticipant(
+		_ = s.EnsureConversationParticipantContext(
+			ctx,
 			convID, ownerID, "member",
 		)
 	}
@@ -477,23 +512,35 @@ func (c *Client) importCallEntry(
 	}
 
 	bodyStr := body.String()
-	msgID, err := s.UpsertMessage(&store.Message{
-		SourceID:        sourceID,
-		SourceMessageID: entry.ID,
-		ConversationID:  convID,
-		Snippet:         nullStr(snippet(bodyStr)),
-		SentAt:          sentAt,
-		MessageType:     msgType,
-		SenderID:        senderIDNull,
-		IsFromMe:        isFromMe,
-		SizeEstimate:    int64(len(bodyStr)),
+	msgID, err := s.UpsertMessageContext(ctx, &store.Message{
+		SourceID:                sourceID,
+		SourceMessageID:         entry.ID,
+		ConversationID:          convID,
+		Snippet:                 nullStr(snippet(bodyStr)),
+		SentAt:                  sentAt,
+		MessageType:             msgType,
+		SenderID:                senderIDNull,
+		IsFromMe:                isFromMe,
+		SizeEstimate:            int64(len(bodyStr)),
+		PreserveAttachmentStats: true,
 	})
 	if err != nil {
 		return fmt.Errorf("upsert message: %w", err)
 	}
 
+	// Received and placed calls connected; a voicemail's duration is the
+	// recording, and a missed call never connected.
+	connected := 0
+	if record.CallType == fileTypeReceived || record.CallType == fileTypePlaced {
+		connected = durationSeconds(record.Duration)
+	}
+	if err := s.SetMessageMetadataContext(ctx, msgID, store.CallConnectedMetadata(connected)); err != nil {
+		return fmt.Errorf("record call length: %w", err)
+	}
+
 	// Store body
-	if err := s.UpsertMessageBody(
+	if err := s.UpsertMessageBodyContext(
+		ctx,
 		msgID,
 		sql.NullString{String: bodyStr, Valid: bodyStr != ""},
 		sql.NullString{},
@@ -504,26 +551,126 @@ func (c *Client) importCallEntry(
 	// Store raw HTML
 	rawData, rErr := os.ReadFile(entry.FilePath)
 	if rErr == nil {
-		_ = s.UpsertMessageRawWithFormat(
+		_ = s.UpsertMessageRawWithFormatContext(
+			ctx,
 			msgID, rawData, "gvoice_html",
 		)
 	}
 
 	// Write message_recipients
 	if err := writeCallRecipients(
+		ctx,
 		s, msgID, ownerID, contactID, record.CallType,
 	); err != nil {
 		return fmt.Errorf("write message recipients: %w", err)
+	}
+	if err := s.IndexStoredMessageContext(ctx, msgID); err != nil {
+		c.logger.Warn("failed to index message for search", "message_id", msgID, "error", err)
 	}
 
 	// Link labels
 	for _, labelName := range entry.Labels {
 		if lid, ok := labelIDs[labelName]; ok {
-			_ = s.LinkMessageLabel(msgID, lid)
+			_ = s.LinkMessageLabel(ctx, msgID, lid)
 		}
 	}
 
+	// New messages' attachments are included in the incremental cache export.
+	if err := c.storeVoicemailAudio(ctx, s, msgID, entry, record, msgID <= maxMessageID); err != nil {
+		c.logger.Warn(
+			"failed to associate voicemail audio",
+			"id", entry.ID,
+			"error", err,
+		)
+	}
+
 	summary.MessagesImported++
+	return nil
+}
+
+// storeVoicemailAudio associates the recording named by one voicemail HTML
+// record with its message, or records a typed acquisition gap.
+func (c *Client) storeVoicemailAudio(
+	ctx context.Context,
+	s *store.Store,
+	msgID int64,
+	entry *indexEntry,
+	record *callRecord,
+	invalidateCache bool,
+) error {
+	if entry.FileType != fileTypeVoicemail {
+		return nil
+	}
+	if c.attachmentsDir == "" {
+		return nil
+	}
+
+	name := record.AudioSrc
+	var previous store.AttachmentWrite
+	err := s.DB().QueryRowContext(ctx, s.Rebind(`
+		SELECT COALESCE(filename, ''), COALESCE(mime_type, ''), COALESCE(storage_path, ''),
+		       COALESCE(content_hash, ''), COALESCE(size, 0),
+		       COALESCE(source_attachment_id, ''), COALESCE(media_type, ''),
+		       COALESCE(width, 0), COALESCE(height, 0), COALESCE(duration_ms, 0),
+		       COALESCE(CAST(attachment_metadata AS TEXT), ''),
+		       COALESCE(attachment_role, ''), COALESCE(role_source, ''),
+		       COALESCE(source_part_key, ''), COALESCE(content_id, ''),
+		       COALESCE(attachment_state, ''), COALESCE(attachment_skip_reason, '')
+		FROM attachments
+		WHERE message_id = ? AND source_part_key = ?
+	`), msgID, voicemailAudioPartKey).Scan(
+		&previous.Filename, &previous.MIMEType, &previous.StoragePath, &previous.ContentHash, &previous.Size,
+		&previous.SourceAttachmentID, &previous.MediaType, &previous.Width, &previous.Height, &previous.DurationMS,
+		&previous.Metadata, &previous.Role, &previous.RoleSource, &previous.SourcePartKey, &previous.ContentID,
+		&previous.State, &previous.SkipReason,
+	)
+	if err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("check existing voicemail audio: %w", err)
+	}
+	existing := err == nil
+
+	write := store.AttachmentWrite{
+		Filename:      name,
+		MediaType:     "audio",
+		Role:          store.AttachmentRoleStandalone,
+		RoleSource:    store.AttachmentRoleSourceImporterSemantics,
+		SourcePartKey: voicemailAudioPartKey,
+		State:         attachmentpolicy.StateFailed,
+		SkipReason:    attachmentpolicy.SkipFetchFailure,
+	}
+
+	if name != "" &&
+		!strings.ContainsAny(name, "/\\:\x00") &&
+		strings.EqualFold(filepath.Ext(name), ".mp3") {
+		write.MIMEType = "audio/mpeg"
+		srcPath := filepath.Join(filepath.Dir(entry.FilePath), name)
+		relPath, contentHash, size, err := export.StoreAttachmentFromPath(
+			ctx,
+			c.attachmentsDir, srcPath, 0,
+		)
+		if err == nil {
+			write.StoragePath = relPath
+			write.ContentHash = contentHash
+			write.Size = size
+			write.State = attachmentpolicy.StateStored
+			write.SkipReason = ""
+		} else {
+			write.ContentHash = contentHash
+		}
+	}
+
+	if write.State == attachmentpolicy.StateFailed && existing &&
+		previous.State == attachmentpolicy.StateStored &&
+		previous.StoragePath != "" && previous.ContentHash != "" {
+		return nil
+	}
+	if existing && write == previous {
+		return nil
+	}
+
+	if err := s.UpsertAttachmentRecordWithStats(ctx, msgID, write, invalidateCache); err != nil {
+		return fmt.Errorf("write voicemail audio record: %w", err)
+	}
 	return nil
 }
 
@@ -532,6 +679,7 @@ func (c *Client) importCallEntry(
 // contactID is the other party in a direct chat (may differ from senderID
 // for outbound messages where senderID == ownerID).
 func (c *Client) writeTextRecipients(
+	ctx context.Context,
 	s *store.Store,
 	msgID int64,
 	msg textMessage,
@@ -544,7 +692,8 @@ func (c *Client) writeTextRecipients(
 	if msg.IsMe {
 		// From: owner
 		if ownerID > 0 {
-			if err := s.ReplaceMessageRecipients(
+			if err := s.ReplaceMessageRecipientsContext(
+				ctx,
 				msgID, "from", []int64{ownerID}, nil,
 			); err != nil {
 				return err
@@ -554,10 +703,12 @@ func (c *Client) writeTextRecipients(
 		// the owner for outbound messages).
 		// Always call Replace even with an empty slice to clear stale rows.
 		toIDs := c.collectRecipientIDs(
+			ctx,
 			s, ft, contactID, groupParticipants,
 			phoneCache, summary,
 		)
-		if err := s.ReplaceMessageRecipients(
+		if err := s.ReplaceMessageRecipientsContext(
+			ctx,
 			msgID, "to", toIDs, nil,
 		); err != nil {
 			return err
@@ -565,7 +716,8 @@ func (c *Client) writeTextRecipients(
 	} else {
 		// From: external sender
 		if senderID > 0 {
-			if err := s.ReplaceMessageRecipients(
+			if err := s.ReplaceMessageRecipientsContext(
+				ctx,
 				msgID, "from", []int64{senderID}, nil,
 			); err != nil {
 				return err
@@ -576,7 +728,8 @@ func (c *Client) writeTextRecipients(
 		if ownerID > 0 {
 			toIDs = []int64{ownerID}
 		}
-		if err := s.ReplaceMessageRecipients(
+		if err := s.ReplaceMessageRecipientsContext(
+			ctx,
 			msgID, "to", toIDs, nil,
 		); err != nil {
 			return err
@@ -589,6 +742,7 @@ func (c *Client) writeTextRecipients(
 // outgoing text message. For group chats, all group participants
 // (excluding the owner). For direct chats, the contact sender ID.
 func (c *Client) collectRecipientIDs(
+	ctx context.Context,
 	s *store.Store,
 	ft fileType,
 	contactID int64,
@@ -600,6 +754,7 @@ func (c *Client) collectRecipientIDs(
 		var ids []int64
 		for _, phone := range groupParticipants {
 			pid, err := c.resolveParticipant(
+				ctx,
 				s, phone, "", phoneCache, summary,
 			)
 			if err == nil && pid > 0 {
@@ -618,6 +773,7 @@ func (c *Client) collectRecipientIDs(
 // list and returns their participant ID. Returns 0 if no non-Me sender is
 // found (e.g., a file containing only outbound messages with no replies).
 func (c *Client) resolveContactID(
+	ctx context.Context,
 	s *store.Store,
 	messages []textMessage,
 	phoneCache map[string]int64,
@@ -626,6 +782,7 @@ func (c *Client) resolveContactID(
 	for _, m := range messages {
 		if !m.IsMe && m.SenderPhone != "" {
 			pid, err := c.resolveParticipant(
+				ctx,
 				s, m.SenderPhone, m.SenderName,
 				phoneCache, summary,
 			)
@@ -641,6 +798,7 @@ func (c *Client) resolveContactID(
 // Placed calls: from=owner, to=contact.
 // Received/missed/voicemail: from=contact, to=owner.
 func writeCallRecipients(
+	ctx context.Context,
 	s *store.Store,
 	msgID, ownerID, contactID int64,
 	callType fileType,
@@ -655,14 +813,16 @@ func writeCallRecipients(
 		toID = ownerID
 	}
 	if fromID > 0 {
-		if err := s.ReplaceMessageRecipients(
+		if err := s.ReplaceMessageRecipientsContext(
+			ctx,
 			msgID, "from", []int64{fromID}, nil,
 		); err != nil {
 			return err
 		}
 	}
 	if toID > 0 {
-		if err := s.ReplaceMessageRecipients(
+		if err := s.ReplaceMessageRecipientsContext(
+			ctx,
 			msgID, "to", []int64{toID}, nil,
 		); err != nil {
 			return err
@@ -672,6 +832,7 @@ func writeCallRecipients(
 }
 
 func (c *Client) ensureConv(
+	ctx context.Context,
 	s *store.Store,
 	sourceID int64,
 	threadID, convType, title string,
@@ -681,7 +842,8 @@ func (c *Client) ensureConv(
 	if id, ok := cache[threadID]; ok {
 		return id, nil
 	}
-	id, err := s.EnsureConversationWithType(
+	id, err := s.EnsureConversationWithTypeContext(
+		ctx,
 		sourceID, threadID, convType, title,
 	)
 	if err != nil {
@@ -693,6 +855,7 @@ func (c *Client) ensureConv(
 }
 
 func (c *Client) resolveParticipant(
+	ctx context.Context,
 	s *store.Store,
 	phone, displayName string,
 	cache map[string]int64,
@@ -709,6 +872,7 @@ func (c *Client) resolveParticipant(
 		return id, nil
 	}
 	id, err := s.EnsureParticipantByPhone(
+		ctx,
 		normalized, displayName, "google_voice",
 	)
 	if err != nil {
@@ -938,6 +1102,20 @@ func nullStr(s string) sql.NullString {
 		return sql.NullString{}
 	}
 	return sql.NullString{String: s, Valid: true}
+}
+
+// durationSeconds converts an ISO 8601 time duration such as PT1M23S to
+// whole seconds, or 0 when it does not parse.
+func durationSeconds(iso string) int {
+	rest, ok := strings.CutPrefix(iso, "PT")
+	if !ok || rest == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(strings.ToLower(rest))
+	if err != nil || d < 0 {
+		return 0
+	}
+	return int(d / time.Second)
 }
 
 // formatDuration converts ISO 8601 duration to human-readable format.

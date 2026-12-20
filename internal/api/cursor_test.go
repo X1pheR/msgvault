@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,13 +40,14 @@ const testArchiveUID = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
 // cursor that loses it resumes below the page it was handed and re-delivers that
 // page on every poll, forever.
 func TestChangesCursorRoundTripsSubSecondPrecision(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
 	at := time.Date(2026, 7, 26, 10, 0, 0, 731123456, time.UTC)
 	require.NotZero(at.Nanosecond(), "this test is meaningless without a sub-second part")
 
-	got, err := decodeChangesCursor(encodeChangesCursor(testArchiveUID, changesAfter(at, 918)))
+	got, err := decodeChangesCursor(encodeChangesCursor(testArchiveUID, changesAfter(at, 918), ""))
 	require.NoError(err, "decode the cursor just encoded")
 	require.NoError(got.boundTo(testArchiveUID), "the cursor must belong to the archive that issued it")
 	assert.True(got.cursor.At().Equal(at), "watermark: want %s, got %s", at, got.cursor.At())
@@ -57,20 +59,21 @@ func TestChangesCursorRoundTripsSubSecondPrecision(t *testing.T) {
 // TestChangesCursorRoundTripsInUTC pins that the wire form is UTC whatever the
 // caller hands in, so two cursors for the same instant are the same string.
 func TestChangesCursorRoundTripsInUTC(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
 	zone := time.FixedZone("UTC-7", -7*60*60)
 	at := time.Date(2026, 7, 26, 3, 0, 0, 731123456, zone)
 
-	token := encodeChangesCursor(testArchiveUID, changesAfter(at, 42))
+	token := encodeChangesCursor(testArchiveUID, changesAfter(at, 42), "")
 	got, err := decodeChangesCursor(token)
 	require.NoError(err, "decode")
 	require.NoError(got.boundTo(testArchiveUID), "the cursor must belong to the archive that issued it")
 	assert.True(got.cursor.At().Equal(at), "instant: want %s, got %s", at, got.cursor.At())
 	assert.Equal(time.UTC, got.cursor.At().Location(), "the decoded watermark must be UTC")
 	assert.Equal(int64(42), cursorAfterID(t, got), "id tiebreak")
-	assert.Equal(encodeChangesCursor(testArchiveUID, changesAfter(at.UTC(), 42)), token,
+	assert.Equal(encodeChangesCursor(testArchiveUID, changesAfter(at.UTC(), 42), ""), token,
 		"the same instant in two locations must encode to the same cursor")
 }
 
@@ -78,10 +81,11 @@ func TestChangesCursorRoundTripsInUTC(t *testing.T) {
 // who has never polled holds: the zero time with no tiebreak. It is a real
 // cursor, published on the first page, and it has to come back as itself.
 func TestChangesCursorRoundTripsTheStartOfTheArchive(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
-	token := encodeChangesCursor(testArchiveUID, store.ChangedMessagesCursor{})
+	token := encodeChangesCursor(testArchiveUID, store.ChangedMessagesCursor{}, "")
 	require.NotEmpty(token, "a cursor is always publishable, the start of the archive included")
 
 	got, err := decodeChangesCursor(token)
@@ -100,11 +104,12 @@ func TestChangesCursorRoundTripsTheStartOfTheArchive(t *testing.T) {
 // message id — no tiebreak value would let the rows at 0 and below through, and
 // the clamp published 0 until this was fixed.
 func TestChangesCursorRoundTripsTheStartOfAnInstant(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
 	at := time.Date(2026, 7, 26, 10, 0, 0, 731123456, time.UTC)
-	token := encodeChangesCursor(testArchiveUID, store.ChangedMessagesFrom(at))
+	token := encodeChangesCursor(testArchiveUID, store.ChangedMessagesFrom(at), "")
 
 	got, err := decodeChangesCursor(token)
 	require.NoError(err, "decode")
@@ -115,7 +120,7 @@ func TestChangesCursorRoundTripsTheStartOfAnInstant(t *testing.T) {
 		"a position at the start of an instant must not come back carrying a "+
 			"tiebreak (got %d): the store would then skip every row stamped there "+
 			"at or below it", id)
-	assert.NotEqual(encodeChangesCursor(testArchiveUID, changesAfter(at, 0)), token,
+	assert.NotEqual(encodeChangesCursor(testArchiveUID, changesAfter(at, 0), ""), token,
 		"and it must not encode to the same token as the position after id 0, "+
 			"which is the position that dropped the rows at id 0 and below")
 }
@@ -130,6 +135,7 @@ func TestChangesCursorRoundTripsTheStartOfAnInstant(t *testing.T) {
 // accepted whether or not this server minted it — see
 // TestChangesCursorAcceptsAFabricatedTokenForItsOwnArchive.
 func TestChangesCursorRejectsAMalformedToken(t *testing.T) {
+	t.Parallel()
 	v1 := func(payload string) string {
 		return "1." + base64.RawURLEncoding.EncodeToString([]byte(payload))
 	}
@@ -177,6 +183,7 @@ func TestChangesCursorRejectsAMalformedToken(t *testing.T) {
 // If tamper-evidence is ever wanted, it needs a key and a new cursor format, not
 // a tightening of this path.
 func TestChangesCursorAcceptsAFabricatedTokenForItsOwnArchive(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -205,6 +212,7 @@ func TestChangesCursorAcceptsAFabricatedTokenForItsOwnArchive(t *testing.T) {
 // The empty archive covers the token shape that existed before the binding and
 // anything hand-built without one: an unnamed archive is not a wildcard.
 func TestChangesCursorIsBoundToTheArchiveThatIssuedIt(t *testing.T) {
+	t.Parallel()
 	const otherArchive = "ffeeddccbbaa99887766554433221100"
 	at := time.Date(2026, 7, 26, 10, 0, 0, 731123456, time.UTC)
 
@@ -216,7 +224,7 @@ func TestChangesCursorIsBoundToTheArchiveThatIssuedIt(t *testing.T) {
 			require := require.New(t)
 			assert := assert.New(t)
 
-			got, err := decodeChangesCursor(encodeChangesCursor(issuedBy, changesAfter(at, 918)))
+			got, err := decodeChangesCursor(encodeChangesCursor(issuedBy, changesAfter(at, 918), ""))
 			require.NoError(err, "the token's shape is fine; only where it belongs is wrong")
 
 			err = got.boundTo(testArchiveUID)
@@ -235,6 +243,7 @@ func TestChangesCursorIsBoundToTheArchiveThatIssuedIt(t *testing.T) {
 // cursor names no position, so there is nothing to misplace and nothing to
 // bind. Binding it would make a first-ever poll a 400.
 func TestChangesCursorForTheStartOfTheArchiveBelongsToEveryArchive(t *testing.T) {
+	t.Parallel()
 	var absent changesPosition
 	require.NoError(t, absent.boundTo(testArchiveUID),
 		"the start of the archive must be accepted by the archive it is aimed at")
@@ -246,13 +255,14 @@ func TestChangesCursorForTheStartOfTheArchiveBelongsToEveryArchive(t *testing.T)
 // cursor this build cannot read has exactly one move, and guessing it from
 // "invalid" is not reasonable.
 func TestChangesCursorFromAnotherVersionSaysHowToRecover(t *testing.T) {
-	raw := "2." + base64.RawURLEncoding.EncodeToString([]byte(`{"t":"2026-07-26T10:00:00Z","i":1}`))
+	t.Parallel()
+	raw := "3." + base64.RawURLEncoding.EncodeToString([]byte(`{"t":"2026-07-26T10:00:00Z","i":1}`))
 
 	_, err := decodeChangesCursor(raw)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "from the beginning",
 		"the message must name the repair: the sync restarts from the beginning")
-	assert.Contains(t, err.Error(), "2", "and it must report the version it found")
+	assert.Contains(t, err.Error(), "3", "and it must report the version it found")
 }
 
 // TestChangesCursorFromAnotherVersionIsRecognisedWhateverItWraps is why the
@@ -263,9 +273,10 @@ func TestChangesCursorFromAnotherVersionSaysHowToRecover(t *testing.T) {
 // the envelope has already been agreed on, so any format change beyond swapping
 // fields degrades to indistinguishable-from-garbage.
 func TestChangesCursorFromAnotherVersionIsRecognisedWhateverItWraps(t *testing.T) {
+	t.Parallel()
 	tests := map[string]string{
-		"a payload that is not base64url at all": "2.\x00\x01binary, signed, who knows",
-		"a payload this server cannot even see":  "2.",
+		"a payload that is not base64url at all": "3.\x00\x01binary, signed, who knows",
+		"a payload this server cannot even see":  "3.",
 		"a far future version":                   "37." + base64.RawURLEncoding.EncodeToString([]byte("a signed token, say")),
 	}
 	for name, raw := range tests {
@@ -285,11 +296,12 @@ func TestChangesCursorFromAnotherVersionIsRecognisedWhateverItWraps(t *testing.T
 // `.` rather than anything more decorative: all of it is unreserved. A cursor
 // that has to be escaped is one a consumer can corrupt by pasting it into a URL.
 func TestChangesCursorNeedsNoEscapingInAQueryString(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
 	token := encodeChangesCursor(testArchiveUID,
-		changesAfter(time.Date(2026, 7, 26, 10, 0, 0, 731123456, time.UTC), 918))
+		changesAfter(time.Date(2026, 7, 26, 10, 0, 0, 731123456, time.UTC), 918), "")
 	assert.Equal(token, url.QueryEscape(token), "the token must need no escaping")
 
 	target := "/api/v1/messages/changes?cursor=" + token
@@ -310,6 +322,7 @@ func TestChangesCursorNeedsNoEscapingInAQueryString(t *testing.T) {
 // the request contract: `?cursor=` is absent, not a parse failure, exactly as
 // every other empty query value in this API is read.
 func TestChangesCursorParamReadsAnEmptyValueAsAbsent(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -325,4 +338,24 @@ func TestChangesCursorParamReadsAnEmptyValueAsAbsent(t *testing.T) {
 		_, hasID := position.cursor.AfterID()
 		assert.Falsef(hasID, "%q must carry no tiebreak", target)
 	}
+}
+
+func TestChangesCursorVersionsSeparateFilterSemantics(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	at := time.Date(2026, 7, 26, 10, 0, 0, 0, time.UTC)
+	legacy := "1." + base64.RawURLEncoding.EncodeToString([]byte(`{"t":"2026-07-26T10:00:00Z","i":7,"a":"`+testArchiveUID+`"}`))
+	assertions.Equal(legacy, encodeChangesCursor(testArchiveUID, changesAfter(at, 7), ""))
+	position, err := decodeChangesCursor(legacy)
+	requirements.NoError(err)
+	assertions.Empty(position.filter)
+	filtered := encodeChangesCursor(testArchiveUID, changesAfter(at, 7), "1234567890abcdef")
+	assertions.True(strings.HasPrefix(filtered, "2."))
+	position, err = decodeChangesCursor(filtered)
+	requirements.NoError(err)
+	assertions.Equal("1234567890abcdef", position.filter)
+	malformed := "2." + base64.RawURLEncoding.EncodeToString([]byte(`{"t":"2026-07-26T10:00:00Z","a":"`+testArchiveUID+`"}`))
+	_, err = decodeChangesCursor(malformed)
+	requirements.Error(err)
+	assertions.Contains(err.Error(), "is not a cursor this API issued")
 }

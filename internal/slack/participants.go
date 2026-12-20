@@ -2,6 +2,7 @@ package slack
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -55,6 +56,13 @@ func (r *participantResolver) loadUsers(ctx context.Context, c *Client) error {
 	})
 }
 
+// loadUserSnapshot seeds identity resolution from an offline Slack export.
+func (r *participantResolver) loadUserSnapshot(users []User) {
+	for _, user := range users {
+		r.users[user.ID] = user
+	}
+}
+
 // tzLocation returns the cached user's timezone as a *time.Location: the
 // IANA zone when its name loads (search date modifiers follow the zone's
 // historical DST rules — probed live), falling back to a fixed zone at the
@@ -88,7 +96,7 @@ func (r *participantResolver) displayName(userID string) string {
 // resolveID resolves a Slack user ID to a participant ID, creating the
 // participant if needed. Unknown IDs (Slack Connect guests, departed users
 // missing from users.list) resolve by bare identifier with no display name.
-func (r *participantResolver) resolveID(userID string) (int64, error) {
+func (r *participantResolver) resolveID(ctx context.Context, userID string) (int64, error) {
 	if userID == "" {
 		return 0, nil
 	}
@@ -100,20 +108,17 @@ func (r *participantResolver) resolveID(userID string) (int64, error) {
 	}
 	u, known := r.users[userID]
 	if known && strings.Contains(u.Profile.Email, "@") && !u.IsBot {
-		pid, err := r.byEmail(u.Profile.Email, u.DisplayName())
+		pid, err := r.byEmail(ctx, u.Profile.Email, u.DisplayName())
 		if err != nil {
 			return 0, err
 		}
-		if err := r.recordRich(userID, pid); err != nil {
-			return 0, err
-		}
-		return pid, nil
+		return r.recordRich(ctx, userID, pid)
 	}
 	name := ""
 	if known {
 		name = u.DisplayName()
 	}
-	pid, err := r.store.EnsureParticipantByIdentifier(participantIdentifierType, r.identifierValue(userID), name)
+	pid, err := r.store.EnsureParticipantByIdentifierContext(ctx, participantIdentifierType, r.identifierValue(userID), name)
 	if err != nil {
 		return 0, err
 	}
@@ -124,29 +129,40 @@ func (r *participantResolver) resolveID(userID string) (int64, error) {
 // recordRich persists the Slack user ID as an identifier of the email-based
 // participant, so later runs resolve bare sightings to the same person. A
 // prior weak (bare-ID) owner is the same Slack user seen with less metadata:
-// its history is merged into the rich participant rather than left split.
-func (r *participantResolver) recordRich(userID string, pid int64) error {
+// its history is merged into the rich participant when ownership permits it.
+func (r *participantResolver) recordRich(ctx context.Context, userID string, pid int64) (int64, error) {
 	value := r.identifierValue(userID)
-	prev, _, err := r.store.ParticipantByIdentifier(participantIdentifierType, value)
+	prev, _, err := r.store.ParticipantByIdentifierContext(ctx, participantIdentifierType, value)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if prev != 0 && prev != pid {
-		if err := r.store.MergeParticipants(prev, pid); err != nil {
-			return err
+		if err := r.store.MergeParticipantsContext(ctx, prev, pid); err != nil {
+			if !errors.Is(err, store.ErrPersonBindingConflict) {
+				return 0, err
+			}
+			pid = prev
+		} else {
+			for _, cache := range []map[string]int64{r.rich, r.fallback} {
+				for key, cached := range cache {
+					if cached == prev {
+						cache[key] = pid
+					}
+				}
+			}
 		}
 	}
-	if err := r.store.SetParticipantIdentifier(pid, participantIdentifierType, value); err != nil {
-		return err
+	if err := r.store.SetParticipantIdentifierContext(ctx, pid, participantIdentifierType, value); err != nil {
+		return 0, err
 	}
 	r.rich[userID] = pid
 	delete(r.fallback, userID)
-	return nil
+	return pid, nil
 }
 
 // resolveBot resolves a bot sender (bot_id + optional username). Bots never
 // dedup by email; they are namespaced by bot ID.
-func (r *participantResolver) resolveBot(botID, username string) (int64, error) {
+func (r *participantResolver) resolveBot(ctx context.Context, botID, username string) (int64, error) {
 	if botID == "" {
 		return 0, nil
 	}
@@ -154,7 +170,7 @@ func (r *participantResolver) resolveBot(botID, username string) (int64, error) 
 	if pid, ok := r.fallback[key]; ok {
 		return pid, nil
 	}
-	pid, err := r.store.EnsureParticipantByIdentifier(participantIdentifierType, r.identifierValue(key), username)
+	pid, err := r.store.EnsureParticipantByIdentifierContext(ctx, participantIdentifierType, r.identifierValue(key), username)
 	if err != nil {
 		return 0, err
 	}
@@ -162,11 +178,11 @@ func (r *participantResolver) resolveBot(botID, username string) (int64, error) 
 	return pid, nil
 }
 
-func (r *participantResolver) byEmail(email, displayName string) (int64, error) {
+func (r *participantResolver) byEmail(ctx context.Context, email, displayName string) (int64, error) {
 	email = strings.ToLower(email)
 	domain := ""
 	if at := strings.LastIndex(email, "@"); at >= 0 {
 		domain = email[at+1:]
 	}
-	return r.store.EnsureParticipant(email, displayName, domain)
+	return r.store.EnsureParticipantContext(ctx, email, displayName, domain)
 }

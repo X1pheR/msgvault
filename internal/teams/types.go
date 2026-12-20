@@ -2,17 +2,14 @@ package teams
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"strconv"
+	"strings"
 	"time"
+
+	"go.kenn.io/msgvault/internal/attachmentpolicy"
 )
-
-// ---- Graph response envelopes ----
-
-type listResponse[T any] struct {
-	Value     []T    `json:"value"`
-	NextLink  string `json:"@odata.nextLink"`
-	DeltaLink string `json:"@odata.deltaLink"`
-}
 
 // ---- Chats & channels ----
 
@@ -55,11 +52,11 @@ type ChatMessage struct {
 	// EventDetail is the polymorphic eventDetail payload (default-returned by
 	// Graph on systemEventMessage items). Kept as RawMessage so the typed lens
 	// below can parse the call-recording fields without modelling every subtype.
-	EventDetail json.RawMessage `json:"eventDetail,omitempty"`
+	EventDetail jsontext.Value `json:"eventDetail,omitzero"`
 	// Raw holds the exact original JSON for this message, captured during decode
 	// (see UnmarshalJSON). It is archived verbatim so no Graph field is lost to
 	// our partial struct modelling.
-	Raw json.RawMessage `json:"-"`
+	Raw jsontext.Value `json:"-"`
 }
 
 // UnmarshalJSON decodes a ChatMessage while retaining the exact original bytes
@@ -71,7 +68,7 @@ func (m *ChatMessage) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	*m = ChatMessage(a)
-	m.Raw = append(json.RawMessage(nil), b...)
+	m.Raw = append(jsontext.Value(nil), b...)
 	return nil
 }
 
@@ -98,6 +95,58 @@ func (m *ChatMessage) callRecording() (url, name string, ok bool) {
 		return "", "", false
 	}
 	return d.CallRecordingURL, d.CallRecordingDisplayName, true
+}
+
+// callEndedDetail is the callEndedEventMessageDetail payload.
+type callEndedDetail struct {
+	CallID           string       `json:"callId"`
+	CallDuration     string       `json:"callDuration"`
+	Initiator        *IdentitySet `json:"initiator"`
+	CallParticipants []struct {
+		Participant *IdentitySet `json:"participant"`
+	} `json:"callParticipants"`
+}
+
+// callEnded returns the call details when this message's eventDetail is a
+// callEndedEventMessageDetail. ok is false otherwise.
+func (m *ChatMessage) callEnded() (detail callEndedDetail, ok bool) {
+	var probe struct {
+		ODataType string `json:"@odata.type"`
+	}
+	if len(m.EventDetail) == 0 || json.Unmarshal(m.EventDetail, &probe) != nil ||
+		probe.ODataType != "#microsoft.graph.callEndedEventMessageDetail" {
+		return detail, false
+	}
+	return detail, json.Unmarshal(m.EventDetail, &detail) == nil
+}
+
+// isoDurationSeconds converts an ISO 8601 duration such as PT1M10.5S or
+// P1DT2H to seconds. ok is false when it does not parse.
+func isoDurationSeconds(iso string) (float64, bool) {
+	rest, ok := strings.CutPrefix(iso, "P")
+	if !ok {
+		return 0, false
+	}
+	days, clock, _ := strings.Cut(rest, "T")
+	var d time.Duration
+	if days != "" {
+		n, err := strconv.Atoi(strings.TrimSuffix(days, "D"))
+		if err != nil || !strings.HasSuffix(days, "D") || n < 0 {
+			return 0, false
+		}
+		d = time.Duration(n) * 24 * time.Hour
+	}
+	if clock != "" {
+		c, err := time.ParseDuration(strings.ToLower(clock))
+		if err != nil || c < 0 {
+			return 0, false
+		}
+		d += c
+	}
+	if days == "" && clock == "" {
+		return 0, false
+	}
+	return d.Seconds(), true
 }
 
 type MessageBody struct {
@@ -146,11 +195,13 @@ type GraphUser struct {
 // ---- Importer options/summary ----
 
 type ImportOptions struct {
-	Email           string
-	AttachmentsDir  string
-	IncludeChannels bool      // default true; allows chats-only runs
-	Limit           int       // 0 = no limit (per-conversation message cap, for scoped runs)
-	After           time.Time // zero = no lower bound
+	Email             string
+	AttachmentsDir    string
+	MediaPolicy       attachmentpolicy.Policy
+	MediaConversation attachmentpolicy.Conversation
+	IncludeChannels   bool      // default true; allows chats-only runs
+	Limit             int       // 0 = no limit (per-conversation message cap, for scoped runs)
+	After             time.Time // zero = no lower bound
 	// Full forces a complete backfill: the prior sync cursor and any interrupted
 	// checkpoint are ignored, so every chat/channel message is re-fetched and
 	// re-persisted (upsert). Use to repair messages after an importer change.
@@ -172,18 +223,19 @@ type EmbedEnqueuer interface {
 }
 
 type ImportSummary struct {
-	Duration           time.Duration
-	SourceID           int64
-	ChatsProcessed     int64
-	ChannelsProcessed  int64
-	MessagesProcessed  int64
-	MessagesAdded      int64
-	MessagesUpdated    int64
-	ReactionsAdded     int64
-	AttachmentsFound   int64
-	InlineImagesCopied int64
-	Participants       int64
-	Errors             int64
+	Duration            time.Duration
+	SourceID            int64
+	ChatsProcessed      int64
+	ChannelsProcessed   int64
+	MessagesProcessed   int64
+	MessagesAdded       int64
+	MessagesUpdated     int64
+	ReactionsAdded      int64
+	AttachmentsFound    int64
+	InlineImagesCopied  int64
+	InlineImagesSkipped int64
+	Participants        int64
+	Errors              int64
 }
 
 // ChatMember is a member of a chat (direct or group), returned by /chats/{id}/members.

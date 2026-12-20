@@ -1,0 +1,222 @@
+import type { Page, Route } from '@playwright/test';
+import { RELATED_STATUS } from '../../../src/test/operations';
+import { readFileSync } from 'node:fs';
+import type {
+  OperationLaneStatus,
+  OperationLaneStatusSupportedActionsItem as OperationAction,
+  OperationRunsResponse,
+  OperationRunDetail,
+  OperationRunSummary,
+  OperationRunSummaryKind as OperationKind,
+  OperationRunSummaryLane as OperationLane,
+  OperationStatusResponse,
+  SyncResult,
+} from '../../../src/lib/api/generated/models';
+type OperationState = OperationRunSummary['state'];
+
+// The Go contract test projects every checked run through the production
+// validator/serializer. Browser routes only select from that public output.
+const operationPublicFixture = JSON.parse(readFileSync(
+  new URL('./operations-public.json', import.meta.url), 'utf8'
+)) as unknown;
+const checkedPublicFixture = operationPublicFixture as unknown as OperationRunsResponse;
+const sourceRun = fixtureRun('source_sync');
+const cardDAVRun = fixtureRun('carddav_sync');
+const visualRun = fixtureRun('visual_embedding');
+const sweepRun = fixtureRun('person_sweep');
+
+const firstPage = [sourceRun, cardDAVRun, visualRun];
+const secondPage = [sweepRun];
+
+export type InstalledOperations = {
+  readonly operationStatusReads: number;
+  failNextHistory(): void;
+  holdNextOperationStatus(): () => void;
+  setOperationConfigured(kind: 'visual_embedding', configured: boolean): void;
+};
+
+export async function installOperations(page: Page): Promise<InstalledOperations> {
+  let operationStatusReads = 0;
+  let statusGate: Promise<void> | undefined;
+  let historyFailure = false;
+  let visualConfigured = true;
+
+  await page.route('**/api/session', sessionRoute);
+  await page.route('**/api/v1/settings', (route) => route.fulfill({ headers: { ETag: '"operations-fixture"' }, json: {
+    groups: [
+      { id: 'browser', label: 'Appearance', description: 'How the web app looks.' },
+      { id: 'search', label: 'Search', description: 'Semantic search.' }
+    ],
+    settings: [
+      { key: 'web.theme', group: 'browser', label: 'Theme', kind: 'string', value: { string: 'light' },
+        options: ['system', 'light', 'dark'], restart_required: false },
+      { key: 'web.density', group: 'browser', label: 'Density', kind: 'string', value: { string: 'compact' },
+        options: ['compact', 'comfortable'], restart_required: false },
+      { key: 'vector.enabled', group: 'search', label: 'Semantic search', kind: 'boolean',
+        value: { boolean: false }, restart_required: true }
+    ],
+    pending_restart: false
+  } }));
+  await page.route('**/api/v1/explore', (route) => route.fulfill({ json: {
+    rows: [], total_count: 0, cache_revision: 'operations-fixture', search_provenance: {}
+  } }));
+  await page.route('**/api/v1/sources/status', (route) => route.fulfill({ json: { sources: [] } }));
+  await page.route('**/api/v1/carddav/status', (route) => route.fulfill({ json: {
+    configured: true, available: true, credential_configured: true,
+    enabled: true, scheduled: false, schedule: ''
+  } }));
+  await page.route('**/api/v1/carddav/books', (route) => route.fulfill({ json: { books: [] } }));
+  await page.route('**/api/v1/carddav/conflicts**', (route) => route.fulfill({ json: { conflicts: [] } }));
+  await page.route('**/api/v1/carddav/runs**', (route) => route.fulfill({ json: { runs: [] } }));
+  await page.route('**/api/v1/multimodal/status', (route) => {
+    return route.fulfill({ json: {
+      current: 8, eligible: 10, retryable: 1, terminal: 0, unavailable: 1,
+      active_leases: 0, journal_lag: 2, reconciliation_complete: false
+    } });
+  });
+
+  await page.route('**/api/v1/operations/status', async (route) => {
+    operationStatusReads += 1;
+    const gate = statusGate;
+    statusGate = undefined;
+    await gate;
+    return fulfillOperation(route, statusResponse(visualConfigured));
+  });
+  await page.route('**/api/v1/operations/runs**', async (route) => {
+    const url = new URL(route.request().url());
+    const detailID = decodeURIComponent(url.pathname.slice('/api/v1/operations/runs/'.length));
+    if (url.pathname !== '/api/v1/operations/runs') {
+      const detail = detailFor(detailID);
+      return detail
+        ? fulfillOperation(route, detail)
+        : fulfillOperation(route, { error: 'operation_not_found', message: 'Operation run was not found.' }, 404);
+    }
+
+    if (historyFailure) {
+      historyFailure = false;
+      return fulfillOperation(route, {
+        error: 'operation_history_unavailable', message: 'Operation history is unavailable.'
+      }, 503);
+    }
+    const requested = url.searchParams.has('cursor')
+      ? secondPage
+      : filtered(firstPage, url.searchParams);
+    return fulfillOperation(route, {
+      runs: requested,
+      unavailable_kinds: checkedPublicFixture.unavailable_kinds,
+      membership_revision: checkedPublicFixture.membership_revision,
+      ...(url.searchParams.has('cursor') || requested.length === 0 ? {} : { next_cursor: 'op2.fixture.page-two' })
+    } satisfies OperationRunsResponse);
+  });
+
+  await page.route('**/api/v1/carddav/sync', (route) => {
+    return fulfillOperation(route, {
+      books: 0, created: 0, updated: 0, removed: 0, status: 'succeeded'
+    } satisfies SyncResult);
+  });
+  await page.route('**/api/v1/multimodal/build', (route) => {
+    return fulfillOperation(route, { status: 'accepted' }, 202);
+  });
+  await page.route('**/api/v1/multimodal/run', (route) => {
+    return fulfillOperation(route, { status: 'accepted' }, 202);
+  });
+
+  return {
+    get operationStatusReads(): number { return operationStatusReads; },
+    failNextHistory(): void { historyFailure = true; },
+    holdNextOperationStatus(): () => void {
+      let release!: () => void;
+      statusGate = new Promise<void>((resolve) => { release = resolve; });
+      return release;
+    },
+    setOperationConfigured(_kind, configured): void {
+      visualConfigured = configured;
+    }
+  };
+}
+
+function fixtureRun(kind: OperationKind): OperationRunSummary {
+  const match = checkedPublicFixture.runs.find((candidate) => candidate.kind === kind);
+  if (!match) throw new Error(`missing checked Operations fixture for ${kind}`);
+  return match;
+}
+
+function detailFor(id: string): OperationRunDetail | undefined {
+  const runByID = [...firstPage, ...secondPage].find(candidate => candidate.id === id);
+  if (!runByID) return undefined;
+  return {
+    ...runByID,
+    supported_actions: runByID.kind === 'carddav_sync'
+      ? ['carddav_sync']
+      : runByID.kind === 'visual_embedding'
+        ? ['visual_resume']
+        : [],
+    ...(RELATED_STATUS[runByID.kind]
+      ? { related_status: RELATED_STATUS[runByID.kind] }
+      : {})
+  };
+}
+
+function statusResponse(visualConfigured = true): OperationStatusResponse {
+  return {
+    lanes: [
+      lane('messages', 'source_sync', sourceRun),
+      lane('messages', 'message_embedding'),
+      lane('person_facts', 'person_sweep', sweepRun),
+      lane('person_facts', 'person_embedding', undefined, [], 'unavailable'),
+      lane('person_facts', 'person_enrichment'),
+      lane('contacts', 'carddav_sync', cardDAVRun, ['carddav_sync']),
+      lane('visual_attachments', 'visual_embedding', visualRun, ['visual_resume'], 'available', visualConfigured)
+    ]
+  };
+}
+
+function lane(
+  laneName: OperationLane,
+  kind: OperationKind,
+  latest?: OperationRunSummary,
+  supported_actions: OperationAction[] = [],
+  history_availability: 'available' | 'unavailable' = 'available',
+  configured = kind !== 'message_embedding'
+): OperationLaneStatus {
+  return {
+    lane: laneName,
+    kind,
+    configured,
+    history_availability,
+    supported_actions,
+    ...(latest ? { latest, latest_successful: latest.state === 'succeeded' ? latest : undefined } : {}),
+    ...(latest?.state === 'running' ? { active: latest } : {}),
+    ...(RELATED_STATUS[kind] ? { related_status: RELATED_STATUS[kind] } : {}),
+    ...(history_availability === 'unavailable' ? { unavailable_code: `${kind}_history_unavailable` } : {})
+  };
+}
+
+function filtered(runs: OperationRunSummary[], query: URLSearchParams): OperationRunSummary[] {
+  const lane = query.get('lane') as OperationLane | null;
+  const kind = query.get('kind') as OperationKind | null;
+  const state = query.get('state') as OperationState | null;
+  const from = query.get('started_from');
+  const before = query.get('started_before');
+  return runs.filter((candidate) =>
+    (!lane || candidate.lane === lane) &&
+    (!kind || candidate.kind === kind) &&
+    (!state || candidate.state === state) &&
+    (!from || candidate.started_at >= from) &&
+    (!before || candidate.started_at < before)
+  );
+}
+
+function fulfillOperation(
+  route: Route,
+  body: unknown,
+  status = 200
+) {
+  return route.fulfill({ status, json: body });
+}
+
+function sessionRoute(route: Route) {
+  return route.fulfill({ json: {
+    auth_mode: 'session', csrf_token: 'synthetic-csrf', https: true, plain_http_warning: false
+  } });
+}

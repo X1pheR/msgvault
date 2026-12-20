@@ -3,7 +3,8 @@ package cmd
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"go.kenn.io/kit/atomicfile"
 	"go.kenn.io/msgvault/internal/mime"
 	"go.kenn.io/msgvault/internal/store"
 )
@@ -76,7 +78,12 @@ func runRepairDatesLocal(
 	now time.Time,
 ) (runErr error) {
 	ctx := cmd.Context()
-	st, cleanup, err := openWritableStoreAndInit()
+	state := invocationFromCommand(cmd)
+	if state == nil || state.cfg == nil {
+		return errors.New("configuration is unavailable")
+	}
+	cfg := state.cfg
+	st, cleanup, err := openWritableStoreAndInitForInvocation(ctx, state)
 	if err != nil {
 		return err
 	}
@@ -117,7 +124,7 @@ func runRepairDatesLocal(
 	usesAnalyticsCache := dateRepairUsesAnalyticsCache(cfg.DatabaseDSN())
 	unlockCache := func() error { return nil }
 	if usesAnalyticsCache {
-		releaseCacheLocks, err := lockCacheAndInvalidateSyncState(cfg.AnalyticsDir())
+		releaseCacheLocks, err := lockCacheAndInvalidateSyncState(st, cfg.AnalyticsDir())
 		if err != nil {
 			return fmt.Errorf("protect analytics cache for date repair: %w", err)
 		}
@@ -146,9 +153,22 @@ func runRepairDatesLocal(
 		return err
 	}
 
-	ledger.Status = "applied"
 	appliedAt := time.Now().UTC()
 	ledger.AppliedAt = &appliedAt
+	if err := st.MarkAllContactStateDirtyContext(ctx); err != nil {
+		ledger.Status = "applied-invalidation-failed"
+		ledger.Error = err.Error()
+		if ledgerErr := writeDateRepairLedger(ledgerPath, ledger); ledgerErr != nil {
+			err = errors.Join(
+				err,
+				fmt.Errorf("record contact-state invalidation failure in audit ledger: %w",
+					ledgerErr),
+			)
+		}
+		return dateRepairContactInvalidationError(err)
+	}
+
+	ledger.Status = "applied"
 	if err := writeDateRepairLedger(ledgerPath, ledger); err != nil {
 		return dateRepairPostApplyRecoveryError(
 			"audit ledger finalization failed",
@@ -159,11 +179,11 @@ func runRepairDatesLocal(
 	cacheRebuilt := false
 	if usesAnalyticsCache {
 		if _, err := buildCacheLocked(
+			ctx,
 			cfg.DatabaseDSN(),
 			cfg.AnalyticsDir(),
 			true,
 			false,
-			publishLockHeld,
 			analyticsBuilderOverrides(cfg.Analytics),
 		); err != nil {
 			ledger.Status = "applied-cache-failed"
@@ -240,6 +260,15 @@ func dateRepairCacheRefreshError(err error) error {
 	return dateRepairPostApplyRecoveryError("analytics cache refresh failed", err)
 }
 
+func dateRepairContactInvalidationError(err error) error {
+	return fmt.Errorf(
+		"date repairs applied, but contact state invalidation failed; "+
+			"keep the repair ledger and run a full activity/contact-state rebuild "+
+			"before relying on contact dates: %w",
+		err,
+	)
+}
+
 func dateRepairPostApplyRecoveryError(problem string, err error) error {
 	return fmt.Errorf(
 		"date repairs applied, but %s; "+
@@ -270,7 +299,7 @@ func scanAndPlanDateRepairs(
 			return nil, err
 		}
 		parsed := &mime.Message{}
-		raw, rawErr := st.GetMessageRaw(candidate.ID)
+		raw, rawErr := st.GetMessageRawContext(ctx, candidate.ID)
 		if rawErr != nil {
 			plan.rawMIMEFailures++
 		} else {
@@ -300,13 +329,11 @@ func scanAndPlanDateRepairs(
 			continue
 		}
 		plan.repairs = append(plan.repairs, plannedDateRepair{
-			MessageDateRepair: store.MessageDateRepair{
-				ID:                     candidate.ID,
-				SentAt:                 resolved,
-				ExpectedLastModifiedAt: candidate.LastModifiedAt,
-			},
-			source:    source,
-			oldSentAt: candidate.SentAt,
+			ID:                     candidate.ID,
+			SentAt:                 resolved,
+			ExpectedLastModifiedAt: candidate.LastModifiedAt,
+			source:                 source,
+			oldSentAt:              candidate.SentAt,
 		})
 	}
 	return plan, nil
@@ -479,31 +506,17 @@ func writeDateRepairLedger(path string, ledger *dateRepairLedger) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create repairs directory: %w", err)
 	}
-	file, err := os.CreateTemp(dir, ".dates-*.tmp")
+	file, err := atomicfile.Create(path)
 	if err != nil {
 		return fmt.Errorf("create temporary ledger: %w", err)
 	}
-	tempPath := file.Name()
-	defer func() { _ = os.Remove(tempPath) }()
+	defer func() { _ = file.Abort() }()
+	encoder := jsontext.NewEncoder(file, jsontext.WithIndentPrefix(""), jsontext.WithIndent("  "))
 
-	if err := file.Chmod(0o600); err != nil {
-		_ = file.Close()
-		return fmt.Errorf("set ledger permissions: %w", err)
-	}
-	encoder := json.NewEncoder(file)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(ledger); err != nil {
-		_ = file.Close()
+	if err := json.MarshalEncode(encoder, ledger, json.Deterministic(true)); err != nil {
 		return fmt.Errorf("encode ledger: %w", err)
 	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		return fmt.Errorf("sync ledger: %w", err)
-	}
-	if err := file.Close(); err != nil {
-		return fmt.Errorf("close ledger: %w", err)
-	}
-	if err := replaceOutputFile(tempPath, path); err != nil {
+	if err := file.Commit(); err != nil {
 		return fmt.Errorf("publish ledger: %w", err)
 	}
 	return nil

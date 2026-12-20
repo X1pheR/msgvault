@@ -1,7 +1,9 @@
 package query
 
 import (
+	"context"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -10,6 +12,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/search"
+	"go.kenn.io/msgvault/internal/sourcescope"
+	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil/dbtest"
 )
 
@@ -37,11 +41,13 @@ func emptyTargets(views ...ViewType) map[ViewType]bool {
 // TestMessageFilter_Clone verifies that Clone creates an independent copy
 // of the filter, especially the EmptyValueTargets map.
 func TestMessageFilter_Clone(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	// Create original filter with EmptyValueTargets
 	original := MessageFilter{
-		Sender: "alice@example.com",
-		Label:  "INBOX",
+		Sender:    "alice@example.com",
+		Label:     "INBOX",
+		SourceIDs: []int64{},
 		EmptyValueTargets: map[ViewType]bool{
 			ViewSenders: true,
 		},
@@ -53,6 +59,7 @@ func TestMessageFilter_Clone(t *testing.T) {
 	// Verify scalar fields are copied
 	assert.Equal("alice@example.com", clone.Sender)
 	assert.Equal("INBOX", clone.Label)
+	assert.NotNil(clone.SourceIDs, "an explicit empty source scope must stay distinct from no scope")
 
 	// Verify EmptyValueTargets is deeply copied
 	assert.True(clone.MatchesEmpty(ViewSenders), "clone should have ViewSenders in EmptyValueTargets")
@@ -72,6 +79,7 @@ func TestMessageFilter_Clone(t *testing.T) {
 
 // TestMessageFilter_Clone_NilMap verifies Clone handles nil EmptyValueTargets.
 func TestMessageFilter_Clone_NilMap(t *testing.T) {
+	t.Parallel()
 	original := MessageFilter{Sender: "bob@example.com"}
 	clone := original.Clone()
 
@@ -85,6 +93,7 @@ func TestMessageFilter_Clone_NilMap(t *testing.T) {
 
 // TestMessageFilter_HasEmptyTargets verifies HasEmptyTargets checks for true values.
 func TestMessageFilter_HasEmptyTargets(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name   string
 		filter MessageFilter
@@ -124,7 +133,66 @@ func TestMessageFilter_HasEmptyTargets(t *testing.T) {
 	}
 }
 
+func TestListMessagesBySourceUsesSourceTimelineIndex(t *testing.T) {
+	t.Parallel()
+	st, err := store.OpenForTest(t.Context(), filepath.Join(t.TempDir(), "source-timeline.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	require.NoError(t, st.InitSchema())
+	env := &testEnv{TestDB: &dbtest.TestDB{DB: st.DB(), T: t}, Engine: NewSQLiteEngine(st.DB()), Ctx: t.Context()}
+	env.SeedStandardDataSet()
+	for _, tc := range []struct {
+		name   string
+		filter MessageFilter
+		index  string
+		scoped bool
+	}{
+		{"source", MessageFilter{}, "idx_messages_source_sent_at", true},
+		{"conversation", MessageFilter{ConversationID: new(int64(1))}, "idx_messages_conversation", false},
+		{"date range", MessageFilter{After: new(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))}, "idx_messages_source_sent_at", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+			dialect := &rebindRecordingDialect{Dialect: SQLiteQueryDialect{}}
+			engine := NewEngineWithDialect(env.DB, dialect)
+			if !tc.scoped {
+				tc.filter.SourceID = new(int64(1))
+			}
+			tc.filter.Sorting = MessageSorting{Field: MessageSortByDate, Direction: SortDesc}
+			tc.filter.Pagination = Pagination{Limit: 100}
+			ctx := env.Ctx
+			if tc.scoped {
+				ctx = sourcescope.WithSourceIDs(ctx, []int64{1})
+			}
+			_, err := engine.ListMessages(ctx, tc.filter)
+			require.NoError(err)
+			require.NotEmpty(dialect.queries)
+			args := make([]any, strings.Count(dialect.queries[0], "?"))
+			for i := range args {
+				args[i] = 1
+			}
+			rows, err := env.DB.QueryContext(env.Ctx, "EXPLAIN QUERY PLAN "+dialect.queries[0], args...)
+			require.NoError(err)
+			defer func() { require.NoError(rows.Close()) }()
+			var plan []string
+			for rows.Next() {
+				var id, parent, unused int
+				var detail string
+				require.NoError(rows.Scan(&id, &parent, &unused, &detail))
+				if parent == 0 {
+					plan = append(plan, detail)
+				}
+			}
+			require.NoError(rows.Err())
+			assert.Contains(strings.Join(plan, "\n"), "USING INDEX "+tc.index)
+			assert.NotContains(strings.Join(plan, "\n"), "USE TEMP B-TREE FOR ORDER BY")
+		})
+	}
+}
+
 func TestListMessages_Filters(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	tests := []struct {
@@ -212,6 +280,7 @@ func TestListMessages_Filters(t *testing.T) {
 }
 
 func TestListMessages_NoDuplicates(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	filter := MessageFilter{Recipient: "bob@company.org", RecipientName: "Bob"}
@@ -227,6 +296,7 @@ func TestListMessages_NoDuplicates(t *testing.T) {
 }
 
 func TestListMessagesWithLabels(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	messages := env.MustListMessages(MessageFilter{})
@@ -236,14 +306,22 @@ func TestListMessagesWithLabels(t *testing.T) {
 }
 
 func TestGetMessage(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	env := newTestEnv(t)
+
+	_, err := env.DB.ExecContext(t.Context(), `UPDATE messages SET is_from_me = TRUE WHERE id = 1`)
+	require.NoError(err, "mark message as sent by the account owner")
+	_, err = env.DB.ExecContext(t.Context(), `UPDATE conversations SET title = 'Team chat' WHERE id = (SELECT conversation_id FROM messages WHERE id = 1)`)
+	require.NoError(err)
 
 	msg, err := env.Engine.GetMessage(env.Ctx, 1)
 	require.NoError(err, "GetMessage")
 	require.NotNil(msg, "expected message")
 	assert.Equal("Hello World", msg.Subject)
+	assert.Equal("Team chat", msg.ConversationTitle)
+	assert.True(msg.IsFromMe)
 	require.Len(msg.From, 1, "from list")
 	assert.Equal("alice@example.com", msg.From[0].Email)
 	assert.Len(msg.To, 2, "recipients")
@@ -252,6 +330,7 @@ func TestGetMessage(t *testing.T) {
 }
 
 func TestGetMessageWithAttachments(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	env := newTestEnv(t)
@@ -271,11 +350,12 @@ func TestGetMessageWithAttachments(t *testing.T) {
 }
 
 func TestGetMessageWithURLBackedAttachment(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
-	_, err := env.DB.Exec(`
+	_, err := env.DB.ExecContext(t.Context(), `
 		INSERT INTO attachments (message_id, filename, mime_type, size, content_hash, storage_path)
 		VALUES (1, 'deck.pptx', 'reference', 0, '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 'https://sp/deck.pptx')
 	`)
@@ -290,11 +370,12 @@ func TestGetMessageWithURLBackedAttachment(t *testing.T) {
 }
 
 func TestGetAttachmentClearsURLBackedContentHash(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
-	result, err := env.DB.Exec(`
+	result, err := env.DB.ExecContext(t.Context(), `
 		INSERT INTO attachments (message_id, filename, mime_type, size, content_hash, storage_path)
 		VALUES (1, 'recording.mp4', 'video/mp4', 0, 'abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd', 'https://sp/recording.mp4')
 	`)
@@ -305,17 +386,19 @@ func TestGetAttachmentClearsURLBackedContentHash(t *testing.T) {
 	att, err := env.Engine.GetAttachment(env.Ctx, attID)
 	require.NoError(err, "GetAttachment")
 	require.NotNil(att)
+	assert.Equal(int64(1), att.MessageID)
 	assert.Empty(att.ContentHash)
 	assert.Equal("https://sp/recording.mp4", att.URL)
 }
 
 func TestGetAttachmentsByHashUsesDialectRebind(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	env := newTestEnv(t)
 	hash := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
-	_, err := env.DB.Exec(`
+	_, err := env.DB.ExecContext(t.Context(), `
 		INSERT INTO attachments (message_id, filename, mime_type, size, content_hash, storage_path)
 		VALUES (1, 'report.pdf', 'application/pdf', 123, ?, '01/report.pdf')
 	`, hash)
@@ -331,18 +414,19 @@ func TestGetAttachmentsByHashUsesDialectRebind(t *testing.T) {
 }
 
 func TestDuplicateCASAliasRetainsHashAcrossAttachmentQueries(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	env := newTestEnv(t)
 	hash := strings.Repeat("ab", 32)
 	storagePath := hash[:2] + "/" + hash
 
-	_, err := env.DB.Exec(`
+	_, err := env.DB.ExecContext(t.Context(), `
 		INSERT INTO attachments (message_id, filename, mime_type, size, content_hash, storage_path, source_attachment_id)
 		VALUES (1, 'owner.bin', 'application/octet-stream', 12, ?, ?, 'discord:owner')
 	`, hash, storagePath)
 	require.NoError(err)
-	aliasResult, err := env.DB.Exec(`
+	aliasResult, err := env.DB.ExecContext(t.Context(), `
 		INSERT INTO attachments (message_id, filename, mime_type, size, content_hash, storage_path, source_attachment_id)
 		VALUES (1, 'alias.bin', 'application/octet-stream', 12, '', ?, 'discord:alias')
 	`, storagePath)
@@ -370,15 +454,29 @@ func TestDuplicateCASAliasRetainsHashAcrossAttachmentQueries(t *testing.T) {
 }
 
 func TestGetMessageBySourceID(t *testing.T) {
+	t.Parallel()
+	assertions := assert.New(t)
+	requirements := require.New(t)
 	env := newTestEnv(t)
 
-	msg, err := env.Engine.GetMessageBySourceID(env.Ctx, "msg3")
-	require.NoError(t, err, "GetMessageBySourceID")
-	require.NotNil(t, msg, "expected message")
-	assert.Equal(t, "Follow up", msg.Subject)
+	msg, err := env.Engine.GetMessageBySourceID(env.Ctx, "msg3", nil)
+	requirements.NoError(err, "GetMessageBySourceID")
+	requirements.NotNil(msg, "expected message")
+	assertions.Equal("Follow up", msg.Subject)
+	for _, ids := range [][]int64{{msg.SourceID}, {}, {msg.SourceID + 1000}} {
+		scoped, err := env.Engine.GetMessageBySourceID(env.Ctx, "msg3", ids)
+		requirements.NoError(err)
+		if len(ids) == 1 && ids[0] == msg.SourceID {
+			requirements.NotNil(scoped)
+			assertions.Equal(msg.ID, scoped.ID)
+		} else {
+			assertions.Nil(scoped)
+		}
+	}
 }
 
 func TestListAccounts(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	accounts, err := env.Engine.ListAccounts(env.Ctx)
@@ -387,7 +485,30 @@ func TestListAccounts(t *testing.T) {
 	assert.Equal(t, "test@gmail.com", accounts[0].Identifier)
 }
 
+func TestListAccountsLastSyncAt(t *testing.T) {
+	t.Parallel()
+	checks := assert.New(t)
+	must := require.New(t)
+	env := newTestEnv(t)
+
+	accounts, err := env.Engine.ListAccounts(env.Ctx)
+	must.NoError(err, "ListAccounts before sync")
+	must.Len(accounts, 1)
+	checks.Nil(accounts[0].LastSyncAt, "never-synced source has no last sync time")
+
+	syncedAt := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	_, err = env.DB.ExecContext(t.Context(), `UPDATE sources SET last_sync_at = ? WHERE id = ?`, syncedAt, accounts[0].ID)
+	must.NoError(err, "set last_sync_at")
+
+	accounts, err = env.Engine.ListAccounts(env.Ctx)
+	must.NoError(err, "ListAccounts after sync")
+	must.Len(accounts, 1)
+	must.NotNil(accounts[0].LastSyncAt)
+	checks.True(syncedAt.Equal(*accounts[0].LastSyncAt), "last sync time %v", accounts[0].LastSyncAt)
+}
+
 func TestGetTotalStats(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
@@ -400,6 +521,7 @@ func TestGetTotalStats(t *testing.T) {
 }
 
 func TestGetTotalStatsSourceDeletedBreakdown(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
@@ -428,6 +550,7 @@ func TestGetTotalStatsSourceDeletedBreakdown(t *testing.T) {
 // display_name. Otherwise drilling into a per-message sender-name bucket shows
 // a different name than the bucket it came from.
 func TestListMessagesFromNameUsesPerMessageDisplayName(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 	env := newTestEnv(t)
@@ -461,6 +584,7 @@ func TestListMessagesFromNameUsesPerMessageDisplayName(t *testing.T) {
 // active/source-deleted breakdown alongside the total message count, so
 // /api/v1/text/stats reports non-zero breakdown fields.
 func TestGetTextStatsSourceDeletedBreakdown(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
@@ -482,6 +606,7 @@ func TestGetTextStatsSourceDeletedBreakdown(t *testing.T) {
 }
 
 func TestGetTotalStatsWithSourceID(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
@@ -510,6 +635,7 @@ func TestGetTotalStatsWithSourceID(t *testing.T) {
 }
 
 func TestGetTotalStatsWithInvalidSourceID(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
@@ -523,6 +649,7 @@ func TestGetTotalStatsWithInvalidSourceID(t *testing.T) {
 }
 
 func TestWithAttachmentsOnlyStats(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	allStats := env.MustGetTotalStats(StatsOptions{})
@@ -534,6 +661,7 @@ func TestWithAttachmentsOnlyStats(t *testing.T) {
 }
 
 func TestHideDeletedFromSourceSearchFast(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	env := newTestEnv(t)
@@ -561,6 +689,7 @@ func TestHideDeletedFromSourceSearchFast(t *testing.T) {
 }
 
 func TestHideDeletedFromSourceStats(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	allStats := env.MustGetTotalStats(StatsOptions{})
@@ -578,7 +707,25 @@ func TestHideDeletedFromSourceStats(t *testing.T) {
 	assert.Equal(t, int64(4), hiddenStats.MessageCount, "messages (deleted hidden)")
 }
 
+// TestHideDeletedFromSourceStatsWithSearchQuery pins that a SearchQuery keeps
+// the same source-deletion visibility as plain stats: only
+// HideDeletedFromSource gates it, never a deletion scope the caller never set.
+func TestHideDeletedFromSourceStatsWithSearchQuery(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+
+	// "Hello" matches messages 1 and 2; mark message 1 source-deleted.
+	env.MarkDeletedByID(1)
+
+	stats := env.MustGetTotalStats(StatsOptions{SearchQuery: "Hello"})
+	assert.Equal(t, int64(2), stats.MessageCount, "search stats (deleted included)")
+
+	hiddenStats := env.MustGetTotalStats(StatsOptions{SearchQuery: "Hello", HideDeletedFromSource: true})
+	assert.Equal(t, int64(1), hiddenStats.MessageCount, "search stats (deleted hidden)")
+}
+
 func TestDeletedMessagesIncludedWithFlag(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
@@ -611,6 +758,7 @@ func TestDeletedMessagesIncludedWithFlag(t *testing.T) {
 }
 
 func TestGetMessageIncludesDeleted(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	env := newTestEnv(t)
@@ -627,34 +775,38 @@ func TestGetMessageIncludesDeleted(t *testing.T) {
 }
 
 func TestGetMessageBySourceIDIncludesDeleted(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
 	env.MarkDeletedBySourceID("msg3")
 
-	msg, err := env.Engine.GetMessageBySourceID(env.Ctx, "msg3")
+	msg, err := env.Engine.GetMessageBySourceID(env.Ctx, "msg3", nil)
 	require.NoError(err, "GetMessageBySourceID")
 	assert.NotNil(msg, "expected deleted message to be returned")
 
-	msg, err = env.Engine.GetMessageBySourceID(env.Ctx, "msg2")
+	msg, err = env.Engine.GetMessageBySourceID(env.Ctx, "msg2", nil)
 	require.NoError(err, "GetMessageBySourceID")
 	assert.NotNil(msg, "expected message")
 }
 
 func TestListMessages_MatchEmptySenderName_NotExists(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
 	env.AddMessage(dbtest.MessageOpts{Subject: "Ghost Message", SentAt: "2024-06-01 10:00:00"})
+	namelessSender := env.AddParticipant(dbtest.ParticipantOpts{})
+	env.AddMessage(dbtest.MessageOpts{Subject: "Nameless Direct Sender", SentAt: "2024-06-02 10:00:00"})
+	_, err := env.DB.ExecContext(t.Context(), `UPDATE messages SET sender_id = ? WHERE id = ?`, namelessSender, env.LastMessageID())
+	require.NoError(t, err)
 
 	filter := MessageFilter{EmptyValueTargets: emptyTargets(ViewSenderNames)}
 	messages := env.MustListMessages(filter)
 
-	assert.Len(messages, 1, "messages with empty sender name")
-	if len(messages) > 0 {
-		assert.Equal("Ghost Message", messages[0].Subject)
-	}
+	require.Len(t, messages, 2, "messages with empty sender name")
+	assert.ElementsMatch([]string{"Ghost Message", "Nameless Direct Sender"}, []string{messages[0].Subject, messages[len(messages)-1].Subject})
 	for _, m := range messages {
 		assert.NotEqual("Hello World", m.Subject, "should not match message with valid sender")
 		assert.NotEqual("Re: Hello", m.Subject, "should not match message with valid sender")
@@ -662,6 +814,7 @@ func TestListMessages_MatchEmptySenderName_NotExists(t *testing.T) {
 }
 
 func TestMatchEmptySenderName_MixedFromRecipients(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	// Resolve participant IDs dynamically to avoid coupling to seed order.
@@ -670,7 +823,7 @@ func TestMatchEmptySenderName_MixedFromRecipients(t *testing.T) {
 	nullID := env.AddParticipant(dbtest.ParticipantOpts{Email: nil, DisplayName: nil, Domain: ""})
 	env.AddMessage(dbtest.MessageOpts{Subject: "Mixed From", SentAt: "2024-06-01 10:00:00", FromID: aliceID})
 	lastMsgID := env.LastMessageID()
-	_, err := env.DB.Exec(`INSERT INTO message_recipients (message_id, participant_id, recipient_type) VALUES (?, ?, 'from')`, lastMsgID, nullID)
+	_, err := env.DB.ExecContext(t.Context(), `INSERT INTO message_recipients (message_id, participant_id, recipient_type) VALUES (?, ?, 'from')`, lastMsgID, nullID)
 	require.NoError(t, err, "insert")
 
 	filter := MessageFilter{EmptyValueTargets: emptyTargets(ViewSenderNames)}
@@ -683,6 +836,7 @@ func TestMatchEmptySenderName_MixedFromRecipients(t *testing.T) {
 }
 
 func TestMatchEmptySenderName_CombinedWithDomain(t *testing.T) {
+	t.Parallel()
 	env := newTestEnvWithEmptyBuckets(t)
 
 	filter := MessageFilter{
@@ -694,7 +848,8 @@ func TestMatchEmptySenderName_CombinedWithDomain(t *testing.T) {
 	assert.Empty(t, messages, "expected 0 messages for MatchEmptySenderName+Domain")
 }
 
-func TestGetGmailIDsByFilter_Label(t *testing.T) {
+func TestGetDeletionTargetsByFilter_Label(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	tests := []struct {
@@ -709,24 +864,463 @@ func TestGetGmailIDsByFilter_Label(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ids, err := env.Engine.GetGmailIDsByFilter(
-				env.Ctx, MessageFilter{Label: tt.label},
-			)
-			require.NoError(t, err, "GetGmailIDsByFilter")
+			ids, err := deletionTargetSourceMessageIDs(env.Engine.GetDeletionTargetsByFilter(
+				env.Ctx, MessageFilter{Label: tt.label}))
+
+			require.NoError(t, err, "GetDeletionTargetsByFilter")
 			assert.Len(t, ids, tt.wantLen)
 		})
 	}
 }
 
-func TestGetGmailIDsByFilter_SenderName(t *testing.T) {
+func TestGetDeletionTargetsByFilterExcludesPortableArchiveOnlyMarker(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	env := newTestEnv(t)
+	_, err := env.DB.ExecContext(t.Context(), `
+		INSERT INTO source_merge_archive_only_messages (message_id) VALUES (1)
+	`)
+	require.NoError(err)
+
+	var provenanceCount int
+	require.NoError(env.DB.QueryRowContext(
+		t.Context(),
+		`SELECT COUNT(*) FROM source_merge_messages WHERE message_id = 1`,
+	).Scan(&provenanceCount))
+	assert.Zero(provenanceCount, "subset archives may retain a portable marker without merge provenance")
+
+	targets, err := deletionTargetSourceMessageIDs(env.Engine.GetDeletionTargetsByFilter(env.Ctx, MessageFilter{}))
+	require.NoError(err, "GetDeletionTargetsByFilter")
+	assert.NotContains(targets, "msg1", "portable archive-only markers must exclude provider deletion targets")
+	assert.Contains(targets, "msg2", "ordinary provider messages remain eligible")
+}
+
+func TestGetDeletionTargetsByFilter_DomainIsCaseInsensitive(t *testing.T) {
+	t.Parallel()
+	assertions := assert.New(t)
+	requirements := require.New(t)
 	env := newTestEnv(t)
 
-	ids, err := env.Engine.GetGmailIDsByFilter(env.Ctx, MessageFilter{SenderName: "Alice"})
-	require.NoError(t, err, "GetGmailIDsByFilter")
+	ids, err := deletionTargetSourceMessageIDs(env.Engine.GetDeletionTargetsByFilter(
+		env.Ctx, MessageFilter{Domain: "EXAMPLE.COM"},
+	))
+
+	requirements.NoError(err)
+	assertions.ElementsMatch([]string{"msg1", "msg2", "msg3"}, ids)
+}
+
+func TestGetDeletionTargetsByFilter_ConversationID(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	_, err := env.DB.ExecContext(t.Context(), `
+		INSERT INTO conversations (
+			id, source_id, source_conversation_id, conversation_type, title
+		) VALUES (2, 1, 'thread2', 'email_thread', 'Other Thread');
+		UPDATE messages SET conversation_id = 2 WHERE id IN (3, 4, 5)
+	`)
+	require.NoError(t, err, "create unrelated conversation")
+	conversationID := int64(1)
+
+	ids, err := deletionTargetSourceMessageIDs(env.Engine.GetDeletionTargetsByFilter(
+		env.Ctx, MessageFilter{ConversationID: &conversationID},
+	))
+
+	require.NoError(t, err, "GetDeletionTargetsByFilter")
+	assert.ElementsMatch(t, []string{"msg1", "msg2"}, ids)
+}
+
+func TestSQLiteEngine_ListIDScopesFastSearchAndDeletionLiterally(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	env := newTestEnv(t)
+	_, err := env.DB.ExecContext(t.Context(), `UPDATE messages SET list_id = CASE id
+		WHEN 1 THEN '<dev_1@example.test>'
+		WHEN 2 THEN '<DEV_1@EXAMPLE.TEST>'
+		WHEN 3 THEN '<devA1@example.test>'
+		ELSE NULL END`)
+	require.NoError(err)
+
+	filter := MessageFilter{ListID: "<DEV_1@EXAMPLE.TEST>"}
+	q := search.Parse("")
+
+	messages, err := env.Engine.SearchFast(env.Ctx, q, filter, 100, 0)
+	require.NoError(err)
+	require.Len(messages, 2)
+	assert.ElementsMatch([]int64{1, 2}, []int64{messages[0].ID, messages[1].ID})
+
+	count, err := env.Engine.SearchFastCount(env.Ctx, q, filter)
+	require.NoError(err)
+	assert.Equal(int64(2), count)
+
+	withStats, err := env.Engine.SearchFastWithStats(env.Ctx, q, "", filter, ViewLists, 100, 0)
+	require.NoError(err)
+	require.Len(withStats.Messages, 2)
+	assert.ElementsMatch([]int64{1, 2}, []int64{withStats.Messages[0].ID, withStats.Messages[1].ID})
+	assert.Equal(int64(2), withStats.TotalCount)
+	require.NotNil(withStats.Stats)
+	assert.Equal(int64(2), withStats.Stats.MessageCount)
+
+	targets, err := deletionTargetSourceMessageIDs(env.Engine.GetDeletionTargetsByFilter(env.Ctx, filter))
+	require.NoError(err)
+	assert.ElementsMatch([]string{"msg1", "msg2"}, targets)
+}
+
+func TestSQLiteEngine_GetDeletionTargetsByAggregateSearch_List(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	env := newTestEnv(t)
+	listID := "<dev@example.test>"
+	_, err := env.DB.ExecContext(t.Context(), `UPDATE messages SET list_id = ? WHERE id IN (1, 2)`, listID)
+	require.NoError(err)
+
+	targets, err := env.Engine.GetDeletionTargetsByAggregateSearch(
+		env.Ctx, "Hello", MessageFilter{MessageType: messageTypeEmail}, ViewLists, listID,
+	)
+	require.NoError(err)
+	ids, err := deletionTargetSourceMessageIDs(targets, nil)
+	require.NoError(err)
+	assert.ElementsMatch([]string{"msg1", "msg2"}, ids)
+}
+
+func TestSQLiteEngine_GetDeletionTargetsByAggregateSearch_TimeGranularity(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	tests := []struct {
+		name        string
+		period      string
+		granularity TimeGranularity
+		want        []string
+	}{
+		{name: "month inferred from key", period: "2024-01", want: []string{"msg1", "msg2"}},
+		{name: "explicit year", period: "2024", granularity: TimeYear, want: []string{"msg1", "msg2"}},
+		{name: "explicit day", period: "2024-01-15", granularity: TimeDay, want: []string{"msg1"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			targets, err := env.Engine.GetDeletionTargetsByAggregateSearch(
+				env.Ctx,
+				"Hello",
+				MessageFilter{
+					MessageType: messageTypeEmail,
+					TimeRange:   TimeRange{Period: tt.period, Granularity: tt.granularity},
+				},
+				ViewTime,
+				tt.period,
+			)
+			require.NoError(t, err)
+			ids, err := deletionTargetSourceMessageIDs(targets, nil)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tt.want, ids)
+		})
+	}
+}
+
+func TestGetDeletionTargetsByFilter_EmptyBuckets(t *testing.T) {
+	t.Parallel()
+	env := newTestEnvWithEmptyBuckets(t)
+
+	tests := []struct {
+		name string
+		view ViewType
+		want []string
+	}{
+		{name: "sender", view: ViewSenders, want: []string{"msg100"}},
+		{name: "sender name", view: ViewSenderNames, want: []string{"msg100"}},
+		{name: "recipient", view: ViewRecipients, want: []string{"msg100", "msg101"}},
+		{name: "recipient name", view: ViewRecipientNames, want: []string{"msg100", "msg101"}},
+		{name: "domain", view: ViewDomains, want: []string{"msg100", "msg102"}},
+		{name: "label", view: ViewLabels, want: []string{"msg100", "msg101", "msg102", "msg103"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			targets, err := env.Engine.GetDeletionTargetsByFilter(env.Ctx, MessageFilter{
+				EmptyValueTargets: emptyTargets(tt.view),
+			})
+			require.NoError(t, err)
+			ids, err := deletionTargetSourceMessageIDs(targets, nil)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tt.want, ids)
+		})
+	}
+}
+
+func TestGetDeletionTargetsBySearchCombinesSearchFilterAndActiveScope(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	env.EnableFTS()
+	env.MarkDeletedBySourceID("msg2")
+
+	for _, mode := range []DeletionSearchMode{DeletionSearchFast, DeletionSearchDeep} {
+		t.Run(string(mode), func(t *testing.T) {
+			targets, err := env.Engine.GetDeletionTargetsBySearch(env.Ctx, search.Parse("Hello"), MessageFilter{
+				Sender:     "alice@example.com",
+				Pagination: Pagination{Offset: 100, Limit: 1},
+			}, mode)
+			require.NoError(t, err)
+			ids, err := deletionTargetSourceMessageIDs(targets, nil)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"msg1"}, ids)
+		})
+	}
+}
+
+func TestGetDeletionTargetsBySearchMatchesNormalFilterComposition(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+
+	for _, mode := range []DeletionSearchMode{DeletionSearchFast, DeletionSearchDeep} {
+		t.Run(string(mode), func(t *testing.T) {
+			assertions := assert.New(t)
+			requirements := require.New(t)
+			targets, err := env.Engine.GetDeletionTargetsBySearch(env.Ctx,
+				search.Parse("from:bob@company.org"),
+				MessageFilter{Sender: "alice@example.com"}, mode)
+			requirements.NoError(err)
+			ids, err := deletionTargetSourceMessageIDs(targets, nil)
+			requirements.NoError(err)
+			assertions.Empty(ids, "view filters are independent from query operators")
+		})
+	}
+}
+
+func TestDeepSearchAndDeletionUseExactRecipientPredicates(t *testing.T) {
+	t.Parallel()
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	env := newTestEnv(t)
+	aliceID := env.MustLookupParticipant("alice@example.com")
+	copyEmail := "copy@example.net"
+	copyName := "Copy Person"
+	copyID := env.AddParticipant(dbtest.ParticipantOpts{Email: &copyEmail, DisplayName: &copyName, Domain: "example.net"})
+	otherEmail := "other@example.net"
+	otherName := "Other Person"
+	otherID := env.AddParticipant(dbtest.ParticipantOpts{Email: &otherEmail, DisplayName: &otherName, Domain: "example.net"})
+
+	env.AddMessage(dbtest.MessageOpts{
+		Subject: "Deep recipient needle",
+		SentAt:  "2024-04-02 10:00:00",
+		FromID:  aliceID,
+		CcIDs:   []int64{copyID},
+	})
+	env.AddMessage(dbtest.MessageOpts{
+		Subject: "Deep recipient needle",
+		SentAt:  "2024-04-02 11:00:00",
+		FromID:  aliceID,
+		BccIDs:  []int64{copyID},
+	})
+	env.AddMessage(dbtest.MessageOpts{
+		Subject: "Deep recipient needle",
+		SentAt:  "2024-04-02 12:00:00",
+		FromID:  aliceID,
+		ToIDs:   []int64{copyID},
+		CcIDs:   []int64{otherID},
+	})
+	env.EnableFTS()
+
+	parsed := search.Parse("Deep recipient needle")
+	filter := MessageFilter{Recipient: copyEmail, RecipientName: copyName}
+	displayed, err := env.Engine.SearchDeep(env.Ctx, parsed, filter, 100, 0)
+	requirements.NoError(err)
+	requirements.Len(displayed, 3)
+
+	targets, err := env.Engine.GetDeletionTargetsBySearch(env.Ctx, parsed, filter, DeletionSearchDeep)
+	requirements.NoError(err)
+	ids, err := deletionTargetSourceMessageIDs(targets, nil)
+	requirements.NoError(err)
+	assertions.ElementsMatch([]string{"msg100", "msg101", "msg102"}, ids)
+
+	crossRow := MessageFilter{Recipient: copyEmail, RecipientName: otherName}
+	displayed, err = env.Engine.SearchDeep(env.Ctx, parsed, crossRow, 100, 0)
+	requirements.NoError(err)
+	assertions.Empty(displayed, "recipient email and name must match the same row")
+}
+
+func TestFastSearchAndDeletionUseExactViewPredicates(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	aliceID := env.MustLookupParticipant("alice@example.com")
+
+	t.Run("recipient includes cc and bcc", func(t *testing.T) {
+		assertions := assert.New(t)
+		requirements := require.New(t)
+		ccEmail := "copy@example.net"
+		ccID := env.AddParticipant(dbtest.ParticipantOpts{Email: &ccEmail, Domain: "example.net"})
+		env.AddMessage(dbtest.MessageOpts{
+			Subject: "Scoped recipient needle",
+			SentAt:  "2024-04-02 10:00:00",
+			FromID:  aliceID,
+			CcIDs:   []int64{ccID},
+		})
+		env.AddMessage(dbtest.MessageOpts{
+			Subject: "Scoped recipient needle",
+			SentAt:  "2024-04-02 11:00:00",
+			FromID:  aliceID,
+			BccIDs:  []int64{ccID},
+		})
+
+		parsed := search.Parse("Scoped recipient needle")
+		filter := MessageFilter{Recipient: ccEmail}
+		displayed, err := env.Engine.SearchFast(env.Ctx, parsed, filter, 100, 0)
+		requirements.NoError(err)
+		requirements.Len(displayed, 2)
+
+		targets, err := env.Engine.GetDeletionTargetsBySearch(env.Ctx, parsed, filter, DeletionSearchFast)
+		requirements.NoError(err)
+		ids, err := deletionTargetSourceMessageIDs(targets, nil)
+		requirements.NoError(err)
+		assertions.ElementsMatch([]string{displayed[0].SourceMessageID, displayed[1].SourceMessageID}, ids)
+	})
+
+	t.Run("domain treats wildcard characters literally", func(t *testing.T) {
+		assertions := assert.New(t)
+		requirements := require.New(t)
+		wantedEmail := "sender@team_ops.example"
+		wantedID := env.AddParticipant(dbtest.ParticipantOpts{Email: &wantedEmail, Domain: "team_ops.example"})
+		otherEmail := "sender@teamXops.example"
+		otherID := env.AddParticipant(dbtest.ParticipantOpts{Email: &otherEmail, Domain: "teamXops.example"})
+		env.AddMessage(dbtest.MessageOpts{Subject: "Scoped domain needle", SentAt: "2024-04-03 10:00:00", FromID: wantedID})
+		env.AddMessage(dbtest.MessageOpts{Subject: "Scoped domain needle", SentAt: "2024-04-04 10:00:00", FromID: otherID})
+
+		parsed := search.Parse("Scoped domain needle")
+		filter := MessageFilter{Domain: "TEAM_OPS.EXAMPLE"}
+		displayed, err := env.Engine.SearchFast(env.Ctx, parsed, filter, 100, 0)
+		requirements.NoError(err)
+		requirements.Len(displayed, 1)
+
+		targets, err := env.Engine.GetDeletionTargetsBySearch(env.Ctx, parsed, filter, DeletionSearchFast)
+		requirements.NoError(err)
+		ids, err := deletionTargetSourceMessageIDs(targets, nil)
+		requirements.NoError(err)
+		assertions.Equal([]string{displayed[0].SourceMessageID}, ids)
+	})
+}
+
+func TestGetDeletionTargetsBySearchPreservesUnsupportedFilterPredicates(t *testing.T) {
+	t.Parallel()
+	env := newTestEnvWithEmptyBuckets(t)
+
+	targets, err := env.Engine.GetDeletionTargetsBySearch(env.Ctx,
+		search.Parse("No Sender"),
+		MessageFilter{EmptyValueTargets: emptyTargets(ViewSenders)},
+		DeletionSearchFast)
+	require.NoError(t, err)
+	ids, err := deletionTargetSourceMessageIDs(targets, nil)
+	require.NoError(t, err)
+	assert.Len(t, ids, 1)
+}
+
+func TestFastSearchAndDeletionKeepViewLabelExact(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	env := newTestEnv(t)
+	aliceID := env.MustLookupParticipant("alice@example.com")
+	bobID := env.MustLookupParticipant("bob@company.org")
+	homeworkID := env.AddLabel(dbtest.LabelOpts{Name: "Homework"})
+	homeworkMessageID := env.AddMessage(dbtest.MessageOpts{
+		Subject: "Hello homework",
+		SentAt:  "2024-04-01 10:00:00",
+		FromID:  aliceID,
+		ToIDs:   []int64{bobID},
+	})
+	env.AddMessageLabel(homeworkMessageID, homeworkID)
+
+	parsed := search.Parse("Hello")
+	filter := MessageFilter{Label: "Work"}
+	displayed, err := env.Engine.SearchFast(env.Ctx, parsed, filter, 100, 0)
+	require.NoError(err)
+	require.Len(displayed, 1)
+	assert.Equal("msg1", displayed[0].SourceMessageID)
+
+	targets, err := env.Engine.GetDeletionTargetsBySearch(env.Ctx, parsed, filter, DeletionSearchFast)
+	require.NoError(err)
+	ids, err := deletionTargetSourceMessageIDs(targets, nil)
+	require.NoError(err)
+	assert.Equal([]string{"msg1"}, ids)
+}
+
+func TestDeepSearchDeletionKeepsViewDomainExact(t *testing.T) {
+	t.Parallel()
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	env := newTestEnv(t)
+	wantedEmail := "sender@team_ops.example"
+	wantedID := env.AddParticipant(dbtest.ParticipantOpts{Email: &wantedEmail, Domain: "team_ops.example"})
+	otherEmail := "sender@teamXops.example"
+	otherID := env.AddParticipant(dbtest.ParticipantOpts{Email: &otherEmail, Domain: "teamXops.example"})
+	env.AddMessage(dbtest.MessageOpts{Subject: "Deep domain needle", SentAt: "2024-04-03 10:00:00", FromID: wantedID})
+	env.AddMessage(dbtest.MessageOpts{Subject: "Deep domain needle", SentAt: "2024-04-04 10:00:00", FromID: otherID})
+	env.EnableFTS()
+
+	targets, err := env.Engine.GetDeletionTargetsBySearch(env.Ctx, search.Parse("Deep domain needle"), MessageFilter{
+		Domain: "team_ops.example",
+	}, DeletionSearchDeep)
+	requirements.NoError(err)
+	ids, err := deletionTargetSourceMessageIDs(targets, nil)
+	requirements.NoError(err)
+	assertions.Equal([]string{"msg100"}, ids)
+}
+
+func TestDeepSearchAndDeletionKeepExactViewFilters(t *testing.T) {
+	t.Parallel()
+	env := newTestEnvWithEmptyBuckets(t)
+	env.EnableFTS()
+
+	tests := []struct {
+		name   string
+		query  string
+		filter MessageFilter
+		want   []string
+	}{
+		{name: "sender name", query: "Message", filter: MessageFilter{SenderName: "Alice"}, want: []string{"msg1", "msg2", "msg3"}},
+		{name: "recipient name", query: "Message", filter: MessageFilter{RecipientName: "Bob"}, want: []string{"msg1", "msg2", "msg3"}},
+		{name: "empty sender", query: "No", filter: MessageFilter{EmptyValueTargets: emptyTargets(ViewSenders)}, want: []string{"msg100"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertions := assert.New(t)
+			requirements := require.New(t)
+			parsed := search.Parse(tt.query)
+			displayed, err := env.Engine.SearchDeep(env.Ctx, parsed, tt.filter, 100, 0)
+			requirements.NoError(err)
+			displayedIDs := make([]string, len(displayed))
+			for i := range displayed {
+				displayedIDs[i] = displayed[i].SourceMessageID
+			}
+			assertions.ElementsMatch(tt.want, displayedIDs)
+
+			targets, err := env.Engine.GetDeletionTargetsBySearch(env.Ctx, parsed, tt.filter, DeletionSearchDeep)
+			requirements.NoError(err)
+			targetIDs, err := deletionTargetSourceMessageIDs(targets, nil)
+			requirements.NoError(err)
+			assertions.ElementsMatch(displayedIDs, targetIDs)
+
+			result, err := env.Engine.SearchDeepWithStats(env.Ctx, parsed, tt.filter, 100, 0)
+			requirements.NoError(err)
+			requirements.NotNil(result.Stats)
+			assertions.Equal(int64(len(tt.want)), result.TotalCount)
+			assertions.Equal(int64(len(tt.want)), result.Stats.MessageCount)
+		})
+	}
+}
+
+func TestGetDeletionTargetsByFilter_SenderName(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+
+	ids, err := deletionTargetSourceMessageIDs(env.Engine.GetDeletionTargetsByFilter(env.Ctx, MessageFilter{SenderName: "Alice"}))
+	require.NoError(t, err, "GetDeletionTargetsByFilter")
 	assert.Len(t, ids, 3, "expected 3 gmail IDs for Alice")
 }
 
-func TestGetGmailIDsByFilter_AfterBefore(t *testing.T) {
+func TestGetDeletionTargetsByFilter_AfterBefore(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -734,19 +1328,19 @@ func TestGetGmailIDsByFilter_AfterBefore(t *testing.T) {
 	feb1 := time.Date(2024, 2, 1, 0, 0, 0, 0, time.UTC)
 	mar1 := time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC)
 
-	afterIDs, err := env.Engine.GetGmailIDsByFilter(env.Ctx, MessageFilter{After: &feb1})
+	afterIDs, err := deletionTargetSourceMessageIDs(env.Engine.GetDeletionTargetsByFilter(env.Ctx, MessageFilter{After: &feb1}))
 	require.NoError(err, "after-only")
 	assert.ElementsMatch([]string{"msg3", "msg4", "msg5"}, afterIDs, "after >= Feb 1 (boundary inclusive)")
 
-	beforeIDs, err := env.Engine.GetGmailIDsByFilter(env.Ctx, MessageFilter{Before: &feb1})
+	beforeIDs, err := deletionTargetSourceMessageIDs(env.Engine.GetDeletionTargetsByFilter(env.Ctx, MessageFilter{Before: &feb1}))
 	require.NoError(err, "before-only")
 	assert.ElementsMatch([]string{"msg1", "msg2"}, beforeIDs, "before < Feb 1 (boundary exclusive)")
 
-	rangeIDs, err := env.Engine.GetGmailIDsByFilter(env.Ctx, MessageFilter{After: &feb1, Before: &mar1})
+	rangeIDs, err := deletionTargetSourceMessageIDs(env.Engine.GetDeletionTargetsByFilter(env.Ctx, MessageFilter{After: &feb1, Before: &mar1}))
 	require.NoError(err, "range")
 	assert.ElementsMatch([]string{"msg3", "msg4"}, rangeIDs, "Feb window")
 
-	combined, err := env.Engine.GetGmailIDsByFilter(env.Ctx, MessageFilter{Sender: "alice@example.com", After: &feb1})
+	combined, err := deletionTargetSourceMessageIDs(env.Engine.GetDeletionTargetsByFilter(env.Ctx, MessageFilter{Sender: "alice@example.com", After: &feb1}))
 	require.NoError(err, "combined with sender")
 	assert.ElementsMatch([]string{"msg3"}, combined, "sender+after")
 }
@@ -756,7 +1350,7 @@ func TestGetGmailIDsByFilter_AfterBefore(t *testing.T) {
 // It returns the message subject. Used to prove that combining a Sender (email)
 // filter with a SenderName filter binds BOTH to the SAME from-row rather than
 // matching across different authors of a multi-author message.
-func addMultiAuthorMessage(env *testEnv, subject string) string {
+func addMultiAuthorMessage(ctx context.Context, env *testEnv, subject string) string {
 	authorAID := env.AddParticipant(dbtest.ParticipantOpts{
 		Email:       new("author-a@example.com"),
 		DisplayName: new("Author A"),
@@ -771,7 +1365,8 @@ func addMultiAuthorMessage(env *testEnv, subject string) string {
 	// AddMessage's FromID inserts the first 'from' row (Author A); add the
 	// second 'from' row (Author B) manually so the message has two authors.
 	msgID := env.AddMessage(dbtest.MessageOpts{Subject: subject, SentAt: "2024-06-10 10:00:00", FromID: authorAID})
-	_, err := env.DB.Exec(
+	_, err := env.DB.ExecContext(
+		ctx,
 		`INSERT INTO message_recipients (message_id, participant_id, recipient_type) VALUES (?, ?, 'from')`,
 		msgID, authorBID,
 	)
@@ -784,10 +1379,11 @@ func addMultiAuthorMessage(env *testEnv, subject string) string {
 // from-row of a multi-author message — a cross-row match (email on Author A,
 // name on Author B) must NOT match, while a same-row match still does.
 func TestListMessages_SenderEmailAndName_SameFromRow(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
-	subject := addMultiAuthorMessage(env, "Two Authors")
+	subject := addMultiAuthorMessage(t.Context(), env, "Two Authors")
 
 	// Cross-row: email on Author A's row, name on Author B's row. The pre-fix
 	// builder emitted two independent EXISTS and matched; the fix must not.
@@ -809,31 +1405,34 @@ func TestListMessages_SenderEmailAndName_SameFromRow(t *testing.T) {
 		"same-row sender email+name must still match")
 }
 
-// TestGetGmailIDsByFilter_SenderEmailAndName_SameFromRow mirrors
-// TestListMessages_SenderEmailAndName_SameFromRow for the GetGmailIDsByFilter
+// TestGetDeletionTargetsByFilter_SenderEmailAndName_SameFromRow mirrors
+// TestListMessages_SenderEmailAndName_SameFromRow for the GetDeletionTargetsByFilter
 // builder site (deletion/staging path).
-func TestGetGmailIDsByFilter_SenderEmailAndName_SameFromRow(t *testing.T) {
+func TestGetDeletionTargetsByFilter_SenderEmailAndName_SameFromRow(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 	env := newTestEnv(t)
 
-	addMultiAuthorMessage(env, "Two Authors GID")
+	addMultiAuthorMessage(t.Context(), env, "Two Authors GID")
 	crossRowMsgID := env.LastMessageID()
 	crossRowGmailID := fmt.Sprintf("msg%d", crossRowMsgID)
 
-	crossRow, err := env.Engine.GetGmailIDsByFilter(env.Ctx, MessageFilter{
+	crossRow, err := deletionTargetSourceMessageIDs(env.Engine.GetDeletionTargetsByFilter(env.Ctx, MessageFilter{
 		Sender:     "author-a@example.com",
 		SenderName: "Author B",
-	})
-	require.NoError(err, "GetGmailIDsByFilter cross-row")
+	}))
+
+	require.NoError(err, "GetDeletionTargetsByFilter cross-row")
 	assert.NotContains(crossRow, crossRowGmailID,
 		"cross-row sender email+name must not match a multi-author message")
 
-	sameRow, err := env.Engine.GetGmailIDsByFilter(env.Ctx, MessageFilter{
+	sameRow, err := deletionTargetSourceMessageIDs(env.Engine.GetDeletionTargetsByFilter(env.Ctx, MessageFilter{
 		Sender:     "author-a@example.com",
 		SenderName: "Author A",
-	})
-	require.NoError(err, "GetGmailIDsByFilter same-row")
+	}))
+
+	require.NoError(err, "GetDeletionTargetsByFilter same-row")
 	assert.Contains(sameRow, crossRowGmailID,
 		"same-row sender email+name must still match")
 }
@@ -865,6 +1464,7 @@ func addMultiRecipientMessage(env *testEnv, subject string) string {
 // to/cc/bcc row of a multi-recipient message — a cross-row match (email on
 // Recip A, name on Recip B) must NOT match, while a same-row match still does.
 func TestListMessages_RecipientEmailAndName_SameToRow(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
@@ -890,10 +1490,11 @@ func TestListMessages_RecipientEmailAndName_SameToRow(t *testing.T) {
 		"same-row recipient email+name must still match")
 }
 
-// TestGetGmailIDsByFilter_RecipientEmailAndName_SameToRow mirrors
-// TestListMessages_RecipientEmailAndName_SameToRow for the GetGmailIDsByFilter
+// TestGetDeletionTargetsByFilter_RecipientEmailAndName_SameToRow mirrors
+// TestListMessages_RecipientEmailAndName_SameToRow for the GetDeletionTargetsByFilter
 // builder site (deletion/staging path).
-func TestGetGmailIDsByFilter_RecipientEmailAndName_SameToRow(t *testing.T) {
+func TestGetDeletionTargetsByFilter_RecipientEmailAndName_SameToRow(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 	env := newTestEnv(t)
@@ -902,44 +1503,101 @@ func TestGetGmailIDsByFilter_RecipientEmailAndName_SameToRow(t *testing.T) {
 	crossRowMsgID := env.LastMessageID()
 	crossRowGmailID := fmt.Sprintf("msg%d", crossRowMsgID)
 
-	crossRow, err := env.Engine.GetGmailIDsByFilter(env.Ctx, MessageFilter{
+	crossRow, err := deletionTargetSourceMessageIDs(env.Engine.GetDeletionTargetsByFilter(env.Ctx, MessageFilter{
 		Recipient:     "recip-a@example.com",
 		RecipientName: "Recip B",
-	})
-	require.NoError(err, "GetGmailIDsByFilter cross-row")
+	}))
+
+	require.NoError(err, "GetDeletionTargetsByFilter cross-row")
 	assert.NotContains(crossRow, crossRowGmailID,
 		"cross-row recipient email+name must not match a multi-recipient message")
 
-	sameRow, err := env.Engine.GetGmailIDsByFilter(env.Ctx, MessageFilter{
+	sameRow, err := deletionTargetSourceMessageIDs(env.Engine.GetDeletionTargetsByFilter(env.Ctx, MessageFilter{
 		Recipient:     "recip-a@example.com",
 		RecipientName: "Recip A",
-	})
-	require.NoError(err, "GetGmailIDsByFilter same-row")
+	}))
+
+	require.NoError(err, "GetDeletionTargetsByFilter same-row")
 	assert.Contains(sameRow, crossRowGmailID,
 		"same-row recipient email+name must still match")
 }
 
-func TestGetGmailIDsByFilter_RecipientName(t *testing.T) {
+func TestSQLiteRecipientPhoneFilter(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	phoneID := env.AddParticipant(dbtest.ParticipantOpts{
+		Phone:       new("+15551234567"),
+		DisplayName: new("Phone Recipient"),
+	})
+	emailID := env.MustLookupParticipant("bob@company.org")
+	messageID := env.AddMessage(dbtest.MessageOpts{
+		Subject: "Phone recipient", SentAt: "2024-06-10 10:00:00",
+		ToIDs: []int64{phoneID, emailID},
+	})
+
+	for _, tc := range []struct {
+		name          string
+		recipientName string
+		wantIDs       []int64
+	}{
+		{name: "phone", wantIDs: []int64{messageID}},
+		{name: "phone and same-row name", recipientName: "Phone Recipient", wantIDs: []int64{messageID}},
+		{name: "phone and other-row name", recipientName: "Bob"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+			filter := MessageFilter{Recipient: "+15551234567", RecipientName: tc.recipientName}
+			messages, err := env.Engine.ListMessages(env.Ctx, filter)
+			require.NoError(err)
+			assertMessageIDs(t, messages, tc.wantIDs)
+
+			messages, err = env.Engine.SearchFast(env.Ctx, &search.Query{}, filter, 100, 0)
+			require.NoError(err)
+			assertMessageIDs(t, messages, tc.wantIDs)
+			count, err := env.Engine.SearchFastCount(env.Ctx, &search.Query{}, filter)
+			require.NoError(err)
+			assert.Equal(int64(len(tc.wantIDs)), count)
+
+			stats, err := env.Engine.GetTotalStats(env.Ctx, StatsOptions{Filter: &filter})
+			require.NoError(err)
+			assert.Equal(int64(len(tc.wantIDs)), stats.MessageCount)
+
+			targets, err := env.Engine.GetDeletionTargetsByFilter(env.Ctx, filter)
+			require.NoError(err)
+			ids := make([]int64, 0, len(targets))
+			for _, target := range targets {
+				ids = append(ids, target.MessageID)
+			}
+			assert.ElementsMatch(tc.wantIDs, ids)
+		})
+	}
+}
+
+func TestGetDeletionTargetsByFilter_RecipientName(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
-	ids, err := env.Engine.GetGmailIDsByFilter(env.Ctx, MessageFilter{RecipientName: "Bob"})
-	require.NoError(t, err, "GetGmailIDsByFilter")
+	ids, err := deletionTargetSourceMessageIDs(env.Engine.GetDeletionTargetsByFilter(env.Ctx, MessageFilter{RecipientName: "Bob"}))
+	require.NoError(t, err, "GetDeletionTargetsByFilter")
 	assert.Len(t, ids, 3, "expected 3 gmail IDs for Bob")
 }
 
-func TestGetGmailIDsByFilter_RecipientName_WithMatchEmptyRecipient(t *testing.T) {
+func TestGetDeletionTargetsByFilter_RecipientName_WithMatchEmptyRecipient(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	filter := MessageFilter{
 		RecipientName:     "Bob",
 		EmptyValueTargets: emptyTargets(ViewRecipients),
 	}
-	ids, err := env.Engine.GetGmailIDsByFilter(env.Ctx, filter)
-	require.NoError(t, err, "GetGmailIDsByFilter")
-	assert.Len(t, ids, 3, "expected 3 gmail IDs")
+	ids, err := deletionTargetSourceMessageIDs(env.Engine.GetDeletionTargetsByFilter(env.Ctx, filter))
+	require.NoError(t, err, "GetDeletionTargetsByFilter")
+	assert.Empty(t, ids, "a named recipient cannot also be in the empty-recipient bucket")
 }
 
 func TestListMessages_ConversationIDFilter(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
@@ -993,6 +1651,7 @@ func TestListMessages_ConversationIDFilter(t *testing.T) {
 // =============================================================================
 
 func TestListMessages_MatchEmptyFilters(t *testing.T) {
+	t.Parallel()
 	env := newTestEnvWithEmptyBuckets(t)
 
 	tests := []struct {
@@ -1088,6 +1747,7 @@ func TestListMessages_MatchEmptyFilters(t *testing.T) {
 }
 
 func TestRecipientAndRecipientNameAndMatchEmptyRecipient(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	env := newTestEnv(t)
@@ -1110,6 +1770,7 @@ func TestRecipientAndRecipientNameAndMatchEmptyRecipient(t *testing.T) {
 // TestRecipientNameFilter_IncludesBCC verifies that RecipientName filter includes BCC recipients.
 // Regression test for a bug where RecipientName only searched 'to' and 'cc' but not 'bcc'.
 func TestRecipientNameFilter_IncludesBCC(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	aliceID := env.AddParticipant(dbtest.ParticipantOpts{Email: new("alice-bcc@example.com"), DisplayName: new("Alice Sender"), Domain: "example.com"})
@@ -1149,9 +1810,9 @@ func TestRecipientNameFilter_IncludesBCC(t *testing.T) {
 		assert.Equal(t, "alice-bcc@example.com", rows[0].Key)
 	})
 
-	t.Run("GetGmailIDsByFilter", func(t *testing.T) {
-		ids, err := env.Engine.GetGmailIDsByFilter(env.Ctx, MessageFilter{RecipientName: "Secret Bob"})
-		require.NoError(t, err, "GetGmailIDsByFilter")
+	t.Run("GetDeletionTargetsByFilter", func(t *testing.T) {
+		ids, err := deletionTargetSourceMessageIDs(env.Engine.GetDeletionTargetsByFilter(env.Ctx, MessageFilter{RecipientName: "Secret Bob"}))
+		require.NoError(t, err, "GetDeletionTargetsByFilter")
 		assert.Len(t, ids, 1)
 	})
 
@@ -1165,6 +1826,7 @@ func TestRecipientNameFilter_IncludesBCC(t *testing.T) {
 // preserves both empty constraints. This tests the fix for the bug where
 // EmptyValueTarget could only hold one dimension.
 func TestMultipleEmptyTargets(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	env := newTestEnvWithEmptyBuckets(t)
 
@@ -1261,6 +1923,7 @@ func TestMultipleEmptyTargets(t *testing.T) {
 // for a bug where SQLiteEngine.GetTotalStats ignored opts.SearchQuery, returning
 // global stats instead of search-filtered stats.
 func TestGetTotalStatsWithSearchQuery(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
@@ -1279,6 +1942,7 @@ func TestGetTotalStatsWithSearchQuery(t *testing.T) {
 }
 
 func TestGetTotalStats_SearchScope(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	env := newTestEnv(t)
@@ -1322,6 +1986,7 @@ func TestGetTotalStats_SearchScope(t *testing.T) {
 }
 
 func TestSQLiteMessageSummariesIncludeSourceID(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	env := newTestEnv(t)
@@ -1362,7 +2027,66 @@ func TestSQLiteMessageSummariesIncludeSourceID(t *testing.T) {
 	assert.Equal(sourceID, detail.SourceID)
 }
 
+// TestGetMessageSummariesByIDs_ChunksLargeIDSetsAndPreservesOrder is the
+// regression for the SQLite bound-parameter ceiling: one id is one bound
+// parameter in this query's IN-list, and a caller hydrating a large ranked
+// result set (eval's dense vector/hybrid modes at a large -n) can ask for far
+// more ids than SQLite's default 32766-parameter-per-statement limit allows
+// in a single call. Requesting more ids than messageSummaryIDChunk must still
+// return every one of them, in the caller's own order — not chunk order —
+// since that order is the search rank the caller reassembles by. The label
+// hydration that follows the base query binds ids into its own IN-list too,
+// so a message on each side of the chunk boundary carries a label to prove
+// that pass is chunked as well, not just the base fetch.
+func TestGetMessageSummariesByIDs_ChunksLargeIDSetsAndPreservesOrder(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	env := newTestEnv(t)
+	sourceID := env.AddSource(dbtest.SourceOpts{Identifier: "chunk-source"})
+	conversationID := env.AddConversation(dbtest.ConversationOpts{SourceID: sourceID})
+
+	const total = messageSummaryIDChunk + 3
+	ids := make([]int64, total)
+	for i := range total {
+		ids[i] = env.AddMessage(dbtest.MessageOpts{
+			SourceID:       sourceID,
+			ConversationID: conversationID,
+			Subject:        fmt.Sprintf("chunk-regression-%d", i),
+		})
+	}
+
+	firstChunkLabel := env.AddLabel(dbtest.LabelOpts{SourceID: sourceID, Name: "first-chunk"})
+	env.AddMessageLabel(ids[0], firstChunkLabel)
+	lastChunkLabel := env.AddLabel(dbtest.LabelOpts{SourceID: sourceID, Name: "second-chunk"})
+	env.AddMessageLabel(ids[total-1], lastChunkLabel)
+
+	// Reverse the request order so a bug that silently reassembled results in
+	// chunk (insertion) order rather than caller order would fail loudly.
+	requested := make([]int64, total)
+	for i, id := range ids {
+		requested[total-1-i] = id
+	}
+
+	hydrated, err := env.Engine.GetMessageSummariesByIDs(env.Ctx, requested)
+	require.NoError(err, "GetMessageSummariesByIDs")
+	require.Len(hydrated, total, "every id across the chunk boundary must come back")
+	for i, m := range hydrated {
+		assert.Equal(requested[i], m.ID, "result order must match the caller's request order, not chunk order")
+	}
+
+	byID := make(map[int64]MessageSummary, len(hydrated))
+	for _, m := range hydrated {
+		byID[m.ID] = m
+	}
+	assert.Equal([]string{"first-chunk"}, byID[ids[0]].Labels,
+		"a message hydrated in the first label chunk must carry its label")
+	assert.Equal([]string{"second-chunk"}, byID[ids[total-1]].Labels,
+		"a message hydrated in the second label chunk must carry its label too")
+}
+
 func TestGetTotalStats_SearchScopeCountsMatchingLabelsAndSources(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	source2 := env.AddSource(dbtest.SourceOpts{
 		Identifier: "second@example.com", DisplayName: "Second Account",
@@ -1405,7 +2129,8 @@ func TestGetTotalStats_SearchScopeCountsMatchingLabelsAndSources(t *testing.T) {
 		{messageID: message2, body: "ordinary nonmatching second body"},
 		{messageID: message3, body: "scopedbodyneedle appears only in the third body"},
 	} {
-		_, err := env.DB.Exec(
+		_, err := env.DB.ExecContext(
+			t.Context(),
 			`INSERT INTO message_bodies (message_id, body_text) VALUES (?, ?)`,
 			fixture.messageID, fixture.body,
 		)
@@ -1419,7 +2144,7 @@ func TestGetTotalStats_SearchScopeCountsMatchingLabelsAndSources(t *testing.T) {
 		{messageID: message1, size: 11, path: "01/first"},
 		{messageID: message3, size: 33, path: "03/third"},
 	} {
-		_, err := env.DB.Exec(`
+		_, err := env.DB.ExecContext(t.Context(), `
 			INSERT INTO attachments (message_id, filename, mime_type, size, storage_path)
 			VALUES (?, 'transcript.txt', 'text/plain', ?, ?)
 		`, fixture.messageID, fixture.size, fixture.path)
@@ -1484,6 +2209,7 @@ func TestGetTotalStats_SearchScopeCountsMatchingLabelsAndSources(t *testing.T) {
 }
 
 func TestGetTotalStats_FilteredCountsMatchDuckDBPopulation(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	source2 := env.AddSource(dbtest.SourceOpts{Identifier: "second@example.com"})
 	source3 := env.AddSource(dbtest.SourceOpts{Identifier: "third@example.com"})
@@ -1541,8 +2267,19 @@ func TestGetTotalStats_FilteredCountsMatchDuckDBPopulation(t *testing.T) {
 			wantMessages: 1, wantLabels: 1, wantAccounts: 1,
 		},
 		{
-			name: "explicit empty source IDs",
-			opts: StatsOptions{SourceIDs: []int64{}},
+			name: "complete message filter",
+			opts: StatsOptions{
+				SearchQuery: "filterpopulationneedle",
+				Filter:      &MessageFilter{Label: "Filtered First A"},
+			},
+			wantMessages: 1, wantLabels: 2, wantAccounts: 1,
+		},
+		{
+			name: "complete filter with explicit empty source IDs",
+			opts: StatsOptions{
+				SourceIDs: []int64{},
+				Filter:    &MessageFilter{Label: "Filtered First A"},
+			},
 		},
 	}
 	for _, tc := range tests {
@@ -1564,6 +2301,7 @@ func TestGetTotalStats_FilteredCountsMatchDuckDBPopulation(t *testing.T) {
 }
 
 func TestSearchFastWithStats_SourceIDsMultiAndEmptyScopes(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	env := newTestEnv(t)
@@ -1603,10 +2341,11 @@ func TestSearchFastWithStats_SourceIDsMultiAndEmptyScopes(t *testing.T) {
 }
 
 func TestGetTotalStatsWithSearchQuery_MessageTypeFilter(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
-	_, err := env.DB.Exec(`UPDATE messages SET message_type = ? WHERE id = ?`, "sms", int64(2))
+	_, err := env.DB.ExecContext(t.Context(), `UPDATE messages SET message_type = ? WHERE id = ?`, "sms", int64(2))
 	require.NoError(t, err, "mark message as sms")
 
 	stats := env.MustGetTotalStats(StatsOptions{SearchQuery: "message_type:sms Hello"})
@@ -1620,6 +2359,7 @@ func TestGetTotalStatsWithSearchQuery_MessageTypeFilter(t *testing.T) {
 // TestGetTotalStatsWithSearchQuery_FromFilter verifies that from: search
 // filters are applied correctly to stats.
 func TestGetTotalStatsWithSearchQuery_FromFilter(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	// "from:alice" should match 3 messages (ids 1,2,3)
@@ -1632,6 +2372,7 @@ func TestGetTotalStatsWithSearchQuery_FromFilter(t *testing.T) {
 // TestGetTotalStatsWithSearchQuery_Combined verifies that SearchQuery combines
 // with other StatsOptions filters (e.g., WithAttachmentsOnly).
 func TestGetTotalStatsWithSearchQuery_Combined(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	// "from:alice" matches 3 messages (ids 1,2,3), but only id=2 has attachments.
@@ -1645,6 +2386,7 @@ func TestGetTotalStatsWithSearchQuery_Combined(t *testing.T) {
 }
 
 func TestSearchFastWithStats_MessageTypeStats(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	env := newTestEnv(t)
@@ -1654,7 +2396,7 @@ func TestSearchFastWithStats_MessageTypeStats(t *testing.T) {
 		SentAt:       "2024-04-01 10:00:00",
 		SizeEstimate: 321,
 	})
-	_, err := env.DB.Exec(`UPDATE messages SET message_type = 'sms' WHERE id = ?`, smsID)
+	_, err := env.DB.ExecContext(t.Context(), `UPDATE messages SET message_type = 'sms' WHERE id = ?`, smsID)
 	require.NoError(err, "set sms message_type")
 
 	q := search.Parse("message_type:sms")
@@ -1670,11 +2412,13 @@ func TestSearchFastWithStats_MessageTypeStats(t *testing.T) {
 }
 
 func TestGetMessageRaw(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	rawMIME := []byte("From: test@example.com\r\nSubject: Test\r\n\r\nHello")
 
 	msgID := env.AddMessage(dbtest.MessageOpts{Subject: "Raw Test", SentAt: "2024-06-01 12:00:00"})
-	_, err := env.DB.Exec(
+	_, err := env.DB.ExecContext(
+		t.Context(),
 		`INSERT INTO message_raw (message_id, raw_data, raw_format, compression) VALUES (?, ?, 'mime', 'none')`,
 		msgID, rawMIME,
 	)
@@ -1686,6 +2430,7 @@ func TestGetMessageRaw(t *testing.T) {
 }
 
 func TestGetMessageRaw_NotFound(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	got, err := env.Engine.GetMessageRaw(env.Ctx, 999999)
@@ -1693,22 +2438,21 @@ func TestGetMessageRaw_NotFound(t *testing.T) {
 	assert.Nil(t, got)
 }
 
-// TestGetMessageRaw_FiltersDeletedFromSource verifies that GetMessageRaw
-// refuses to serve raw MIME for messages whose deleted_from_source_at is
-// set, keeping the raw-MIME endpoint aligned with how list/search hide
-// deleted-from-source messages.
-func TestGetMessageRaw_FiltersDeletedFromSource(t *testing.T) {
+func TestGetMessageRaw_ServesDeletedFromSource(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	env := newTestEnv(t)
 	rawMIME := []byte("From: test@example.com\r\nSubject: Test\r\n\r\nHello")
 
 	msgID := env.AddMessage(dbtest.MessageOpts{Subject: "Deleted", SentAt: "2024-06-01 12:00:00"})
-	_, err := env.DB.Exec(
+	_, err := env.DB.ExecContext(
+		t.Context(),
 		`INSERT INTO message_raw (message_id, raw_data, raw_format, compression) VALUES (?, ?, 'mime', 'none')`,
 		msgID, rawMIME,
 	)
 	require.NoError(err, "insert message_raw")
-	_, err = env.DB.Exec(
+	_, err = env.DB.ExecContext(
+		t.Context(),
 		`UPDATE messages SET deleted_from_source_at = '2024-06-02 12:00:00' WHERE id = ?`,
 		msgID,
 	)
@@ -1716,18 +2460,45 @@ func TestGetMessageRaw_FiltersDeletedFromSource(t *testing.T) {
 
 	got, err := env.Engine.GetMessageRaw(env.Ctx, msgID)
 	require.NoError(err, "GetMessageRaw")
-	assert.Nil(t, got, "expected nil for deleted-from-source message")
+	assert.Equal(t, rawMIME, got, "source-deleted raw MIME")
+}
+
+func TestGetMessageRaw_FiltersInternallyDeleted(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	env := newTestEnv(t)
+	rawMIME := []byte("From: test@example.com\r\nSubject: Test\r\n\r\nHello")
+
+	msgID := env.AddMessage(dbtest.MessageOpts{Subject: "Dedup loser", SentAt: "2024-06-01 12:00:00"})
+	_, err := env.DB.ExecContext(
+		t.Context(),
+		`INSERT INTO message_raw (message_id, raw_data, raw_format, compression) VALUES (?, ?, 'mime', 'none')`,
+		msgID, rawMIME,
+	)
+	require.NoError(err, "insert message_raw")
+	_, err = env.DB.ExecContext(
+		t.Context(),
+		`UPDATE messages SET deleted_at = '2024-06-02 12:00:00' WHERE id = ?`,
+		msgID,
+	)
+	require.NoError(err, "mark internally deleted")
+
+	got, err := env.Engine.GetMessageRaw(env.Ctx, msgID)
+	require.NoError(err, "GetMessageRaw")
+	assert.Nil(t, got, "internally deleted raw MIME")
 }
 
 // TestGetMessage_PopulatesDeletedAt verifies that the engine's GetMessage
 // surfaces deleted_from_source_at via MessageDetail.DeletedAt so the API
 // can include it in detail responses.
 func TestGetMessage_PopulatesDeletedAt(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	env := newTestEnv(t)
 
 	msgID := env.AddMessage(dbtest.MessageOpts{Subject: "Soft-deleted", SentAt: "2024-06-01 12:00:00"})
-	_, err := env.DB.Exec(
+	_, err := env.DB.ExecContext(
+		t.Context(),
 		`UPDATE messages SET deleted_from_source_at = '2024-06-02 12:00:00' WHERE id = ?`,
 		msgID,
 	)
@@ -1739,52 +2510,168 @@ func TestGetMessage_PopulatesDeletedAt(t *testing.T) {
 	assert.NotNil(t, msg.DeletedAt, "DeletedAt should be non-nil for deleted message")
 }
 
-func TestGetGmailIDsByMessageIDs(t *testing.T) {
+func TestGetDeletionTargetsByMessageIDs(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
 	env := newTestEnv(t)
 
 	// Happy path: two known fixture messages (msg1=id 1, msg2=id 2).
-	ids, err := env.Engine.GetGmailIDsByMessageIDs(env.Ctx, []int64{1, 2})
+	targets, err := env.Engine.GetDeletionTargetsByMessageIDs(env.Ctx, []int64{1, 2})
 	require.NoError(err, "resolve fixture ids")
+	ids, err := deletionTargetSourceMessageIDs(targets, nil)
+	require.NoError(err)
 	assert.ElementsMatch([]string{"msg1", "msg2"}, ids)
 
 	// Unknown IDs are silently dropped.
-	ids, err = env.Engine.GetGmailIDsByMessageIDs(env.Ctx, []int64{1, 999999})
+	targets, err = env.Engine.GetDeletionTargetsByMessageIDs(env.Ctx, []int64{1, 999999})
 	require.NoError(err, "unknown id")
+	ids, err = deletionTargetSourceMessageIDs(targets, nil)
+	require.NoError(err)
 	assert.ElementsMatch([]string{"msg1"}, ids)
 
 	// Empty input: no query, no results.
-	ids, err = env.Engine.GetGmailIDsByMessageIDs(env.Ctx, nil)
+	targets, err = env.Engine.GetDeletionTargetsByMessageIDs(env.Ctx, nil)
 	require.NoError(err, "empty input")
-	assert.Empty(ids)
+	assert.Empty(targets)
 }
 
-func TestGetGmailIDsByMessageIDs_ExcludesNonQualifying(t *testing.T) {
+func TestGetDeletionTargetsByMessageIDsPreservesDuplicateGmailIDSource(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+
+	env := newTestEnv(t)
+
+	sourceID := env.AddSource(dbtest.SourceOpts{Type: "gmail", Identifier: "other@example.invalid", DisplayName: "Other"})
+	conversationID := env.AddConversation(dbtest.ConversationOpts{SourceID: sourceID, Title: "Other thread"})
+	messageID := env.AddMessage(dbtest.MessageOpts{
+		SourceID: sourceID, ConversationID: conversationID,
+		Subject: "Same remote ID", SentAt: "2024-06-01 12:00:00",
+	})
+	_, err := env.DB.ExecContext(t.Context(), `UPDATE messages SET source_message_id = 'msg1' WHERE id = ?`, messageID)
+	require.NoError(err)
+
+	targets, err := env.Engine.GetDeletionTargetsByMessageIDs(env.Ctx, []int64{messageID})
+	require.NoError(err)
+	require.Len(targets, 1)
+	assert.Equal(DeletionTarget{
+		MessageID: messageID, SourceID: sourceID, SourceType: "gmail",
+		SourceIdentifier: "other@example.invalid", SourceMessageID: "msg1",
+	}, targets[0])
+}
+
+func TestDeletionTargetResolversExcludeArchiveOnlyMergeHistory(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	// Subsets preserve this portable marker even when merge provenance is omitted.
+	_, err := env.DB.ExecContext(t.Context(), `INSERT INTO source_merge_archive_only_messages(message_id) VALUES (1)`)
+	require.NoError(t, err)
+	_, err = env.DB.ExecContext(t.Context(), `UPDATE messages SET list_id = ? WHERE id IN (1, 2)`, "<dev@example.test>")
+	require.NoError(t, err)
+	env.EnableFTS()
+
+	assertNoArchivedTarget := func(name string, targets []DeletionTarget, err error) {
+		t.Helper()
+		require.NoError(t, err, name)
+		for _, target := range targets {
+			assert.NotEqual(t, int64(1), target.MessageID, "%s must exclude archive-only merge history", name)
+		}
+	}
+
+	sourceID := int64(1)
+	targets, err := env.Engine.GetDeletionTargetsByFilter(env.Ctx, MessageFilter{SourceID: &sourceID})
+	assertNoArchivedTarget("filter", targets, err)
+	targets, err = env.Engine.GetDeletionTargetsByMessageIDs(env.Ctx, []int64{1, 2})
+	assertNoArchivedTarget("message IDs", targets, err)
+	for _, mode := range []DeletionSearchMode{DeletionSearchFast, DeletionSearchDeep} {
+		targets, err = env.Engine.GetDeletionTargetsBySearch(env.Ctx, search.Parse("Hello"), MessageFilter{}, mode)
+		assertNoArchivedTarget(string(mode), targets, err)
+	}
+	targets, err = env.Engine.GetDeletionTargetsByAggregateSearch(
+		env.Ctx, "Hello", MessageFilter{}, ViewLists, "<dev@example.test>")
+	assertNoArchivedTarget("aggregate search", targets, err)
+}
+
+func TestGetDeletionTargetsByFilterPreservesSource(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+
+	env := newTestEnv(t)
+	sourceID := int64(1)
+
+	targets, err := env.Engine.GetDeletionTargetsByFilter(env.Ctx, MessageFilter{SourceID: &sourceID})
+	require.NoError(err)
+	require.NotEmpty(targets)
+	for _, target := range targets {
+		assert.Equal(sourceID, target.SourceID)
+		assert.Equal("gmail", target.SourceType)
+		assert.Equal("test@gmail.com", target.SourceIdentifier)
+		assert.NotZero(target.MessageID)
+		assert.NotEmpty(target.SourceMessageID)
+	}
+}
+
+func TestGetDeletionTargetsByMessageIDs_ExcludesNonQualifying(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
 	env := newTestEnv(t)
 
 	// Non-Gmail source message.
-	_, err := env.DB.Exec(`INSERT INTO sources (id, source_type, identifier) VALUES (99, 'whatsapp', 'wa@example.com')`)
+	_, err := env.DB.ExecContext(t.Context(), `INSERT INTO sources (id, source_type, identifier) VALUES (99, 'whatsapp', 'wa@example.com')`)
 	require.NoError(err, "insert whatsapp source")
-	_, err = env.DB.Exec(`INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, sent_at) VALUES (901, 1, 99, 'wa-1', 'whatsapp', '2024-01-01')`)
+	_, err = env.DB.ExecContext(t.Context(), `INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, sent_at) VALUES (901, 1, 99, 'wa-1', 'whatsapp', '2024-01-01')`)
 	require.NoError(err, "insert whatsapp message")
 
 	// Remote-deleted and dedup-soft-deleted Gmail messages (source 1 = test@gmail.com).
-	_, err = env.DB.Exec(`INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, sent_at, deleted_from_source_at) VALUES (902, 1, 1, 'gone-1', 'email', '2024-01-02', '2024-06-01')`)
+	_, err = env.DB.ExecContext(t.Context(), `INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, sent_at, deleted_from_source_at) VALUES (902, 1, 1, 'gone-1', 'email', '2024-01-02', '2024-06-01')`)
 	require.NoError(err, "insert source-deleted message")
-	_, err = env.DB.Exec(`INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, sent_at, deleted_at) VALUES (903, 1, 1, 'dedup-1', 'email', '2024-01-03', '2024-06-01')`)
+	_, err = env.DB.ExecContext(t.Context(), `INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, sent_at, deleted_at) VALUES (903, 1, 1, 'dedup-1', 'email', '2024-01-03', '2024-06-01')`)
 	require.NoError(err, "insert dedup-deleted message")
+	_, err = env.DB.ExecContext(t.Context(), `INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, sent_at) VALUES (904, 1, 1, '', 'email', '2024-01-04')`)
+	require.NoError(err, "insert message without provider ID")
+	_, err = env.DB.ExecContext(t.Context(), `INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, sent_at) VALUES (905, 1, 1, 'legacy-empty', '', '2024-01-05')`)
+	require.NoError(err, "insert legacy empty-type message")
+	_, err = env.DB.ExecContext(t.Context(), `INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, sent_at) VALUES (?, 1, 1, 'chat-1', ?, '2024-01-07')`, 907, store.MessageTypeGoogleChat)
+	require.NoError(err, "insert Gmail Chat message")
 
-	ids, err := env.Engine.GetGmailIDsByMessageIDs(env.Ctx, []int64{1, 901, 902, 903})
+	_, err = env.DB.ExecContext(t.Context(), `INSERT INTO sources (id, source_type, identifier) VALUES (98, 'msmail', 'm@example.com'), (97, 'imap', 'i@example.com')`)
+	require.NoError(err, "insert msmail and imap sources")
+	_, err = env.DB.ExecContext(t.Context(), `INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, sent_at) VALUES (908, 1, 98, 'AAMk-1', 'email', '2024-01-08'), (909, 1, 97, 'INBOX|1', 'email', '2024-01-09')`)
+	require.NoError(err, "insert msmail and imap messages")
+
+	targets, err := env.Engine.GetDeletionTargetsByMessageIDs(env.Ctx, []int64{1, 901, 902, 903, 904, 905, 907, 908, 909})
 	require.NoError(err, "resolve mixed ids")
-	assert.ElementsMatch([]string{"msg1"}, ids, "non-Gmail, source-deleted, and dedup-deleted must be dropped")
+	ids, err := deletionTargetSourceMessageIDs(targets, nil)
+	require.NoError(err)
+	assert.ElementsMatch([]string{"msg1", "legacy-empty", "AAMk-1"}, ids, "WhatsApp, IMAP, Gmail Chat, source-deleted, dedup-deleted, and provider-ID-less messages must be dropped")
 }
 
-func TestGetGmailIDsByMessageIDs_LargeSelectionExceedsSingleQueryLimit(t *testing.T) {
+func TestFetchLabelsForMessageListChunksIDLookups(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	// The bounded staging search can return 100,001 summaries, exceeding
+	// SQLite's 32,766-parameter limit for a single label lookup.
+	messages := make([]MessageSummary, MaxDeletionTargetSearchResults)
+	for i := range messages {
+		messages[i].ID = env.AddMessage(dbtest.MessageOpts{Subject: "label lookup"})
+	}
+	firstLabel := env.AddLabel(dbtest.LabelOpts{Name: "first chunk"})
+	lastLabel := env.AddLabel(dbtest.LabelOpts{Name: "last chunk"})
+	env.AddMessageLabel(messages[0].ID, firstLabel)
+	env.AddMessageLabel(messages[len(messages)-1].ID, lastLabel)
+
+	require.NoError(t, fetchLabelsForMessageList(env.Ctx, env.DB, SQLiteQueryDialect{}.Rebind, "", messages))
+	assert.Contains(t, messages[0].Labels, "first chunk")
+	assert.Contains(t, messages[len(messages)-1].Labels, "last chunk")
+}
+
+func TestGetDeletionTargetsByMessageIDs_LargeSelectionExceedsSingleQueryLimit(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -1802,89 +2689,10 @@ func TestGetGmailIDsByMessageIDs_LargeSelectionExceedsSingleQueryLimit(t *testin
 	}
 	ids = append(ids, 5, 1)
 
-	gmailIDs, err := env.Engine.GetGmailIDsByMessageIDs(env.Ctx, ids)
+	targets, err := env.Engine.GetDeletionTargetsByMessageIDs(env.Ctx, ids)
 	require.NoError(err, "large selection must stay under bind-parameter limits")
+	gmailIDs, err := deletionTargetSourceMessageIDs(targets, nil)
+	require.NoError(err)
 	assert.Equal([]string{"msg5", "msg1"}, gmailIDs,
 		"newest-first order restored across chunks; duplicate input deduped")
-}
-
-func TestGetAccountsByGmailIDs(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
-
-	env := newTestEnv(t)
-
-	// Fixture messages all belong to the single Gmail source.
-	accounts, err := env.Engine.GetAccountsByGmailIDs(env.Ctx, []string{"msg1", "msg2"})
-	require.NoError(err, "resolve fixture accounts")
-	assert.Equal([]string{"test@gmail.com"}, accounts)
-
-	// Unknown IDs resolve to no account.
-	accounts, err = env.Engine.GetAccountsByGmailIDs(env.Ctx, []string{"does-not-exist"})
-	require.NoError(err, "unknown id")
-	assert.Empty(accounts)
-
-	// Empty input: no query, no results.
-	accounts, err = env.Engine.GetAccountsByGmailIDs(env.Ctx, nil)
-	require.NoError(err, "empty input")
-	assert.Empty(accounts)
-}
-
-func TestGetAccountsByGmailIDs_MultipleAndNonQualifying(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
-
-	env := newTestEnv(t)
-
-	// Second Gmail source with a live message.
-	_, err := env.DB.Exec(`INSERT INTO sources (id, source_type, identifier) VALUES (98, 'gmail', 'second@gmail.com')`)
-	require.NoError(err, "insert second gmail source")
-	_, err = env.DB.Exec(`INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, sent_at) VALUES (911, 1, 98, 'other-1', 'email', '2024-01-05')`)
-	require.NoError(err, "insert second-account message")
-
-	// Non-Gmail source and a source-deleted Gmail message must not
-	// contribute accounts.
-	_, err = env.DB.Exec(`INSERT INTO sources (id, source_type, identifier) VALUES (99, 'whatsapp', 'wa@example.com')`)
-	require.NoError(err, "insert whatsapp source")
-	_, err = env.DB.Exec(`INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, sent_at) VALUES (912, 1, 99, 'wa-1', 'whatsapp', '2024-01-06')`)
-	require.NoError(err, "insert whatsapp message")
-	_, err = env.DB.Exec(`INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, sent_at, deleted_from_source_at) VALUES (913, 1, 98, 'gone-1', 'email', '2024-01-07', '2024-06-01')`)
-	require.NoError(err, "insert source-deleted message")
-
-	accounts, err := env.Engine.GetAccountsByGmailIDs(env.Ctx, []string{"msg1", "other-1", "wa-1"})
-	require.NoError(err, "resolve mixed accounts")
-	assert.Equal([]string{"second@gmail.com", "test@gmail.com"}, accounts,
-		"both gmail accounts, sorted; whatsapp excluded")
-
-	accounts, err = env.Engine.GetAccountsByGmailIDs(env.Ctx, []string{"gone-1", "wa-1"})
-	require.NoError(err, "resolve non-qualifying")
-	assert.Empty(accounts, "deleted and non-Gmail messages contribute no account")
-}
-
-func TestGetAccountsByGmailIDs_LargeSelectionExceedsSingleQueryLimit(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
-
-	env := newTestEnv(t)
-
-	_, err := env.DB.Exec(`INSERT INTO sources (id, source_type, identifier) VALUES (98, 'gmail', 'second@gmail.com')`)
-	require.NoError(err, "insert second gmail source")
-	_, err = env.DB.Exec(`INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, sent_at) VALUES (911, 1, 98, 'other-1', 'email', '2024-01-05')`)
-	require.NoError(err, "insert second-account message")
-
-	// 33k IDs exceed SQLITE_MAX_VARIABLE_NUMBER (32766) as a single IN
-	// list, so an unchunked lookup fails with "too many SQL variables".
-	// The two real IDs sit in the first and last chunk to exercise the
-	// cross-chunk account union.
-	ids := make([]string, 0, 33000)
-	ids = append(ids, "msg1")
-	for len(ids) < 32999 {
-		ids = append(ids, fmt.Sprintf("missing-%d", len(ids)))
-	}
-	ids = append(ids, "other-1")
-
-	accounts, err := env.Engine.GetAccountsByGmailIDs(env.Ctx, ids)
-	require.NoError(err, "large selection must stay under bind-parameter limits")
-	assert.Equal([]string{"second@gmail.com", "test@gmail.com"}, accounts,
-		"accounts from different chunks must be unioned and sorted")
 }

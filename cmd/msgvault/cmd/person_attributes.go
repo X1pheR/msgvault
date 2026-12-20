@@ -1,7 +1,8 @@
 package cmd
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"strconv"
@@ -10,7 +11,9 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"go.kenn.io/msgvault/internal/contactcadence"
 	"go.kenn.io/msgvault/internal/daemonclient"
+	"go.kenn.io/msgvault/internal/store"
 	apiclient "go.kenn.io/msgvault/pkg/client"
 	"go.kenn.io/msgvault/pkg/client/generated"
 )
@@ -19,6 +22,7 @@ var (
 	personAttributesJSONOutput   bool
 	personAttributesHistory      bool
 	personAttributesSlug         string
+	personAttributeList          string
 	personAttributeValue         string
 	personAttributeValueJSON     string
 	personAttributeOrdinal       int64
@@ -46,7 +50,7 @@ var personAttributesListCmd = &cobra.Command{
 	Short: "List a person's attribute definitions and values",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		personID, err := positivePersonCLIArg(cmd, args[0], "person")
+		personID, err := positivePersonCLIArg(cmd, args[0], personValue)
 		if err != nil {
 			return err
 		}
@@ -64,7 +68,7 @@ var personAttributesListCmd = &cobra.Command{
 			return errors.New("person attributes response was empty")
 		}
 		if personAttributesJSONOutput {
-			return json.NewEncoder(cmd.OutOrStdout()).Encode(resp.JSON200)
+			return json.MarshalEncode(jsontext.NewEncoder(cmd.OutOrStdout()), resp.JSON200, json.Deterministic(true))
 		}
 		w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
 		_, _ = fmt.Fprintln(w, "SLUG\tORDINAL\tVALUE\tSOURCE\tACTIVE FROM\tACTIVE UNTIL\tMODE")
@@ -97,7 +101,7 @@ var personAttributesSetCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		personAttributeOrdinalSet = cmd.Flags().Changed("ordinal")
 		personAttributeConfidenceSet = cmd.Flags().Changed("confidence")
-		personID, err := positivePersonCLIArg(cmd, args[0], "person")
+		personID, err := positivePersonCLIArg(cmd, args[0], personValue)
 		if err != nil {
 			return err
 		}
@@ -107,11 +111,20 @@ var personAttributesSetCmd = &cobra.Command{
 		}
 		hasScalar := cmd.Flags().Changed("value")
 		hasJSON := cmd.Flags().Changed("value-json")
+		hasList := cmd.Flags().Changed("list")
+		var listDays int64
+		if hasList {
+			var valid bool
+			listDays, valid = contactcadence.DaysForList(personAttributeList)
+			if !valid || hasScalar || hasJSON {
+				return usageErr(cmd, errors.New("--list requires A/B/C/D and no --value or --value-json"))
+			}
+		}
 		expectedValueIDSet := cmd.Flags().Changed("expected-value-id")
 		switch {
 		case hasScalar && hasJSON:
 			return usageErr(cmd, errors.New("--value and --value-json are mutually exclusive"))
-		case !hasScalar && !hasJSON:
+		case !hasScalar && !hasJSON && !hasList:
 			return usageErr(cmd, errors.New("--value or --value-json is required"))
 		}
 		if expectedValueIDSet && personAttributeExpectedID < 1 {
@@ -125,14 +138,24 @@ var personAttributesSetCmd = &cobra.Command{
 		defer func() { _ = client.Close() }()
 
 		body := generated.SetPersonAttributeBody{}
-		if hasJSON {
+		if hasList {
+			// The Directory reads the contact interval by its universal ID, so
+			// --list follows that identity rather than the archive-local slug.
+			definition, defErr := cliPersonAttributeDefinition(cmd, client, personID, slug)
+			if defErr != nil {
+				return defErr
+			}
+			if definition.UniversalID != store.AttributeUniversalIDContactFrequency {
+				return usageErr(cmd, fmt.Errorf("--list sets the contact interval attribute; %q is a different attribute", slug))
+			}
+			body.Value = generated.AttributeValue{Type: "integer", Integer: &listDays}
+		} else if hasJSON {
 			document, readErr := readCLIDocument(cmd, personAttributeValueJSON)
 			if readErr != nil {
 				return readErr
 			}
-			decoder := json.NewDecoder(strings.NewReader(string(document)))
-			decoder.DisallowUnknownFields()
-			if err := decoder.Decode(&body.Value); err != nil {
+			decoder := jsontext.NewDecoder(strings.NewReader(string(document)), json.RejectUnknownMembers(true))
+			if err := json.UnmarshalDecode(decoder, &body.Value); err != nil {
 				return usageErr(cmd, fmt.Errorf("invalid --value-json document: %w", err))
 			}
 		} else {
@@ -200,7 +223,7 @@ var personAttributesClearCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		personAttributeOrdinalSet = cmd.Flags().Changed("ordinal")
 		expectedValueIDSet := cmd.Flags().Changed("expected-value-id")
-		personID, err := positivePersonCLIArg(cmd, args[0], "person")
+		personID, err := positivePersonCLIArg(cmd, args[0], personValue)
 		if err != nil {
 			return err
 		}
@@ -366,7 +389,7 @@ func writeCLIPersonAttributeWrite(
 		return errors.New("person attribute response was empty")
 	}
 	if personAttributesJSONOutput {
-		return json.NewEncoder(cmd.OutOrStdout()).Encode(write)
+		return json.MarshalEncode(jsontext.NewEncoder(cmd.OutOrStdout()), write, json.Deterministic(true))
 	}
 	prefix := ""
 	if write.DryRun {
@@ -402,6 +425,7 @@ func init() {
 		"history", false, "Include superseded values")
 	personAttributesListCmd.Flags().StringVar(&personAttributesSlug,
 		"slug", "", "Restrict the listing to one definition slug")
+	personAttributesSetCmd.Flags().StringVar(&personAttributeList, "list", "", "Sivers-style contact_frequency preset: A, B, C, or D")
 	personAttributesSetCmd.Flags().StringVar(&personAttributeValue,
 		"value", "", "Scalar value coerced to the definition's storage type")
 	personAttributesSetCmd.Flags().StringVar(&personAttributeValueJSON,
@@ -424,5 +448,5 @@ func init() {
 		command.Flags().BoolVar(&personAttributeDryRun, "dry-run", false,
 			"Validate and preview without writing")
 	}
-	personAttributesSetCmd.MarkFlagsMutuallyExclusive("value", "value-json")
+	personAttributesSetCmd.MarkFlagsMutuallyExclusive("value", "value-json", "list")
 }

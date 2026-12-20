@@ -1,11 +1,12 @@
 package cmd
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
-	"go.kenn.io/msgvault/internal/store"
 )
 
 // newDiscordLocalHistoryCmd opens only local read-only archive state.
@@ -15,16 +16,20 @@ func newDiscordLocalHistoryCmd() *cobra.Command {
 		Short: "Read locally observed Discord message versions",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			st, err := store.OpenReadOnly(cfg.DatabaseDSN())
+			state := invocationFromContext(cmd.Context())
+			if isAgentMode(state) {
+				return errors.New("local observation history requires owner access")
+			}
+			st, cleanup, err := openReadOnlyStoreForInvocation(cmd.Context(), state)
 			if err != nil {
 				return fmt.Errorf("open local archive: %w", err)
 			}
-			defer func() { _ = st.Close() }()
+			defer cleanup()
 			versions, err := st.DiscordLocalVersionsByIdentifier(args[0], args[1])
 			if err != nil {
 				return err
 			}
-			return json.NewEncoder(cmd.OutOrStdout()).Encode(versions)
+			return json.MarshalEncode(jsontext.NewEncoder(cmd.OutOrStdout()), versions)
 		},
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 )
 
 func TestPersonTimelineReusesBaseSemanticSnapshotBeforeIdentityNarrowing(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	srv := newReviewSemanticServerWithHits(t, []vector.Hit{
@@ -27,10 +29,10 @@ func TestPersonTimelineReusesBaseSemanticSnapshotBeforeIdentityNarrowing(t *test
 		{MessageID: 2, Score: .8, Rank: 2},
 	})
 
-	snapshot := mintIdentitySnapshot(t, srv, "/api/v1/people/search", `{
+	snapshot := mintIdentitySnapshot(t, srv, "/api/v1/participants/search", `{
 		"predicate":{"query":"alpha","search_mode":"semantic"},"limit":25
 	}`)
-	timeline := postExploreJSON(t, srv, "/api/v1/people/1/timeline", `{
+	timeline := postExploreJSON(t, srv, "/api/v1/participants/1/timeline", `{
 		"query":"alpha","search_mode":"semantic","candidate_snapshot_id":"`+snapshot+`","limit":25
 	}`)
 
@@ -49,12 +51,13 @@ func TestPersonTimelineReusesBaseSemanticSnapshotBeforeIdentityNarrowing(t *test
 }
 
 func TestIdentityRelatedFilesReuseBaseSemanticSnapshotBeforeIdentityNarrowing(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name       string
 		searchPath string
 		filesPath  string
 	}{
-		{name: "person", searchPath: "/api/v1/people/search", filesPath: "/api/v1/people/1/files/search"},
+		{name: "person", searchPath: "/api/v1/participants/search", filesPath: "/api/v1/participants/1/files/search"},
 		{name: "domain", searchPath: "/api/v1/domains/search", filesPath: "/api/v1/domains/example.com/files/search"},
 	}
 	for _, test := range tests {
@@ -96,11 +99,12 @@ func TestIdentityRelatedFilesReuseBaseSemanticSnapshotBeforeIdentityNarrowing(t 
 }
 
 func TestIdentityScopeIntersectsSemanticCandidatesWithoutExpansion(t *testing.T) {
+	t.Parallel()
 	srv := newIdentityScopeSemanticServer(t)
 	for _, test := range []struct {
 		name, searchPath, timelinePath, filesPath string
 	}{
-		{name: "person", searchPath: "/api/v1/people/search", timelinePath: "/api/v1/people/1/timeline", filesPath: "/api/v1/people/1/files/search"},
+		{name: "person", searchPath: "/api/v1/participants/search", timelinePath: "/api/v1/participants/1/timeline", filesPath: "/api/v1/participants/1/files/search"},
 		{name: "domain", searchPath: "/api/v1/domains/search", timelinePath: "/api/v1/domains/example.com/timeline", filesPath: "/api/v1/domains/example.com/files/search"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -136,6 +140,7 @@ func TestIdentityScopeIntersectsSemanticCandidatesWithoutExpansion(t *testing.T)
 }
 
 func TestIdentitySemanticSnapshotRejectsWrongPredicateAndExpiry(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC)
 	srv := newReviewSemanticServerWithHits(t, []vector.Hit{{MessageID: 1, Score: .9, Rank: 1}})
 	baseStore, ok := srv.store.(*mockStore)
@@ -144,7 +149,7 @@ func TestIdentitySemanticSnapshotRejectsWrongPredicateAndExpiry(t *testing.T) {
 		11: {ID: 11, MessageID: 1, ConversationID: 101, Filename: "older.txt"},
 	}}
 	srv.exploreState = newExploreServerState(func() time.Time { return now })
-	snapshot := mintIdentitySnapshot(t, srv, "/api/v1/people/search", `{
+	snapshot := mintIdentitySnapshot(t, srv, "/api/v1/participants/search", `{
 		"predicate":{"query":"alpha","search_mode":"semantic"},"limit":25
 	}`)
 
@@ -153,10 +158,10 @@ func TestIdentitySemanticSnapshotRejectsWrongPredicateAndExpiry(t *testing.T) {
 		path string
 		body string
 	}{
-		{name: "timeline wrong query", path: "/api/v1/people/1/timeline", body: `{"query":"beta","search_mode":"semantic","candidate_snapshot_id":"` + snapshot + `"}`},
-		{name: "timeline wrong mode", path: "/api/v1/people/1/timeline", body: `{"query":"alpha","search_mode":"hybrid","candidate_snapshot_id":"` + snapshot + `"}`},
-		{name: "files wrong query", path: "/api/v1/people/1/files/search", body: `{"predicate":{"query":"beta","search_mode":"semantic","candidate_snapshot_id":"` + snapshot + `"},"sort":{"field":"occurred_at","direction":"desc"}}`},
-		{name: "files wrong mode", path: "/api/v1/people/1/files/search", body: `{"predicate":{"query":"alpha","search_mode":"hybrid","candidate_snapshot_id":"` + snapshot + `"},"sort":{"field":"occurred_at","direction":"desc"}}`},
+		{name: "timeline wrong query", path: "/api/v1/participants/1/timeline", body: `{"query":"beta","search_mode":"semantic","candidate_snapshot_id":"` + snapshot + `"}`},
+		{name: "timeline wrong mode", path: "/api/v1/participants/1/timeline", body: `{"query":"alpha","search_mode":"hybrid","candidate_snapshot_id":"` + snapshot + `"}`},
+		{name: "files wrong query", path: "/api/v1/participants/1/files/search", body: `{"predicate":{"query":"beta","search_mode":"semantic","candidate_snapshot_id":"` + snapshot + `"},"sort":{"field":"occurred_at","direction":"desc"}}`},
+		{name: "files wrong mode", path: "/api/v1/participants/1/files/search", body: `{"predicate":{"query":"alpha","search_mode":"hybrid","candidate_snapshot_id":"` + snapshot + `"},"sort":{"field":"occurred_at","direction":"desc"}}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			response := postExploreJSON(t, srv, test.path, test.body)
@@ -165,11 +170,11 @@ func TestIdentitySemanticSnapshotRejectsWrongPredicateAndExpiry(t *testing.T) {
 	}
 
 	now = now.Add(exploreCandidateSnapshotTTL + time.Second)
-	expired := postExploreJSON(t, srv, "/api/v1/people/1/timeline", `{
+	expired := postExploreJSON(t, srv, "/api/v1/participants/1/timeline", `{
 		"query":"alpha","search_mode":"semantic","candidate_snapshot_id":"`+snapshot+`"
 	}`)
 	assertExploreError(t, expired, http.StatusConflict, "candidate_snapshot_expired")
-	expiredFiles := postExploreJSON(t, srv, "/api/v1/people/1/files/search", `{
+	expiredFiles := postExploreJSON(t, srv, "/api/v1/participants/1/files/search", `{
 		"predicate":{"query":"alpha","search_mode":"semantic","candidate_snapshot_id":"`+snapshot+`"},
 		"sort":{"field":"occurred_at","direction":"desc"}
 	}`)
@@ -177,6 +182,7 @@ func TestIdentitySemanticSnapshotRejectsWrongPredicateAndExpiry(t *testing.T) {
 }
 
 func TestIdentityScopeIntersectsBasePredicateAndRejectsCrossIdentityCursor(t *testing.T) {
+	t.Parallel()
 	requirements := require.New(t)
 	srv := newReviewSemanticServerWithHits(t, []vector.Hit{
 		{MessageID: 1, Score: .9, Rank: 1},
@@ -192,7 +198,7 @@ func TestIdentityScopeIntersectsBasePredicateAndRejectsCrossIdentityCursor(t *te
 	// the endpoint's identity scope: person 1's timeline restricted to entries
 	// also involving participant 2 — in this fixture only message 3 — instead
 	// of an identity_scope_conflict error.
-	intersection := postExploreJSON(t, srv, "/api/v1/people/1/timeline", `{
+	intersection := postExploreJSON(t, srv, "/api/v1/participants/1/timeline", `{
 		"filters":[{"dimension":"participant","values":["2"]}]
 	}`)
 	requirements.Equal(http.StatusOK, intersection.Code, intersection.Body.String())
@@ -202,22 +208,22 @@ func TestIdentityScopeIntersectsBasePredicateAndRejectsCrossIdentityCursor(t *te
 	requirements.NotNil(intersectionBody.Rows[0].AnchorMessageID)
 	requirements.Equal(int64(3), *intersectionBody.Rows[0].AnchorMessageID)
 
-	snapshot := mintIdentitySnapshot(t, srv, "/api/v1/people/search", `{
+	snapshot := mintIdentitySnapshot(t, srv, "/api/v1/participants/search", `{
 		"predicate":{"query":"alpha","search_mode":"semantic"},"limit":25
 	}`)
-	first := postExploreJSON(t, srv, "/api/v1/people/1/timeline", `{
+	first := postExploreJSON(t, srv, "/api/v1/participants/1/timeline", `{
 		"query":"alpha","search_mode":"semantic","candidate_snapshot_id":"`+snapshot+`","limit":1
 	}`)
 	requirements.Equal(http.StatusOK, first.Code, first.Body.String())
 	var page ExploreHTTPResponse
 	requirements.NoError(json.Unmarshal(first.Body.Bytes(), &page))
 	requirements.NotEmpty(page.NextCursor)
-	crossIdentity := postExploreJSON(t, srv, "/api/v1/people/2/timeline", `{
+	crossIdentity := postExploreJSON(t, srv, "/api/v1/participants/2/timeline", `{
 		"query":"alpha","search_mode":"semantic","candidate_snapshot_id":"`+snapshot+`","cursor":"`+page.NextCursor+`","limit":1
 	}`)
 	assertExploreError(t, crossIdentity, http.StatusBadRequest, "invalid_cursor")
 
-	firstFiles := postExploreJSON(t, srv, "/api/v1/people/1/files/search", `{
+	firstFiles := postExploreJSON(t, srv, "/api/v1/participants/1/files/search", `{
 		"predicate":{"query":"alpha","search_mode":"semantic","candidate_snapshot_id":"`+snapshot+`"},
 		"sort":{"field":"occurred_at","direction":"desc"},"limit":1
 	}`)
@@ -225,7 +231,7 @@ func TestIdentityScopeIntersectsBasePredicateAndRejectsCrossIdentityCursor(t *te
 	var filePage FileSearchHTTPResponse
 	requirements.NoError(json.Unmarshal(firstFiles.Body.Bytes(), &filePage))
 	requirements.NotEmpty(filePage.NextCursor)
-	crossIdentityFiles := postExploreJSON(t, srv, "/api/v1/people/2/files/search", `{
+	crossIdentityFiles := postExploreJSON(t, srv, "/api/v1/participants/2/files/search", `{
 		"predicate":{"query":"alpha","search_mode":"semantic","candidate_snapshot_id":"`+snapshot+`"},
 		"sort":{"field":"occurred_at","direction":"desc"},"cursor":"`+filePage.NextCursor+`","limit":1
 	}`)
@@ -235,10 +241,11 @@ func TestIdentityScopeIntersectsBasePredicateAndRejectsCrossIdentityCursor(t *te
 // A multi-value base participant filter AND-composes with the identity scope:
 // (1∨2) ∧ scope(1) leaves only person 1's own message in scope.
 func TestIdentityScopeIntersectsCompatibleMultiValueBaseFilter(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	srv := newIdentityScopeSemanticServer(t)
-	timeline := postExploreJSON(t, srv, "/api/v1/people/1/timeline", `{
+	timeline := postExploreJSON(t, srv, "/api/v1/participants/1/timeline", `{
 		"filters":[{"dimension":"participant","values":["1","2"]}]
 	}`)
 	requirements.Equal(http.StatusOK, timeline.Code, timeline.Body.String())
@@ -305,7 +312,7 @@ func newIdentityScopeDuckDBFixture(t *testing.T) *query.DuckDBEngine {
 		dir, file, columns, values string
 		empty                      bool
 	}{
-		{dir: "messages/year=2026", file: "messages.parquet", columns: "id, source_id, source_message_id, conversation_id, subject, snippet, sent_at, size_estimate, has_attachments, attachment_count, deleted_from_source_at, sender_id, message_type, is_from_me, year, month", values: `(1::BIGINT, 1::BIGINT, 'm1', 101::BIGINT, 'Alice', 'alpha', TIMESTAMP '2026-07-18 10:00:00', 100::BIGINT, true, 1::INTEGER, NULL::TIMESTAMP, NULL::BIGINT, 'email', false, 2026, 7), (2::BIGINT, 1::BIGINT, 'm2', 102::BIGINT, 'Bob', 'alpha', TIMESTAMP '2026-07-18 11:00:00', 200::BIGINT, true, 1::INTEGER, NULL::TIMESTAMP, NULL::BIGINT, 'email', false, 2026, 7)`},
+		{dir: "messages/year=2026", file: "messages.parquet", columns: "id, source_id, source_message_id, conversation_id, subject, snippet, sent_at, size_estimate, has_attachments, attachment_count, deleted_from_source_at, sender_id, owner_participant_id, message_type, is_from_me, year, month", values: `(1::BIGINT, 1::BIGINT, 'm1', 101::BIGINT, 'Alice', 'alpha', TIMESTAMP '2026-07-18 10:00:00', 100::BIGINT, true, 1::INTEGER, NULL::TIMESTAMP, NULL::BIGINT, NULL::BIGINT, 'email', false, 2026, 7), (2::BIGINT, 1::BIGINT, 'm2', 102::BIGINT, 'Bob', 'alpha', TIMESTAMP '2026-07-18 11:00:00', 200::BIGINT, true, 1::INTEGER, NULL::TIMESTAMP, NULL::BIGINT, NULL::BIGINT, 'email', false, 2026, 7)`},
 		{dir: "sources", file: "sources.parquet", columns: "id, account_email, source_type", values: `(1::BIGINT, 'archive@example.net', 'gmail')`},
 		{dir: "participants", file: "participants.parquet", columns: "id, email_address, domain, display_name, phone_number", values: `(1::BIGINT, 'alice@example.com', 'example.com', 'Alice', ''), (2::BIGINT, 'bob@other.example', 'other.example', 'Bob', '')`},
 		{dir: "participant_identifiers", file: "participant_identifiers.parquet", columns: "participant_id, identifier_type, identifier_value, display_value, is_primary", values: `(1::BIGINT, 'email', 'alice@example.com', 'alice@example.com', true), (2::BIGINT, 'email', 'bob@other.example', 'bob@other.example', true)`},
@@ -326,10 +333,14 @@ func newIdentityScopeDuckDBFixture(t *testing.T) *query.DuckDBEngine {
 			where = " WHERE false"
 		}
 		path := filepath.ToSlash(filepath.Join(dir, table.file))
-		_, err := db.Exec(fmt.Sprintf("COPY (SELECT * FROM (VALUES %s) AS t(%s)%s) TO '%s' (FORMAT PARQUET)", table.values, table.columns, where, path))
+		projection := identityFixtureProjection(table.dir)
+		if strings.HasPrefix(table.dir, "messages/") {
+			projection += ", false AS archive_only"
+		}
+		_, err := db.ExecContext(t.Context(), fmt.Sprintf("COPY (SELECT %s FROM (VALUES %s) AS t(%s)%s) TO '%s' (FORMAT PARQUET)", projection, table.values, table.columns, where, path))
 		require.NoError(t, err, "write %s", table.dir)
 	}
-	ensureIdentityCacheFixtureDatasets(t, db, analyticsDir)
+	ensureIdentityCacheFixtureDatasets(t, db, analyticsDir, identityCacheFixtureOptions{})
 	fingerprint, err := query.CacheDatasetFingerprint(analyticsDir)
 	require.NoError(t, err)
 	state, err := json.Marshal(query.CacheSyncState{
@@ -338,7 +349,7 @@ func newIdentityScopeDuckDBFixture(t *testing.T) *query.DuckDBEngine {
 	})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(query.CacheStatePath(analyticsDir), state, 0o600))
-	engine, err := query.NewDuckDBEngine(analyticsDir, "", nil)
+	engine, err := query.NewDuckDBEngine(t.Context(), analyticsDir, "", nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, engine.Close()) })
 	return engine

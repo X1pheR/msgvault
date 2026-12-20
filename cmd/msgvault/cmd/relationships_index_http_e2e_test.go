@@ -19,6 +19,7 @@ import (
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/testutil"
 )
 
 type relationshipIndexHTTPFixture struct {
@@ -41,10 +42,7 @@ func newRelationshipIndexHTTPFixture(t *testing.T) relationshipIndexHTTPFixture 
 
 	root := t.TempDir()
 	dbPath := filepath.Join(root, "msgvault.db")
-	st, err := store.OpenForTest(dbPath)
-	requirementsForTest.NoError(err)
-	t.Cleanup(func() { require.NoError(t, st.Close()) })
-	requirementsForTest.NoError(st.InitSchema())
+	st := testutil.NewSQLiteTestStoreAt(t, dbPath)
 
 	source, err := st.GetOrCreateSource("gmail", "owner@example.test")
 	requirementsForTest.NoError(err)
@@ -56,7 +54,7 @@ func newRelationshipIndexHTTPFixture(t *testing.T) relationshipIndexHTTPFixture 
 	requirementsForTest.NoError(err)
 	requirementsForTest.NoError(st.AddAccountIdentity(source.ID, "owner@example.test", "test"))
 
-	conversationID, err := st.EnsureConversation(source.ID, "thread-index-http", "Index HTTP")
+	conversationID, err := st.EnsureConversation(t.Context(), source.ID, "thread-index-http", "Index HTTP")
 	requirementsForTest.NoError(err)
 	requirementsForTest.NoError(st.EnsureConversationParticipant(conversationID, ownerID, "member"))
 	requirementsForTest.NoError(st.EnsureConversationParticipant(conversationID, personID, "member"))
@@ -99,7 +97,7 @@ func newRelationshipIndexHTTPFixture(t *testing.T) relationshipIndexHTTPFixture 
 	requirementsForTest.NoError(err)
 
 	analyticsDir := filepath.Join(root, "analytics")
-	result, err := buildCache(dbPath, analyticsDir, true)
+	result, err := buildCache(t.Context(), dbPath, analyticsDir, true)
 	requirementsForTest.NoError(err)
 	requirementsForTest.False(result.Skipped)
 
@@ -120,6 +118,7 @@ func insertRelationshipIndexMessage(t *testing.T, st *store.Store, message store
 func (f relationshipIndexHTTPFixture) newServer(t *testing.T, disableLegacyViews bool) *api.Server {
 	t.Helper()
 	engine, err := query.NewDuckDBEngine(
+		t.Context(),
 		f.analyticsDir,
 		f.dbPath,
 		f.store.DB(),
@@ -136,6 +135,8 @@ func (f relationshipIndexHTTPFixture) newServer(t *testing.T, disableLegacyViews
 		Data:    config.DataConfig{DataDir: filepath.Dir(f.dbPath)},
 		Server:  config.ServerConfig{APIPort: 8080},
 	}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 	server := api.NewServerWithOptions(api.ServerOptions{
 		Config: cfg,
 		Store: &storeAPIAdapter{
@@ -160,7 +161,7 @@ func relationshipIndexHTTPJSON(t *testing.T, handler http.Handler, method, path 
 		require.NoError(t, err)
 		content = bytes.NewReader(data)
 	}
-	request := httptest.NewRequest(method, path, content)
+	request := httptest.NewRequestWithContext(t.Context(), method, path, content)
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
@@ -200,9 +201,9 @@ func TestRelationshipIndexUnfilteredRoutesNeedNoAnalyticalViews(t *testing.T) {
 	assertionsForTest.Equal(int64(1), relationships.Rows[0].Signals.SentCount)
 	assertionsForTest.Equal(int64(0), relationships.Rows[0].Signals.MeetingCount)
 
-	people := decodeRelationshipIndexHTTP[api.PersonSearchHTTPResponse](
+	people := decodeRelationshipIndexHTTP[api.ParticipantSearchHTTPResponse](
 		t,
-		relationshipIndexHTTPJSON(t, handler, http.MethodPost, "/api/v1/people/search", map[string]any{
+		relationshipIndexHTTPJSON(t, handler, http.MethodPost, "/api/v1/participants/search", map[string]any{
 			"predicate":      map[string]any{},
 			"identity_query": "alex",
 			"sort":           map[string]string{"field": "activity_count", "direction": "desc"},
@@ -236,7 +237,7 @@ func TestRelationshipIndexUnfilteredRoutesNeedNoAnalyticalViews(t *testing.T) {
 	personDetail := decodeRelationshipIndexHTTP[query.PersonSummary](
 		t,
 		relationshipIndexHTTPJSON(t, handler, http.MethodGet,
-			"/api/v1/people/"+strconv.FormatInt(fixture.personID, 10), nil),
+			"/api/v1/participants/"+strconv.FormatInt(fixture.personID, 10), nil),
 	)
 	assertionsForTest.Equal(fixture.personID, personDetail.ID)
 	assertionsForTest.Equal(int64(2), personDetail.ActivityCount)
@@ -280,9 +281,9 @@ func TestRelationshipIndexFilteredRoutesServeThroughExploreEngine(t *testing.T) 
 		"query":       "needle",
 		"search_mode": "full_text",
 	}
-	filteredPeople := decodeRelationshipIndexHTTP[api.PersonSearchHTTPResponse](
+	filteredPeople := decodeRelationshipIndexHTTP[api.ParticipantSearchHTTPResponse](
 		t,
-		relationshipIndexHTTPJSON(t, handler, http.MethodPost, "/api/v1/people/search", map[string]any{
+		relationshipIndexHTTPJSON(t, handler, http.MethodPost, "/api/v1/participants/search", map[string]any{
 			"predicate":      filteredPredicate,
 			"identity_query": "alex",
 			"sort":           map[string]string{"field": "activity_count", "direction": "desc"},
@@ -340,15 +341,15 @@ func TestRelationshipIndexLeavesLegacyRoutesOutsideMigrationBoundary(t *testing.
 		path   string
 		body   map[string]any
 	}{
-		{name: "filtered people search", method: http.MethodPost, path: "/api/v1/people/search", body: map[string]any{"predicate": filteredPredicate, "identity_query": "alex"}},
+		{name: "filtered people search", method: http.MethodPost, path: "/api/v1/participants/search", body: map[string]any{"predicate": filteredPredicate, "identity_query": "alex"}},
 		{name: "filtered domain search", method: http.MethodPost, path: "/api/v1/domains/search", body: map[string]any{"predicate": filteredPredicate, "identity_query": "people.test"}},
 		{name: "filtered relationships", method: http.MethodPost, path: "/api/v1/relationships", body: map[string]any{"filters": filteredPredicate["filters"], "show_all": true}},
-		{name: "person summary", method: http.MethodPost, path: "/api/v1/people/" + personID + "/summary", body: map[string]any{}},
+		{name: "person summary", method: http.MethodPost, path: "/api/v1/participants/" + personID + "/summary", body: map[string]any{}},
 		{name: "domain detail", method: http.MethodGet, path: "/api/v1/domains/people.test"},
 		{name: "domain summary", method: http.MethodPost, path: "/api/v1/domains/people.test/summary", body: map[string]any{}},
-		{name: "person timeline", method: http.MethodPost, path: "/api/v1/people/" + personID + "/timeline", body: map[string]any{}},
+		{name: "person timeline", method: http.MethodPost, path: "/api/v1/participants/" + personID + "/timeline", body: map[string]any{}},
 		{name: "domain timeline", method: http.MethodPost, path: "/api/v1/domains/people.test/timeline", body: map[string]any{}},
-		{name: "person files", method: http.MethodPost, path: "/api/v1/people/" + personID + "/files/search", body: map[string]any{"predicate": map[string]any{}}},
+		{name: "person files", method: http.MethodPost, path: "/api/v1/participants/" + personID + "/files/search", body: map[string]any{"predicate": map[string]any{}}},
 		{name: "domain files", method: http.MethodPost, path: "/api/v1/domains/people.test/files/search", body: map[string]any{"predicate": map[string]any{}}},
 		{name: "global files", method: http.MethodPost, path: "/api/v1/files/search", body: map[string]any{"predicate": map[string]any{}}},
 	}

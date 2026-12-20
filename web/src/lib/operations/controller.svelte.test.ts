@@ -1,0 +1,714 @@
+import { requestOf } from '../directory/entity-fixtures.test-support';
+import { describe, expect, it, vi } from 'vitest';
+
+import { createAPIClient } from '../api/client';
+import type { SyncResult } from '../api/generated/models';
+import { KIND_LANES, RELATED_STATUS, visualStatus } from '../../test/operations';
+import { OperationsController } from './controller.svelte';
+import type {
+  OperationAction,
+  OperationKind,
+  OperationLane,
+  OperationRunDetail,
+  OperationRunsResponse,
+  OperationRunSummary,
+  OperationStatusResponse,
+  OperationsURLState,
+} from './models';
+
+const RUN_ONE = `op2.${'a'.repeat(32)}.syntheticRunOne`;
+const RUN_TWO = `op2.${'b'.repeat(32)}.syntheticRunTwo`;
+
+function operationState(overrides: Partial<OperationsURLState> = {}): OperationsURLState {
+  return {
+    operationLane: '',
+    operationKind: '',
+    operationState: '',
+    operationStartedFrom: '',
+    operationStartedBefore: '',
+    operationRunID: null,
+    operationStatus: '',
+    ...overrides
+  };
+}
+
+function run(
+  id: string,
+  kind: OperationKind = 'source_sync',
+  lane: OperationLane = 'messages',
+  state: OperationRunSummary['state'] = 'succeeded'
+): OperationRunSummary {
+  return {
+    id,
+    kind,
+    lane,
+    trigger: 'manual',
+    state,
+    started_at: '2026-08-30T10:00:00Z',
+    ...(state === 'queued' || state === 'running' ? {} : { finished_at: '2026-08-30T10:01:00Z' }),
+    counters: [{ name: 'processed', unit: 'messages', value: 3 }]
+  };
+}
+
+function detail(
+  id: string,
+  actions: OperationAction[] = []
+): OperationRunDetail {
+  return {
+    ...run(id),
+    related_status: 'listSourceStatus',
+    supported_actions: actions
+  };
+}
+
+function statusResponse(overrides: Partial<Record<OperationKind, {
+  configured?: boolean;
+  history_availability?: 'available' | 'unavailable';
+  supported_actions?: OperationAction[];
+}>> = {}): OperationStatusResponse {
+  return {
+    lanes: KIND_LANES.map(([kind, lane]) => ({
+      kind,
+      lane,
+      configured: overrides[kind]?.configured ?? true,
+      history_availability: overrides[kind]?.history_availability ?? 'available',
+      supported_actions: overrides[kind]?.supported_actions ?? [],
+      latest: run(`${RUN_ONE}-${kind}`, kind, lane),
+      latest_successful: run(`${RUN_TWO}-${kind}`, kind, lane),
+      related_status: RELATED_STATUS[kind],
+      ...(overrides[kind]?.history_availability === 'unavailable'
+        ? { unavailable_code: 'synthetic_unavailable' }
+        : {})
+    }))
+  };
+}
+
+function runsResponse(
+  runs: OperationRunSummary[],
+  overrides: Partial<Pick<OperationRunsResponse, 'membership_revision' | 'next_cursor' | 'unavailable_kinds'>> = {}
+): OperationRunsResponse {
+  return {
+    runs,
+    membership_revision: overrides.membership_revision ?? 7,
+    unavailable_kinds: overrides.unavailable_kinds ?? [],
+    ...(overrides.next_cursor ? { next_cursor: overrides.next_cursor } : {})
+  };
+}
+
+function syncResult(): SyncResult {
+  return { books: 1, created: 1, updated: 0, removed: 0 };
+}
+
+function deferredResponse() {
+  let resolve!: (response: Response) => void;
+  const promise = new Promise<Response>((settle) => { resolve = settle; });
+  return { promise, resolve };
+}
+
+describe('OperationsController', () => {
+  it('loads status and filtered page one into one readonly initial snapshot', async () => {
+    const status = deferredResponse();
+    const history = deferredResponse();
+    const requests: Request[] = [];
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = requestOf(input);
+      requests.push(request);
+      return new URL(request.url).pathname.endsWith('/status') ? status.promise : history.promise;
+    });
+    const controller = new OperationsController(createAPIClient(fetchFn));
+    const state = operationState({
+      operationLane: 'visual_attachments',
+      operationKind: 'visual_embedding',
+      operationState: 'partial',
+      operationStartedFrom: '2026-08-01T00:00:00Z',
+      operationStartedBefore: '2026-09-01T00:00:00Z'
+    });
+
+    const loading = controller.applyURLState(state);
+    expect(controller.snapshot.initialLoading).toBe(true);
+    expect((controller.snapshot as { statusReadable?: boolean }).statusReadable).toBe(false);
+    expect((controller.snapshot as { historyReadable?: boolean }).historyReadable).toBe(false);
+    expect(controller.snapshot.rows).toEqual([]);
+    status.resolve(Response.json(statusResponse()));
+    history.resolve(Response.json(runsResponse([run(RUN_ONE, 'visual_embedding', 'visual_attachments', 'partial')])));
+    await loading;
+
+    const historyRequest = requests.find((request) => new URL(request.url).pathname.endsWith('/runs'))!;
+    expect(Object.fromEntries(new URL(historyRequest.url).searchParams)).toEqual({
+      lane: 'visual_attachments',
+      kind: 'visual_embedding',
+      state: 'partial',
+      started_from: '2026-08-01T00:00:00Z',
+      started_before: '2026-09-01T00:00:00Z',
+      limit: '25'
+    });
+    expect(controller.snapshot.initialLoading).toBe(false);
+    expect((controller.snapshot as { statusReadable?: boolean }).statusReadable).toBe(true);
+    expect((controller.snapshot as { historyReadable?: boolean }).historyReadable).toBe(true);
+    expect(controller.snapshot.statusLanes.map((item) => item.lane)).toEqual([
+      'messages', 'person_facts', 'contacts', 'visual_attachments'
+    ]);
+    expect(controller.snapshot.rows.map((item) => item.id)).toEqual([RUN_ONE]);
+    expect(Object.isFrozen(controller.snapshot)).toBe(true);
+    controller.destroy();
+  });
+
+  it('keeps current cards and rows visible during a background refresh', async () => {
+    let refreshStatus: ReturnType<typeof deferredResponse> | undefined;
+    let refreshRuns: ReturnType<typeof deferredResponse> | undefined;
+    let reads = 0;
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const path = new URL(requestOf(input).url).pathname;
+      reads += 1;
+      if (reads <= 2) {
+        return Response.json(path.endsWith('/status')
+          ? statusResponse()
+          : runsResponse([run(RUN_ONE)]));
+      }
+      if (path.endsWith('/status')) {
+        refreshStatus = deferredResponse();
+        return refreshStatus.promise;
+      }
+      refreshRuns = deferredResponse();
+      return refreshRuns.promise;
+    });
+    const controller = new OperationsController(createAPIClient(fetchFn));
+    await controller.applyURLState(operationState());
+
+    const refreshing = controller.refresh();
+    await vi.waitFor(() => expect(refreshStatus && refreshRuns).toBeTruthy());
+    expect(controller.snapshot.backgroundLoading).toBe(true);
+    expect(controller.snapshot.rows.map((item) => item.id)).toEqual([RUN_ONE]);
+    expect(controller.snapshot.statusLanes).toHaveLength(4);
+    refreshStatus!.resolve(Response.json(statusResponse()));
+    refreshRuns!.resolve(Response.json(runsResponse([run(RUN_TWO)])));
+    await refreshing;
+
+    expect(controller.snapshot.backgroundLoading).toBe(false);
+    expect(controller.snapshot.rows.map((item) => item.id)).toEqual([RUN_TWO]);
+    controller.destroy();
+  });
+
+  it('aborts and discards stale filter responses', async () => {
+    const deferred = Array.from({ length: 4 }, deferredResponse);
+    const requests: Request[] = [];
+    let requestIndex = 0;
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      requests.push(requestOf(input));
+      return deferred[requestIndex++]!.promise;
+    });
+    const controller = new OperationsController(createAPIClient(fetchFn));
+    const oldLoad = controller.applyURLState(operationState({ operationLane: 'messages' }));
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
+    const newLoad = controller.applyURLState(operationState({ operationLane: 'contacts' }));
+    await vi.waitFor(() => expect(requests).toHaveLength(4));
+
+    expect(requests[0]!.signal.aborted).toBe(true);
+    expect(requests[1]!.signal.aborted).toBe(true);
+    deferred[2]!.resolve(Response.json(statusResponse()));
+    deferred[3]!.resolve(Response.json(runsResponse([run(RUN_TWO, 'carddav_sync', 'contacts')])));
+    await newLoad;
+    deferred[0]!.resolve(Response.json(statusResponse()));
+    deferred[1]!.resolve(Response.json(runsResponse([run(RUN_ONE)])));
+    await oldLoad;
+
+    expect(controller.snapshot.rows.map((item) => item.id)).toEqual([RUN_TWO]);
+    expect(controller.snapshot.nextCursor).toBeNull();
+    controller.destroy();
+  });
+
+  it('continues with the opaque cursor and rejects a changed membership revision', async () => {
+    const requests: Request[] = [];
+    let page = 0;
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = requestOf(input);
+      requests.push(request);
+      const path = new URL(request.url).pathname;
+      if (path.endsWith('/status')) return Response.json(statusResponse());
+      page += 1;
+      return Response.json(page === 1
+        ? runsResponse([run(RUN_ONE)], { next_cursor: 'opaque.next.cursor', membership_revision: 7 })
+        : runsResponse([run(RUN_TWO)], { membership_revision: 8 }));
+    });
+    const controller = new OperationsController(createAPIClient(fetchFn));
+    await controller.applyURLState(operationState({ operationKind: 'source_sync' }));
+
+    await controller.loadMore();
+
+    const secondPage = requests.filter((request) => new URL(request.url).pathname.endsWith('/runs'))[1]!;
+    expect(new URL(secondPage.url).searchParams.get('cursor')).toBe('opaque.next.cursor');
+    expect(new URL(secondPage.url).searchParams.get('limit')).toBe('25');
+    expect(controller.snapshot.rows.map((item) => item.id)).toEqual([RUN_ONE]);
+    expect(controller.snapshot.restartRequired).toBe(true);
+    expect(controller.snapshot.conflict).toBe('Operation history changed. Restart from the first page.');
+    controller.destroy();
+  });
+
+  it('releases aborted pagination during refresh without letting it clear a newer page owner', async () => {
+    const stalePage = deferredResponse();
+    const runThree = `op2.${'c'.repeat(32)}.syntheticRunThree`;
+    const runRequests: Request[] = [];
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = requestOf(input);
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/status')) return Response.json(statusResponse());
+      runRequests.push(request);
+      const cursor = url.searchParams.get('cursor');
+      if (cursor === 'first-page-cursor') return stalePage.promise;
+      if (cursor === 'replacement-cursor') {
+        return Response.json(runsResponse([run(runThree)], { membership_revision: 8 }));
+      }
+      return runRequests.length === 1
+        ? Response.json(runsResponse([run(RUN_ONE)], {
+          next_cursor: 'first-page-cursor', membership_revision: 7
+        }))
+        : Response.json(runsResponse([run(RUN_TWO)], {
+          next_cursor: 'replacement-cursor', membership_revision: 8
+        }));
+    });
+    const controller = new OperationsController(createAPIClient(fetchFn));
+    await controller.applyURLState(operationState());
+
+    const oldPaging = controller.loadMore();
+    await vi.waitFor(() => expect(runRequests).toHaveLength(2));
+    const staleRequest = runRequests[1]!;
+    await controller.refresh();
+
+    expect(staleRequest.signal.aborted).toBe(true);
+    expect(controller.snapshot.paging).toBe(false);
+    expect(controller.snapshot.nextCursor).toBe('replacement-cursor');
+    await controller.loadMore();
+    expect(runRequests).toHaveLength(4);
+    expect(controller.snapshot.rows.map((item) => item.id)).toEqual([RUN_TWO, runThree]);
+
+    stalePage.resolve(Response.json(runsResponse([run(RUN_ONE)], { membership_revision: 7 })));
+    await oldPaging;
+    expect(controller.snapshot.rows.map((item) => item.id)).toEqual([RUN_TWO, runThree]);
+    expect(controller.snapshot.paging).toBe(false);
+    controller.destroy();
+  });
+
+  it('retains selected detail during reload and after its same-timestamp row leaves the refreshed page', async () => {
+    const peerBefore = `${RUN_ONE}-peer`;
+    const peerAfter = `${RUN_TWO}-peer`;
+    let historyReads = 0;
+    let detailReads = 0;
+    const refreshDetail = deferredResponse();
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const path = new URL(requestOf(input).url).pathname;
+      if (path.endsWith('/status')) return Response.json(statusResponse());
+      if (path.endsWith('/runs')) {
+        historyReads += 1;
+        return Response.json(historyReads === 1
+          ? runsResponse([run(RUN_ONE), run(peerBefore)])
+          : runsResponse([run(peerAfter)]));
+      }
+      return ++detailReads === 1 ? Response.json(detail(RUN_ONE)) : refreshDetail.promise;
+    });
+    const controller = new OperationsController(createAPIClient(fetchFn));
+    await controller.applyURLState(operationState());
+    await controller.applyURLState(operationState({ operationRunID: RUN_ONE }));
+    expect(controller.snapshot.detail?.id).toBe(RUN_ONE);
+
+    const refreshing = controller.refresh();
+    await vi.waitFor(() => expect(controller.snapshot.detailLoading).toBe(true));
+    try {
+      expect(controller.snapshot.detail?.id).toBe(RUN_ONE);
+    } finally {
+      refreshDetail.resolve(Response.json(detail(RUN_ONE)));
+      await refreshing;
+    }
+
+    expect(controller.snapshot.rows.map((item) => item.id)).toEqual([peerAfter]);
+    expect(controller.snapshot.detail?.id).toBe(RUN_ONE);
+    controller.destroy();
+  });
+
+  it('restores detail directly and discards a stale detail response after selection changes', async () => {
+    const firstDetail = deferredResponse();
+    const detailRequests: Request[] = [];
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = requestOf(input);
+      const path = new URL(request.url).pathname;
+      if (path.endsWith('/status')) return Response.json(statusResponse());
+      if (path.endsWith('/runs')) return Response.json(runsResponse([]));
+      detailRequests.push(request);
+      if (path.endsWith(encodeURIComponent(RUN_ONE))) return firstDetail.promise;
+      return Response.json(detail(RUN_TWO));
+    });
+    const controller = new OperationsController(createAPIClient(fetchFn));
+    const initial = controller.applyURLState(operationState({ operationRunID: RUN_ONE }));
+    await vi.waitFor(() => expect(detailRequests).toHaveLength(1));
+    const replacement = controller.applyURLState(operationState({ operationRunID: RUN_TWO }));
+    await replacement;
+    firstDetail.resolve(Response.json(detail(RUN_ONE)));
+    await initial;
+
+    expect(detailRequests[0]!.signal.aborted).toBe(true);
+    expect(controller.snapshot.detail?.id).toBe(RUN_TWO);
+    expect(controller.snapshot.rows).toEqual([]);
+    controller.destroy();
+  });
+
+  it('clears completed detail and action failures when filters establish a new context', async () => {
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = requestOf(input);
+      const path = new URL(request.url).pathname;
+      if (request.method === 'POST') {
+        return Response.json({ error: 'operation_conflict', message: 'synthetic conflict' }, { status: 409 });
+      }
+      if (path.endsWith('/status')) {
+        return Response.json(statusResponse({
+          visual_embedding: { supported_actions: ['visual_build'] }
+        }));
+      }
+      if (path === '/api/v1/operations/runs') return Response.json(runsResponse([]));
+      return Response.json({ error: 'operation_not_found', message: 'synthetic missing detail' }, { status: 404 });
+    });
+    const controller = new OperationsController(createAPIClient(fetchFn));
+    await controller.applyURLState(operationState({ operationRunID: RUN_ONE }));
+    await controller.runAction('visual_build');
+    await controller.runAction('carddav_sync');
+    expect(controller.snapshot.detailError).not.toBeNull();
+    expect(controller.snapshot.actionConflict).not.toBeNull();
+    expect(controller.snapshot.actionError).not.toBeNull();
+
+    await controller.applyURLState(operationState({ operationLane: 'visual_attachments' }));
+
+    expect(controller.snapshot).toMatchObject({
+      detailError: null,
+      detailLoading: false,
+      actionPending: null,
+      actionConflict: null,
+      actionError: null
+    });
+    controller.destroy();
+  });
+
+  it('keeps status cards while exposing dynamically unavailable history kinds', async () => {
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const path = new URL(requestOf(input).url).pathname;
+      return Response.json(path.endsWith('/status')
+        ? statusResponse({ person_embedding: { history_availability: 'unavailable' } })
+        : runsResponse([run(RUN_ONE)], {
+          unavailable_kinds: [{
+            kind: 'person_embedding',
+            lane: 'person_facts',
+            unavailable_code: 'synthetic_schema_unavailable'
+          }]
+        }));
+    });
+    const controller = new OperationsController(createAPIClient(fetchFn));
+
+    await controller.applyURLState(operationState());
+
+    expect(controller.snapshot.statusLanes.find((item) => item.lane === 'person_facts')?.kinds).toHaveLength(3);
+    expect(controller.snapshot.rows).toHaveLength(1);
+    expect(controller.snapshot.unavailableKinds).toEqual([{
+      kind: 'person_embedding',
+      lane: 'person_facts',
+      unavailable_code: 'synthetic_schema_unavailable'
+    }]);
+    controller.destroy();
+  });
+
+  it('surfaces a typed paging 409 and restarts from page one on request', async () => {
+    let runReads = 0;
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = requestOf(input);
+      const path = new URL(request.url).pathname;
+      if (path.endsWith('/status')) return Response.json(statusResponse());
+      runReads += 1;
+      if (runReads === 1) return Response.json(runsResponse([run(RUN_ONE)], { next_cursor: 'opaque-restart' }));
+      if (runReads === 2) {
+        return Response.json({ error: 'operation_history_conflict', message: 'private server detail' }, { status: 409 });
+      }
+      return Response.json(runsResponse([run(RUN_TWO)], { membership_revision: 9 }));
+    });
+    const controller = new OperationsController(createAPIClient(fetchFn));
+    await controller.applyURLState(operationState());
+    await controller.loadMore();
+
+    expect(controller.snapshot.restartRequired).toBe(true);
+    expect(controller.snapshot.conflict).not.toContain('private server detail');
+    await controller.restart();
+
+    expect(controller.snapshot.restartRequired).toBe(false);
+    expect(controller.snapshot.rows.map((item) => item.id)).toEqual([RUN_TWO]);
+    controller.destroy();
+  });
+
+  it.each([
+    ['carddav_sync', '/api/v1/carddav/sync', { full: false }],
+    ['visual_build', '/api/v1/multimodal/build', { consent: true }],
+    ['visual_resume', '/api/v1/multimodal/run', undefined]
+  ] as const)('invokes advertised %s through its generated route and refreshes', async (action, actionPath, body) => {
+    const requests: Request[] = [];
+    let reads = 0;
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = requestOf(input);
+      requests.push(request);
+      const path = new URL(request.url).pathname;
+      if (request.method === 'POST') {
+        return Response.json(action === 'carddav_sync' ? syncResult() : visualStatus);
+      }
+      reads += 1;
+      return Response.json(path.endsWith('/status')
+        ? statusResponse({ [action === 'carddav_sync' ? 'carddav_sync' : 'visual_embedding']: { supported_actions: [action] } })
+        : runsResponse([]));
+    });
+    const controller = new OperationsController(createAPIClient(fetchFn));
+    await controller.applyURLState(operationState());
+
+    expect(await controller.runAction(action === 'visual_resume' ? 'visual_build' : 'visual_resume')).toBe('failed');
+    expect(requests.some(request => request.method === 'POST')).toBe(false);
+    expect(controller.snapshot.actionError).toBe('This operation is not currently available.');
+
+    const outcome = await controller.runAction(action);
+
+    const actionRequest = requests.find((request) => request.method === 'POST')!;
+    expect(new URL(actionRequest.url).pathname).toBe(actionPath);
+    expect(body === undefined ? await actionRequest.text() : await actionRequest.json()).toEqual(body ?? '');
+    expect(reads).toBe(4);
+    expect(controller.snapshot.actionPending).toBeNull();
+    expect(controller.snapshot.actionError).toBeNull();
+    expect(outcome).toBe('succeeded');
+    controller.destroy();
+  });
+
+  it('returns failure and fixed copy when mutation succeeds but reconciliation refresh fails', async () => {
+    let reads = 0;
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = requestOf(input);
+      const path = new URL(request.url).pathname;
+      if (request.method === 'POST') return Response.json(syncResult());
+      reads += 1;
+      if (reads <= 2) {
+        return Response.json(path.endsWith('/status')
+          ? statusResponse({ carddav_sync: { supported_actions: ['carddav_sync'] } })
+          : runsResponse([]));
+      }
+      return Response.json({ error: 'private_refresh_failure', message: 'private server detail' }, { status: 503 });
+    });
+    const controller = new OperationsController(createAPIClient(fetchFn));
+    await controller.applyURLState(operationState());
+
+    const outcome = await controller.runAction('carddav_sync');
+
+    expect(outcome).toBe('failed');
+    expect(controller.snapshot.actionError).toBe('The operation started, but current state could not be refreshed.');
+    expect(JSON.stringify(controller.snapshot)).not.toContain('private server detail');
+    controller.destroy();
+  });
+
+  it('does not claim an uncertain mutation was refreshed when reconciliation fails', async () => {
+    let reads = 0;
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = requestOf(input);
+      const path = new URL(request.url).pathname;
+      if (request.method === 'POST') throw new Error('private transport detail');
+      reads += 1;
+      if (reads <= 2) {
+        return Response.json(path.endsWith('/status')
+          ? statusResponse({ carddav_sync: { supported_actions: ['carddav_sync'] } })
+          : runsResponse([]));
+      }
+      return Response.json({ error: 'private_refresh_failure', message: 'private server detail' }, { status: 503 });
+    });
+    const controller = new OperationsController(createAPIClient(fetchFn));
+    await controller.applyURLState(operationState());
+
+    const outcome = await controller.runAction('carddav_sync');
+
+    expect(outcome).toBe('failed');
+    expect(controller.snapshot.actionError).toBe('The operation result is uncertain, and current state could not be refreshed.');
+    expect(JSON.stringify(controller.snapshot)).not.toContain('private');
+    controller.destroy();
+  });
+
+  it('does not invoke an action that the server did not advertise', async () => {
+    const requests: Request[] = [];
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = requestOf(input);
+      requests.push(request);
+      const path = new URL(request.url).pathname;
+      return Response.json(path.endsWith('/status') ? statusResponse() : runsResponse([]));
+    });
+    const controller = new OperationsController(createAPIClient(fetchFn));
+    await controller.applyURLState(operationState());
+
+    await controller.runAction('visual_build');
+
+    expect(requests.every((request) => request.method === 'GET')).toBe(true);
+    expect(controller.snapshot.actionError).toBe('This operation is not currently available.');
+    controller.destroy();
+  });
+});
+
+describe('OperationsController.refreshStatus', () => {
+
+  function pagedDaemon(status: () => Response | Promise<Response>) {
+    const paths: string[] = [];
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(requestOf(input).url);
+      paths.push(url.pathname);
+      if (url.pathname.endsWith('/status')) return status();
+      if (url.pathname.endsWith('/runs')) {
+        return Response.json(url.searchParams.get('cursor') === 'cursor-two'
+          ? runsResponse([run(RUN_TWO)], { next_cursor: 'cursor-three' })
+          : runsResponse([run(RUN_ONE)], { next_cursor: 'cursor-two' }));
+      }
+      return Response.json(detail(RUN_TWO));
+    });
+    return { paths, controller: new OperationsController(createAPIClient(fetchFn)) };
+  }
+
+  it('reloads only status and leaves paged rows, cursor, and detail alone', async () => {
+    let statusReads = 0;
+    const { paths, controller } = pagedDaemon(() => {
+      statusReads += 1;
+      return Response.json(statusResponse(statusReads === 1 ? {} : { carddav_sync: { configured: false } }));
+    });
+    try {
+      await controller.applyURLState(operationState());
+      await controller.loadMore();
+      await controller.applyURLState(operationState({ operationRunID: RUN_TWO }));
+      const before = controller.snapshot;
+      paths.length = 0;
+
+      const refreshed = await controller.refreshStatus();
+
+      const after = controller.snapshot;
+      expect(refreshed).toBe(true);
+      expect(paths).toEqual(['/api/v1/operations/status']);
+      expect(after.rows).toBe(before.rows);
+      expect(after.nextCursor).toBe('cursor-three');
+      expect(after.detail).toBe(before.detail);
+      const carddav = after.statusLanes.find((lane) => lane.lane === 'contacts')!.kinds[0]!;
+      expect(carddav.configured).toBe(false);
+    } finally {
+      controller.destroy();
+    }
+  });
+
+  it('keeps the previous lanes and reports a failed status refresh', async () => {
+    let statusReads = 0;
+    const { controller } = pagedDaemon(() => {
+      statusReads += 1;
+      return statusReads === 1
+        ? Response.json(statusResponse())
+        : Response.json({ error: 'internal', message: 'private server detail' }, { status: 500 });
+    });
+    try {
+      await controller.applyURLState(operationState());
+      const before = controller.snapshot;
+
+      const refreshed = await controller.refreshStatus();
+
+      const after = controller.snapshot;
+      expect(refreshed).toBe(false);
+      expect(after.statusError).toBe('Unable to load operation status.');
+      expect(after.statusLanes).toEqual(before.statusLanes);
+    } finally {
+      controller.destroy();
+    }
+  });
+
+  it('keeps a pending status refresh waiting for the page-one reload', async () => {
+    const slowStatus = deferredResponse();
+    const replacementStatus = deferredResponse();
+    let statusReads = 0;
+    const { controller } = pagedDaemon(() => {
+      statusReads += 1;
+      if (statusReads === 2) return slowStatus.promise;
+      if (statusReads === 3) return replacementStatus.promise;
+      return Response.json(statusResponse());
+    });
+    try {
+      await controller.applyURLState(operationState());
+      const pending = controller.refreshStatus();
+
+      let settled = false;
+      void pending.then(() => { settled = true; });
+      const refreshed = controller.refresh();
+      await vi.waitFor(() => expect(statusReads).toBe(3));
+      const superseded = Response.json(statusResponse());
+      slowStatus.resolve(superseded);
+      await vi.waitFor(() => expect(superseded.bodyUsed).toBe(true));
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(settled).toBe(false);
+
+      replacementStatus.resolve(Response.json(statusResponse({ carddav_sync: { configured: false } })));
+      await refreshed;
+      expect(await pending).toBe(true);
+      const carddav = controller.snapshot.statusLanes.find((lane) => lane.lane === 'contacts')!.kinds[0]!;
+      expect(carddav.configured).toBe(false);
+    } finally {
+      slowStatus.resolve(Response.json(statusResponse()));
+      replacementStatus.resolve(Response.json(statusResponse()));
+      controller.destroy();
+    }
+  });
+});
+
+it.each(['failed', 'partial'] as const)('reports an aggregate CardDAV %s response as a failed action and refreshes state', async status => {
+  let reads = 0;
+  const client = createAPIClient(async (input) => {
+    const request = requestOf(input);
+    if (request.method === 'POST')
+      return Response.json({
+        ...syncResult(),
+        books: status === 'partial' ? 1 : 0,
+        created: status === 'partial' ? 1 : 0,
+        status,
+        connections: [
+          {
+            connection: 'work',
+            status: 'failed',
+            books: 0, created: 0, updated: 0, removed: 0,
+            error_code: 'connection_unavailable',
+            error_message: 'private arbitrary upstream detail'
+          },
+          ...(status === 'partial' ? [{ connection: 'personal', status: 'succeeded', ...syncResult() }] : [])
+        ]
+      });
+    reads++;
+    return Response.json(
+      new URL(request.url).pathname.endsWith('/status')
+        ? statusResponse({
+            carddav_sync: { supported_actions: ['carddav_sync'] }
+          })
+        : runsResponse([])
+    );
+  });
+  const controller = new OperationsController(client);
+  await controller.applyURLState(operationState());
+  expect(await controller.runAction('carddav_sync')).toBe('failed');
+  expect(reads).toBe(4);
+  expect(controller.snapshot.actionError).toContain('work');
+  expect(controller.snapshot.actionError).not.toContain('private arbitrary');
+  controller.destroy();
+});
+
+it('reopens history with one read of the requested filter and refreshes unchanged filters', async () => {
+  const kinds: Array<string | null> = [];
+  const client = createAPIClient(async input => {
+    const url = new URL(requestOf(input).url);
+    if (url.pathname.endsWith('/operations/status')) return Response.json(statusResponse());
+    kinds.push(url.searchParams.get('kind'));
+    return Response.json(runsResponse([]));
+  });
+  const controller = new OperationsController(client);
+  try {
+    await controller.applyURLState(operationState({ operationKind: 'carddav_sync' }));
+    kinds.length = 0;
+    const state = operationState({ operationKind: 'source_sync' });
+    await controller.applyURLState(state, true);
+    expect(kinds).toEqual(['source_sync']);
+    kinds.length = 0;
+    await controller.applyURLState(state, true);
+    expect(kinds).toEqual(['source_sync']);
+  } finally {
+    controller.destroy();
+  }
+});

@@ -6,6 +6,15 @@ import (
 	"github.com/doordash-oss/oapi-codegen-dd/v3/pkg/runtime"
 )
 
+type RevokeAgentTokenPath struct {
+	// ID Agent grant ID to revoke
+	ID string `json:"id" validate:"required"`
+}
+
+func (r RevokeAgentTokenPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(r))
+}
+
 type GetAttachmentContentPath struct {
 	// Hash Attachment SHA-256 content hash
 	Hash string `json:"hash" validate:"required"`
@@ -44,6 +53,95 @@ func (u UploadTokenPath) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(u))
 }
 
+type GetCacheBuildStatusPath struct {
+	// JobID Analytics cache build job ID
+	JobID string `json:"job_id" validate:"required"`
+}
+
+func (g GetCacheBuildStatusPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type UpdateCardDAVBookRolesPath struct {
+	ID int64 `json:"id" validate:"gte=1"`
+}
+
+func (u UpdateCardDAVBookRolesPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(u))
+}
+
+type GetCardDAVConflictPath struct {
+	ID int64 `json:"id" validate:"gte=1"`
+}
+
+func (g GetCardDAVConflictPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type ResolveCardDAVConflictPath struct {
+	ID int64 `json:"id" validate:"gte=1"`
+}
+
+func (r ResolveCardDAVConflictPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(r))
+}
+
+type CancelMicrosoftCardDAVAuthorizationPath struct {
+	State string `json:"state" validate:"required"`
+}
+
+func (c CancelMicrosoftCardDAVAuthorizationPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(c))
+}
+
+type GetMicrosoftCardDAVAuthorizationPath struct {
+	State string `json:"state" validate:"required"`
+}
+
+func (g GetMicrosoftCardDAVAuthorizationPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type UnpublishCardDAVPersonPath struct {
+	PersonID int64 `json:"person_id" validate:"gte=1"`
+}
+
+func (u UnpublishCardDAVPersonPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(u))
+}
+
+type GetCardDAVPublicationPath struct {
+	PersonID int64 `json:"person_id" validate:"gte=1"`
+}
+
+func (g GetCardDAVPublicationPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type PublishCardDAVPersonPath struct {
+	PersonID int64 `json:"person_id" validate:"gte=1"`
+}
+
+func (p PublishCardDAVPersonPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
+type ApproveCardDAVPublicationPath struct {
+	PersonID int64 `json:"person_id" validate:"gte=1"`
+}
+
+func (a ApproveCardDAVPublicationPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(a))
+}
+
+type PreviewCardDAVPublicationPath struct {
+	PersonID int64 `json:"person_id" validate:"gte=1"`
+}
+
+func (p PreviewCardDAVPublicationPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
 type DeleteCLICollectionPath struct {
 	// Name Collection name
 	Name string `json:"name" validate:"required"`
@@ -74,6 +172,72 @@ func (a AddCLICollectionSourcesPath) Validate() error {
 type GetConversationPath struct {
 	// ID Conversation ID
 	ID int64 `json:"id"`
+}
+
+type DeleteDayEntryPath struct {
+	// ID Positive durable identifier
+	ID int64 `json:"id" validate:"gte=1"`
+}
+
+func (d DeleteDayEntryPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(d))
+}
+
+type GetActivityDayPath struct {
+	// Date Exact local calendar date
+	Date string `json:"date" validate:"required"`
+}
+
+func (g GetActivityDayPath) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(g.Date, "required"); err != nil {
+		errors = errors.Append("Date", err)
+	}
+	if err := runtime.ValidatePattern(g.Date, `^[0-9]{4}-[0-9]{2}-[0-9]{2}$`); err != nil {
+		errors = errors.Append("Date", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type ListDayEntriesPath struct {
+	// Date Exact local calendar date
+	Date string `json:"date" validate:"required"`
+}
+
+func (l ListDayEntriesPath) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(l.Date, "required"); err != nil {
+		errors = errors.Append("Date", err)
+	}
+	if err := runtime.ValidatePattern(l.Date, `^[0-9]{4}-[0-9]{2}-[0-9]{2}$`); err != nil {
+		errors = errors.Append("Date", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type CreateDayEntryPath struct {
+	// Date Exact local calendar date
+	Date string `json:"date" validate:"required"`
+}
+
+func (c CreateDayEntryPath) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(c.Date, "required"); err != nil {
+		errors = errors.Append("Date", err)
+	}
+	if err := runtime.ValidatePattern(c.Date, `^[0-9]{4}-[0-9]{2}-[0-9]{2}$`); err != nil {
+		errors = errors.Append("Date", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
 }
 
 type CancelDeletionPath struct {
@@ -130,6 +294,31 @@ func (g GetDomainTimelinePath) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(g))
 }
 
+type DeleteEmploymentPath struct {
+	// ID Employment ID
+	ID int64 `json:"id"`
+}
+
+type GetEmploymentPath struct {
+	// ID Employment ID
+	ID int64 `json:"id"`
+}
+
+type PatchEmploymentPath struct {
+	// ID Employment ID
+	ID int64 `json:"id"`
+}
+
+type EndEmploymentPath struct {
+	// ID Employment ID
+	ID int64 `json:"id"`
+}
+
+type SetPrimaryEmploymentPath struct {
+	// ID Employment ID
+	ID int64 `json:"id"`
+}
+
 type GetFilePath struct {
 	// ID File attachment ID
 	ID int64 `json:"id"`
@@ -140,14 +329,108 @@ type GetFileContentPath struct {
 	ID int64 `json:"id"`
 }
 
+type GetIdentityMatchCandidatePath struct {
+	// ID Identity match candidate ID
+	ID int64 `json:"id"`
+}
+
+type ReviewAcceptIdentityMatchCandidatePath struct {
+	// ID Identity match candidate ID
+	ID int64 `json:"id"`
+}
+
+type ReviewRejectIdentityMatchCandidatePath struct {
+	// ID Identity match candidate ID
+	ID int64 `json:"id"`
+}
+
+type GetImportJobPath struct {
+	// JobID Historical import job ID
+	JobID string `json:"job_id" validate:"required"`
+}
+
+func (g GetImportJobPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type GetKataIssueContextPath struct {
+	// Ref Kata issue ref, qualified ref or UID
+	Ref string `json:"ref" validate:"required"`
+}
+
+func (g GetKataIssueContextPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type LinkKataEvidencePath struct {
+	// Ref Kata issue ref, qualified ref or UID
+	Ref string `json:"ref" validate:"required"`
+}
+
+func (l LinkKataEvidencePath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(l))
+}
+
+type MarkLoopDonePath struct {
+	// MessageID ID of the message that anchors the loop
+	MessageID int64 `json:"message_id" validate:"gte=1"`
+}
+
+func (m MarkLoopDonePath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(m))
+}
+
+type ReopenLoopPath struct {
+	// MessageID ID of the message that anchors the loop
+	MessageID int64 `json:"message_id" validate:"gte=1"`
+}
+
+func (r ReopenLoopPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(r))
+}
+
+type SnoozeLoopPath struct {
+	// MessageID ID of the message that anchors the loop
+	MessageID int64 `json:"message_id" validate:"gte=1"`
+}
+
+func (s SnoozeLoopPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(s))
+}
+
 type GetMessagePath struct {
 	// ID Message ID
+	ID int64 `json:"id"`
+}
+
+type ArchiveMessagePath struct {
+	// ID Archived message ID
+	ID int `json:"id"`
+}
+
+type GetEmailFamilyPath struct {
+	// ID Live archived email message ID
 	ID int64 `json:"id"`
 }
 
 type GetMessageInlinePartPath struct {
 	// ID Message ID
 	ID int64 `json:"id"`
+}
+
+type ListMessageRecordingsPath struct {
+	// ID Message ID
+	ID int64 `json:"id"`
+}
+
+type GetMessageTagsPath struct {
+	// ID Archived message ID
+	ID int `json:"id"`
+}
+
+type UpdateMessageTagsPath struct {
+	// ID Archived message ID
+	ID int `json:"id"`
 }
 
 type ListMessageTasksPath struct {
@@ -172,23 +455,102 @@ func (u UnlinkMessageTaskPath) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(u))
 }
 
-type GetPersonPath struct {
-	// ID Durable participant ID
+type GetOperationRunPath struct {
+	// ID Opaque archive-bound operation run ID
+	ID string `json:"id" validate:"required"`
+}
+
+func (g GetOperationRunPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type DeleteOrganizationPath struct {
+	// ID Organization ID
 	ID int64 `json:"id"`
 }
 
-type SearchPersonFilesPath struct {
-	// ID Durable participant ID
+type GetOrganizationPath struct {
+	// ID Organization ID
 	ID int64 `json:"id"`
 }
 
-type GetPersonContextSummaryPath struct {
-	// ID Durable participant ID
+type PatchOrganizationPath struct {
+	// ID Organization ID
 	ID int64 `json:"id"`
 }
 
-type GetPersonTimelinePath struct {
-	// ID Durable participant ID
+type ListOrganizationAttributesPath struct {
+	// ID Organization ID
+	ID int64 `json:"id"`
+}
+
+type SetOrganizationAttributePath struct {
+	// ID Organization ID
+	ID int64 `json:"id"`
+}
+
+type ClearOrganizationAttributePath struct {
+	// ID Organization ID
+	ID int64 `json:"id"`
+
+	// Slug Immutable attribute definition slug
+	Slug string `json:"slug" validate:"required"`
+}
+
+func (c ClearOrganizationAttributePath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(c))
+}
+
+type ListOrganizationEmploymentsPath struct {
+	// ID Organization ID
+	ID int64 `json:"id"`
+}
+
+type GetOrganizationHistoryPath struct {
+	// ID Organization ID
+	ID int64 `json:"id"`
+}
+
+type MergeOrganizationPath struct {
+	// ID Organization ID
+	ID int64 `json:"id"`
+}
+
+type PutOrganizationProfilePath struct {
+	// ID Organization ID
+	ID int64 `json:"id"`
+}
+
+type GetOrganizationProfileMediaContentPath struct {
+	// ID Organization ID
+	ID int64 `json:"id"`
+
+	// MediaID Structured organization profile media value ID
+	MediaID int64 `json:"media_id"`
+}
+
+type GetParticipantPath struct {
+	// ID Observed participant cluster member ID
+	ID int64 `json:"id"`
+}
+
+type SearchParticipantFilesPath struct {
+	// ID Observed participant cluster member ID
+	ID int64 `json:"id"`
+}
+
+type ListParticipantInboxesPath struct {
+	// ID Observed participant cluster member ID
+	ID int64 `json:"id"`
+}
+
+type GetParticipantContextSummaryPath struct {
+	// ID Observed participant cluster member ID
+	ID int64 `json:"id"`
+}
+
+type GetParticipantTimelinePath struct {
+	// ID Observed participant cluster member ID
 	ID int64 `json:"id"`
 }
 
@@ -205,6 +567,45 @@ type GetPersonProfilePath struct {
 type PatchPersonPath struct {
 	// ID Durable person ID
 	ID int64 `json:"id"`
+}
+
+type ListPersonAgendaPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type CreatePersonAgendaItemPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type LinkPersonAgendaItemPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type UnlinkPersonAgendaItemPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+
+	// Ref Kata issue ref or canonical UID
+	Ref string `json:"ref" validate:"required"`
+}
+
+func (u UnlinkPersonAgendaItemPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(u))
+}
+
+type UpdatePersonAgendaItemPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+
+	// Ref Kata issue ref or canonical UID
+	Ref string `json:"ref" validate:"required"`
+}
+
+func (u UpdatePersonAgendaItemPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(u))
 }
 
 type ListPersonAttributesPath struct {
@@ -236,6 +637,286 @@ func (s SetPersonAttributePath) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(s))
 }
 
+type GetPersonBriefPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type GetPersonBriefEnrollmentPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type SetPersonBriefEnrollmentPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type GeneratePersonBriefPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type RejectPersonBriefPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type ListPersonBriefVersionsPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type GetPersonContactStatePath struct {
+	// ID Positive durable identifier
+	ID int64 `json:"id" validate:"gte=1"`
+}
+
+func (g GetPersonContactStatePath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type ListPersonActivityDaysPath struct {
+	// ID Positive durable identifier
+	ID int64 `json:"id" validate:"gte=1"`
+}
+
+func (l ListPersonActivityDaysPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(l))
+}
+
+type GetPersonActivityDayPath struct {
+	// ID Positive durable identifier
+	ID int64 `json:"id" validate:"gte=1"`
+
+	// Date Exact local calendar date
+	Date string `json:"date" validate:"required"`
+}
+
+func (g GetPersonActivityDayPath) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(g.ID, "gte=1"); err != nil {
+		errors = errors.Append("ID", err)
+	}
+	if err := typesValidator.Var(g.Date, "required"); err != nil {
+		errors = errors.Append("Date", err)
+	}
+	if err := runtime.ValidatePattern(g.Date, `^[0-9]{4}-[0-9]{2}-[0-9]{2}$`); err != nil {
+		errors = errors.Append("Date", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type ListPersonEmploymentsPath struct {
+	// ID Person ID
+	ID int64 `json:"id"`
+}
+
+type ListPersonFactClaimsPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type ListPersonFactDecisionsPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type ListPersonFactEvidencePath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type ListPersonFactEvidenceStatusEventsPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type ListPersonFactPinsPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type SetPersonFactPinPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+
+	// Kind Closed person fact target kind
+	Kind SetPersonFactPinPathKind `json:"kind" validate:"required"`
+
+	// Key Exact person fact target key
+	Key string `json:"key" validate:"required"`
+}
+
+func (s SetPersonFactPinPath) Validate() error {
+	var errors runtime.ValidationErrors
+	if v, ok := any(s.Kind).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Kind", err)
+		}
+	}
+	if err := typesValidator.Var(s.Key, "required"); err != nil {
+		errors = errors.Append("Key", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type GetPersonFactSummaryPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type SearchPersonFilesPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type SuggestPersonFilesPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type ListPersonIdentitiesPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type MergePersonsPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type ListPersonMergesPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type GetPersonNetworkPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type AppendPersonNotePath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type GetPersonStructuredProfilePath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type PatchPersonStructuredProfilePath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type GetPersonProfileHistoryPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type GetPersonProfileMediaContentPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+
+	// MediaID Structured person profile media value ID
+	MediaID int64 `json:"media_id"`
+}
+
+type ListPersonRelationshipsPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type SplitPersonMergePath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type ExplainPersonTierPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type GetPersonTrackingPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type SetPersonTrackingPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
+type DecidePersonMergeCandidatePath struct {
+	// CandidateID Person merge review candidate ID
+	CandidateID int64 `json:"candidate_id" validate:"gte=1"`
+}
+
+func (d DecidePersonMergeCandidatePath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(d))
+}
+
+type GetPersonMergePath struct {
+	// MergeID Durable person merge ID
+	MergeID int64 `json:"merge_id" validate:"gte=1"`
+}
+
+func (g GetPersonMergePath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type GetPersonMergeSnapshotPath struct {
+	// MergeID Durable person merge ID
+	MergeID int64 `json:"merge_id" validate:"gte=1"`
+}
+
+func (g GetPersonMergeSnapshotPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type DeletePersonRelationshipPath struct {
+	// ID Person relationship ID
+	ID int64 `json:"id"`
+}
+
+type GetPersonRelationshipPath struct {
+	// ID Person relationship ID
+	ID int64 `json:"id"`
+}
+
+type PatchPersonRelationshipPath struct {
+	// ID Person relationship ID
+	ID int64 `json:"id"`
+}
+
+type DeleteRelationshipTypePath struct {
+	// ID Relationship type ID
+	ID int64 `json:"id"`
+}
+
+type GetRelationshipTypePath struct {
+	// ID Relationship type ID
+	ID int64 `json:"id"`
+}
+
+type PatchRelationshipTypePath struct {
+	// ID Relationship type ID
+	ID int64 `json:"id"`
+}
+
+type GetRelationshipCalendarPath struct {
+	// ID Any member participant ID of the counterpart's identity cluster
+	ID int64 `json:"id"`
+}
+
 type GetRelationshipTimelinePath struct {
 	// ID Any member participant ID of the counterpart's identity cluster
 	ID int64 `json:"id"`
@@ -256,9 +937,139 @@ type PatchSavedViewPath struct {
 	ID int64 `json:"id"`
 }
 
+type RunSavedViewPath struct {
+	// ID Saved View ID
+	ID int64 `json:"id"`
+}
+
+type CancelSettingsPeopleCodexLoginPath struct {
+	ID string `json:"id" validate:"required"`
+}
+
+func (c CancelSettingsPeopleCodexLoginPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(c))
+}
+
+type GetSettingsPeopleCodexLoginPath struct {
+	ID string `json:"id" validate:"required"`
+}
+
+func (g GetSettingsPeopleCodexLoginPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type GetSettingsPeopleCodexModelsPath struct {
+	ID string `json:"id" validate:"required"`
+}
+
+func (g GetSettingsPeopleCodexModelsPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type PutSettingsPeopleCodexProfilePath struct {
+	ID string `json:"id" validate:"required"`
+}
+
+func (p PutSettingsPeopleCodexProfilePath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
+type DeleteSettingsPeopleInferenceProviderPath struct {
+	Name string `json:"name" validate:"required"`
+}
+
+func (d DeleteSettingsPeopleInferenceProviderPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(d))
+}
+
+type PutSettingsPeopleInferencePresetPath struct {
+	Name string `json:"name" validate:"required"`
+}
+
+func (p PutSettingsPeopleInferencePresetPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
+type CheckSettingsPeopleInferenceProviderPath struct {
+	Name string `json:"name" validate:"required"`
+}
+
+func (c CheckSettingsPeopleInferenceProviderPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(c))
+}
+
+type ConsentSettingsPeopleInferenceProviderPath struct {
+	Name string `json:"name" validate:"required"`
+}
+
+func (c ConsentSettingsPeopleInferenceProviderPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(c))
+}
+
+type DeleteSettingsPeopleInferenceKeyPath struct {
+	Name string `json:"name" validate:"required"`
+}
+
+func (d DeleteSettingsPeopleInferenceKeyPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(d))
+}
+
+type PutSettingsPeopleInferenceKeyPath struct {
+	Name string `json:"name" validate:"required"`
+}
+
+func (p PutSettingsPeopleInferenceKeyPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
+type RevokeSettingsPeopleInferenceProviderPath struct {
+	Name string `json:"name" validate:"required"`
+}
+
+func (r RevokeSettingsPeopleInferenceProviderPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(r))
+}
+
+type PutSettingsPersonEnrichmentProviderPath struct {
+	Name string `json:"name" validate:"required"`
+}
+
+func (p PutSettingsPersonEnrichmentProviderPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
+type DeleteSettingsProviderCredentialPath struct {
+	CredentialID string `json:"credential_id" validate:"required"`
+}
+
+func (d DeleteSettingsProviderCredentialPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(d))
+}
+
+type PutSettingsProviderCredentialPath struct {
+	CredentialID string `json:"credential_id" validate:"required"`
+}
+
+func (p PutSettingsProviderCredentialPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
+type RepairAccountAttributionPath struct {
+	// SourceID Source ID
+	SourceID int64 `json:"source_id"`
+}
+
 type ListSourceIdentitiesPath struct {
 	// SourceID Source ID
 	SourceID int64 `json:"source_id"`
+}
+
+type GetSourceSyncSettingsPath struct {
+	SourceID int `json:"source_id"`
+}
+
+type PutSourceSyncSettingsPath struct {
+	SourceID int `json:"source_id"`
 }
 
 type TriggerSyncPath struct {

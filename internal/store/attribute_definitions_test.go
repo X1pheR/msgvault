@@ -1,7 +1,7 @@
 package store_test
 
 import (
-	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -28,6 +28,48 @@ func personTextDefinition(slug string) store.AttributeDefinitionInput {
 	}
 }
 
+func TestAttributeDescriptionCreateAcceptsMoreThan280UnicodeRunes(t *testing.T) {
+	st := testutil.NewTestStore(t)
+	description := strings.Repeat("🙂", 281)
+	input := personTextDefinition("too_long_description")
+	input.Description = &description
+
+	created, err := st.CreateAttributeDefinitionContext(t.Context(), input)
+	require.NoError(t, err)
+	require.NotNil(t, created.Description)
+	assert.Equal(t, description, *created.Description)
+}
+
+func TestAttributeDescriptionUpdateAcceptsMoreThan280UnicodeRunes(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+
+	st := testutil.NewTestStore(t)
+	created, err := st.CreateAttributeDefinitionContext(
+		t.Context(), personTextDefinition("update_description"))
+	require.NoError(err)
+
+	description := strings.Repeat("🙂", 281)
+	descriptionUpdate := &description
+	updated, err := st.UpdateAttributeDefinitionContext(t.Context(), created.ID, created.Revision,
+		store.AttributeDefinitionUpdate{Description: &descriptionUpdate})
+	require.NoError(err)
+	require.NotNil(updated.Description)
+	assert.Equal(description, *updated.Description)
+	assert.Equal(created.Revision+1, updated.Revision)
+}
+
+func TestAttributeDescriptionBlankNormalizesToNil(t *testing.T) {
+	st := testutil.NewTestStore(t)
+	description := " \n\t "
+	input := personTextDefinition("blank_description")
+	input.Description = &description
+
+	created, err := st.CreateAttributeDefinitionContext(t.Context(), input)
+	require.NoError(t, err)
+	assert.Nil(t, created.Description)
+}
+
 func onlyTestDefinitions(
 	definitions []store.AttributeDefinition, slugs ...string,
 ) []store.AttributeDefinition {
@@ -46,7 +88,7 @@ func onlyTestDefinitions(
 
 func TestCreateAttributeDefinitionRejectsInvalidVocabularies(t *testing.T) {
 	st := testutil.NewTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	tests := []struct {
 		name    string
@@ -154,6 +196,30 @@ func TestCreateAttributeDefinitionRejectsInvalidVocabularies(t *testing.T) {
 			wantMsg: "vcard_property",
 		},
 		{
+			name: "framing vCard property",
+			mutate: func(in *store.AttributeDefinitionInput) {
+				property := "END"
+				in.VCardProperty = &property
+			},
+			wantMsg: "reserved",
+		},
+		{
+			name: "VERSION vCard property",
+			mutate: func(in *store.AttributeDefinitionInput) {
+				property := "VERSION"
+				in.VCardProperty = &property
+			},
+			wantMsg: "reserved",
+		},
+		{
+			name: "UID vCard property",
+			mutate: func(in *store.AttributeDefinitionInput) {
+				property := "UID"
+				in.VCardProperty = &property
+			},
+			wantMsg: "reserved",
+		},
+		{
 			name:    "negative display order",
 			mutate:  func(in *store.AttributeDefinitionInput) { in.DisplayOrder = -1 },
 			wantMsg: "display_order",
@@ -188,7 +254,7 @@ func TestCreateAttributeDefinitionRejectsSelectTypesWithoutCanonicalChoices(
 	t *testing.T,
 ) {
 	st := testutil.NewTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	tests := []struct {
 		name      string
@@ -229,7 +295,7 @@ func TestCreateAttributeDefinitionRejectsSelectTypesWithoutCanonicalChoices(
 
 func TestCreateAttributeDefinitionCanonicalizesChoicesForValueType(t *testing.T) {
 	st := testutil.NewTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	tests := []struct {
 		name      string
@@ -240,6 +306,9 @@ func TestCreateAttributeDefinitionCanonicalizesChoicesForValueType(t *testing.T)
 		{name: "text", valueType: store.AttributeValueText, raw: " synthetic ", want: "synthetic"},
 		{name: "integer", valueType: store.AttributeValueInteger, raw: "+007", want: "7"},
 		{name: "real", valueType: store.AttributeValueReal, raw: "1.500", want: "1.5"},
+		{name: "real decimal exponent", valueType: store.AttributeValueReal, raw: "1e20", want: "1e+20"},
+		{name: "real small exponent", valueType: store.AttributeValueReal, raw: "1e-5", want: "1e-05"},
+		{name: "real hexadecimal exponent", valueType: store.AttributeValueReal, raw: "0x1p2", want: "4"},
 		{name: "boolean", valueType: store.AttributeValueBoolean, raw: "TRUE", want: "true"},
 		{name: "date", valueType: store.AttributeValueDate, raw: " 2026-07-30 ", want: "2026-07-30"},
 		{
@@ -248,13 +317,32 @@ func TestCreateAttributeDefinitionCanonicalizesChoicesForValueType(t *testing.T)
 			raw:       "2026-07-30T10:00:00+02:00",
 			want:      "2026-07-30T08:00:00Z",
 		},
+		{
+			name:      "timestamp before year zero",
+			valueType: store.AttributeValueTimestamp,
+			raw:       "0000-01-01T00:00:00+01:00",
+			want:      "-0001-12-31T23:00:00Z",
+		},
+		{
+			name:      "timestamp after year 9999",
+			valueType: store.AttributeValueTimestamp,
+			raw:       "9999-12-31T23:59:59-01:00",
+			want:      "10000-01-01T00:59:59Z",
+		},
+		{
+			name:      "timestamp sub nanosecond fraction",
+			valueType: store.AttributeValueTimestamp,
+			raw:       "2026-01-01T00:00:00.1234567890Z",
+			want:      "2026-01-01T00:00:00.123456789Z",
+		},
 	}
 
 	for i, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			assert := assert.New(t)
 			require := require.New(t)
-			input := personTextDefinition("canonical_" + test.name)
+			testSlug := strings.ReplaceAll(test.name, " ", "_")
+			input := personTextDefinition("canonical_" + testSlug)
 			input.UniversalID = "test-canonical-" + test.name
 			input.ValueType = test.valueType
 			input.FieldType = store.AttributeFieldSelect
@@ -277,7 +365,7 @@ func TestCreateAttributeDefinitionRejectsInvalidAndDuplicateCanonicalChoices(
 	t *testing.T,
 ) {
 	st := testutil.NewTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	tests := []struct {
 		name      string
@@ -345,7 +433,7 @@ func TestCreateAttributeDefinitionStoresANovelUserDefinition(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 	st := testutil.NewTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	input := personTextDefinition("favorite_tea")
 	input.FieldType = store.AttributeFieldSelect
@@ -376,11 +464,64 @@ func TestCreateAttributeDefinitionStoresANovelUserDefinition(t *testing.T) {
 	assert.Equal(*created, *fetched)
 }
 
+func TestAttributeDefinitionSensitivityRoundTripsAndUpdates(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	st := testutil.NewTestStore(t)
+	input := personTextDefinition("private_note")
+	input.IsSensitive = true
+
+	created, err := st.CreateAttributeDefinitionContext(t.Context(), input)
+	require.NoError(err)
+	assert.True(created.IsSensitive)
+
+	want := false
+	updated, err := st.UpdateAttributeDefinitionContext(
+		t.Context(), created.ID, created.Revision,
+		store.AttributeDefinitionUpdate{IsSensitive: &want},
+	)
+	require.NoError(err)
+	assert.False(updated.IsSensitive)
+
+	_, err = st.UpdateAttributeDefinitionContext(
+		t.Context(), created.ID, created.Revision,
+		store.AttributeDefinitionUpdate{IsSensitive: &want},
+	)
+	require.ErrorIs(err, store.ErrAttributeDefinitionRevisionConflict)
+
+	plain, err := st.CreateAttributeDefinitionContext(
+		t.Context(), personTextDefinition("public_note"))
+	require.NoError(err)
+	assert.False(plain.IsSensitive)
+}
+
+func TestAttributeDefinitionSensitivityRejectsSystemDefinitionUpdates(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	st := testutil.NewTestStore(t)
+	seeded, err := st.GetAttributeDefinitionBySlugContext(
+		t.Context(), store.AttributeObjectPerson, store.AttributeSlugReligion)
+	require.NoError(err)
+	require.True(seeded.IsSensitive)
+
+	notSensitive := false
+	_, err = st.UpdateAttributeDefinitionContext(
+		t.Context(), seeded.ID, seeded.Revision,
+		store.AttributeDefinitionUpdate{IsSensitive: &notSensitive},
+	)
+	require.ErrorIs(err, store.ErrAttributeDefinitionInvalid)
+
+	unchanged, err := st.GetAttributeDefinitionContext(t.Context(), seeded.ID)
+	require.NoError(err)
+	assert.True(unchanged.IsSensitive)
+	assert.Equal(seeded.Revision, unchanged.Revision)
+}
+
 func TestCreateAttributeDefinitionAllowsOrganizationObjectTypeWithoutAValuePath(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 	st := testutil.NewTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	input := personTextDefinition("industry")
 	input.UniversalID = "test-org-industry"
@@ -405,7 +546,7 @@ func TestCreateAttributeDefinitionAllowsOrganizationObjectTypeWithoutAValuePath(
 
 func TestCreateAttributeDefinitionRejectsDuplicateSlugAndUniversalID(t *testing.T) {
 	st := testutil.NewTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	_, err := st.CreateAttributeDefinitionContext(ctx, personTextDefinition("nickname_note"))
 	require.NoError(t, err)
@@ -421,11 +562,74 @@ func TestCreateAttributeDefinitionRejectsDuplicateSlugAndUniversalID(t *testing.
 	require.ErrorIs(t, err, store.ErrAttributeDefinitionUniversalIDConflict)
 }
 
+func TestCreateAttributeDefinitionDerivesUniqueSlug(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	st := testutil.NewTestStore(t)
+	ctx := t.Context()
+
+	first := personTextDefinition("unused")
+	first.Slug = ""
+	first.Label = "Favorite café"
+	first.UniversalID = "test-derived-first"
+	created, err := st.CreateAttributeDefinitionContext(ctx, first)
+	require.NoError(err)
+	assert.Equal("favorite_caf", created.Slug)
+
+	second := first
+	second.UniversalID = "test-derived-second"
+	created, err = st.CreateAttributeDefinitionContext(ctx, second)
+	require.NoError(err)
+	assert.Equal("favorite_caf_2", created.Slug)
+
+	digits := first
+	digits.UniversalID = "test-derived-digits"
+	digits.Label = "2026 notes"
+	created, err = st.CreateAttributeDefinitionContext(ctx, digits)
+	require.NoError(err)
+	assert.Equal("field_2026_notes", created.Slug)
+
+	punctuation := first
+	punctuation.UniversalID = "test-derived-punctuation"
+	punctuation.Label = "?! —"
+	created, err = st.CreateAttributeDefinitionContext(ctx, punctuation)
+	require.NoError(err)
+	assert.Equal("field", created.Slug)
+
+	long := first
+	long.UniversalID = "test-derived-long-first"
+	long.Label = strings.Repeat("a", 63)
+	created, err = st.CreateAttributeDefinitionContext(ctx, long)
+	require.NoError(err)
+	assert.Equal(strings.Repeat("a", 63), created.Slug)
+
+	long.UniversalID = "test-derived-long-second"
+	created, err = st.CreateAttributeDefinitionContext(ctx, long)
+	require.NoError(err)
+	assert.Equal(strings.Repeat("a", 61)+"_2", created.Slug)
+}
+
+func TestCreateAttributeDefinitionKeepsExplicitSlug(t *testing.T) {
+	st := testutil.NewTestStore(t)
+	ctx := t.Context()
+
+	first := personTextDefinition("favorite_color")
+	first.Label = "Favorite color"
+	created, err := st.CreateAttributeDefinitionContext(ctx, first)
+	require.NoError(t, err)
+	assert.Equal(t, "favorite_color", created.Slug)
+
+	conflicting := first
+	conflicting.UniversalID = "test-conflicting-explicit-slug"
+	_, err = st.CreateAttributeDefinitionContext(ctx, conflicting)
+	require.ErrorIs(t, err, store.ErrAttributeDefinitionSlugConflict)
+}
+
 func TestUpdateAttributeDefinitionRenamesLabelAndKeepsIdentity(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 	st := testutil.NewTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	created, err := st.CreateAttributeDefinitionContext(
 		ctx, personTextDefinition("cadence_note"))
@@ -462,7 +666,7 @@ func TestUpdateAttributeDefinitionRenamesLabelAndKeepsIdentity(t *testing.T) {
 func TestDeleteAttributeDefinitionRefusesUndeletableAndAllowsUnused(t *testing.T) {
 	require := require.New(t)
 	st := testutil.NewTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	protected := personTextDefinition("protected_note")
 	protected.IsDeletable = false
@@ -486,7 +690,7 @@ func TestListAttributeDefinitionsOrdersByDisplayOrderAndHidesInactiveByDefault(t
 	assert := assert.New(t)
 	require := require.New(t)
 	st := testutil.NewTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	first := personTextDefinition("zzz_first")
 	first.DisplayOrder = 1

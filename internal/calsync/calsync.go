@@ -10,7 +10,7 @@ package calsync
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"go.kenn.io/msgvault/internal/gcal"
+	"go.kenn.io/msgvault/internal/rederive"
 	"go.kenn.io/msgvault/internal/store"
 )
 
@@ -108,7 +109,7 @@ func (s *Syncer) Full(ctx context.Context) (Result, error) {
 	if err := ValidateMinAccessRole(s.opts.MinAccessRole); err != nil {
 		return Result{}, err
 	}
-	if err := s.updateExistingCalendarSourceOAuthApps(); err != nil {
+	if err := s.updateExistingCalendarSourceOAuthApps(ctx); err != nil {
 		return Result{}, err
 	}
 	cals, err := s.listCalendars(ctx)
@@ -126,6 +127,10 @@ func (s *Syncer) Full(ctx context.Context) (Result, error) {
 			return result, err
 		}
 		if err := s.syncCalendarFull(ctx, cal, &result); err != nil {
+			if errors.Is(err, store.ErrSourceRetired) && !slices.Contains(s.opts.Calendars, cal.ID) {
+				s.logger.Info("skipping retired calendar source", "calendar", cal.ID)
+				continue
+			}
 			s.logger.Error("calendar full sync failed", "calendar", cal.ID, "error", err)
 			if firstErr == nil {
 				firstErr = err
@@ -147,7 +152,7 @@ func (s *Syncer) RegisterCalendars(ctx context.Context) ([]gcal.Calendar, error)
 	if err := ValidateMinAccessRole(s.opts.MinAccessRole); err != nil {
 		return nil, err
 	}
-	if err := s.updateExistingCalendarSourceOAuthApps(); err != nil {
+	if err := s.updateExistingCalendarSourceOAuthApps(ctx); err != nil {
 		return nil, err
 	}
 	cals, err := s.listCalendars(ctx)
@@ -163,10 +168,10 @@ func (s *Syncer) RegisterCalendars(ctx context.Context) ([]gcal.Calendar, error)
 		if err != nil {
 			return nil, fmt.Errorf("get/create source for %s: %w", cal.ID, err)
 		}
-		if err := s.store.UpdateSourceSyncConfig(src.ID, s.sourceConfigJSON(cal)); err != nil {
+		if err := s.store.UpdateSourceSyncConfig(ctx, src.ID, s.sourceConfigJSON(cal)); err != nil {
 			return nil, fmt.Errorf("write sync config for %s: %w", cal.ID, err)
 		}
-		if err := s.updateCalendarSourceOAuthApp(src.ID, cal.ID); err != nil {
+		if err := s.updateCalendarSourceOAuthApp(ctx, src.ID, cal.ID); err != nil {
 			return nil, err
 		}
 		registered = append(registered, cal)
@@ -198,45 +203,57 @@ func (s *Syncer) listCalendars(ctx context.Context) ([]gcal.Calendar, error) {
 // set. Bounded/limited runs deliberately do not checkpoint page tokens because
 // replaying that token under a later unbounded request can skip or corrupt the
 // traversal.
-func (s *Syncer) syncCalendarFull(ctx context.Context, cal gcal.Calendar, result *Result) error {
+func (s *Syncer) syncCalendarFull(
+	ctx context.Context, cal gcal.Calendar, result *Result,
+) (retErr error) {
 	src, err := s.getOrCreateCalendarSource(ctx, cal)
 	if err != nil {
 		return fmt.Errorf("get/create source: %w", err)
 	}
-	if err := s.store.UpdateSourceSyncConfig(src.ID, s.sourceConfigJSON(cal)); err != nil {
+	ownershipCtx := context.WithoutCancel(ctx)
+	execution, err := s.store.AcquireSyncExecutionContext(ownershipCtx, src.ID)
+	if err != nil {
+		return fmt.Errorf("acquire sync execution: %w", err)
+	}
+	defer func() {
+		retErr = errors.Join(retErr, execution.Release())
+	}()
+	if err := s.store.UpdateSourceSyncConfig(ctx, src.ID, s.sourceConfigJSON(cal)); err != nil {
 		return fmt.Errorf("write sync config: %w", err)
 	}
-	if err := s.updateCalendarSourceOAuthApp(src.ID, cal.ID); err != nil {
+	if err := s.updateCalendarSourceOAuthApp(ctx, src.ID, cal.ID); err != nil {
 		return err
 	}
+	// Heal events an older msgvault archived before its config and confirmed
+	// identity existed; the ledger makes this a no-op once done.
+	rederive.Heal(ctx, s.logger, s.store, src)
 
-	// Resume an interrupted run from its checkpoint, then ALWAYS StartSync. We do
-	// NOT reuse the prior run's id: StartSync is the only path that takes the
-	// source row's writer lock and supersedes other 'running' runs, so going
-	// through it serializes concurrent/overlapping full syncs (a manual run racing
-	// the daemon) instead of two callers sharing — and clobbering — one sync_run
-	// row. The prior run's counters are carried forward so a resumed run's stats
-	// stay accurate (UpdateSyncCheckpoint overwrites counters absolutely).
+	// Resume a stopped run from its checkpoint, then start a new run. StartSync
+	// rejects a running sync, so a live worker cannot be replaced. The prior
+	// run's counters are carried forward so resumed stats stay accurate.
 	var resumePageToken string
 	var priorProcessed, priorAdded, priorUpdated int64
 	resumeEligible := s.fullSyncResumeEligible()
 	if resumeEligible {
-		if active, _ := s.store.GetActiveSync(src.ID); active != nil && active.Status == store.SyncStatusRunning {
-			if pageToken, ok := decodeCalendarFullCheckpoint(active.CursorBefore); ok {
+		if prior, _ := s.store.GetLatestCheckpointedSyncByType(ctx, src.ID, "full"); prior != nil {
+			if pageToken, ok := decodeCalendarFullCheckpoint(prior.CursorBefore); ok {
 				resumePageToken = pageToken
-				priorProcessed = active.MessagesProcessed
-				priorAdded = active.MessagesAdded
-				priorUpdated = active.MessagesUpdated
+				priorProcessed = prior.MessagesProcessed
+				priorAdded = prior.MessagesAdded
+				priorUpdated = prior.MessagesUpdated
 				s.logger.Info("resuming interrupted calendar sync", "calendar", cal.ID, "page_token", resumePageToken)
 			} else {
 				s.logger.Info("ignoring legacy calendar sync checkpoint; restarting full sync", "calendar", cal.ID)
 			}
 		}
 	}
-	syncID, err := s.store.StartSync(src.ID, "full")
+	syncID, err := execution.StartSyncContext(ownershipCtx, "full", "")
 	if err != nil {
 		return fmt.Errorf("start sync: %w", err)
 	}
+	scoped := *s
+	scoped.store = s.store.ScopedToSync(src.ID, syncID)
+	s = &scoped
 
 	cp := store.Checkpoint{
 		PageToken:         resumePageToken,
@@ -249,14 +266,8 @@ func (s *Syncer) syncCalendarFull(ctx context.Context, cal gcal.Calendar, result
 	ingested := 0
 	limitHit := false
 
-	// A cancelled sync (Ctrl-C, daemon shutdown, a scheduled sync yielding to
-	// a waiting operation) keeps status='running' with its saved checkpoint so
-	// the next full sync resumes; marking it failed would discard the
-	// checkpoint and restart from scratch.
 	fail := func(e error) error {
-		if !errors.Is(e, context.Canceled) && !errors.Is(e, context.DeadlineExceeded) {
-			_ = s.store.FailSync(syncID, e.Error())
-		}
+		_ = s.store.FailSync(syncID, e.Error())
 		return e
 	}
 
@@ -282,7 +293,7 @@ func (s *Syncer) syncCalendarFull(ctx context.Context, cal gcal.Calendar, result
 				break
 			}
 			ev := page.Items[i]
-			added, cancelled, err := s.persistOne(src.ID, cal, ev, result)
+			added, cancelled, err := s.persistOne(ctx, src.ID, cal, ev, result)
 			if err != nil {
 				return fail(fmt.Errorf("persist event %s: %w", ev.ID, err))
 			}
@@ -296,6 +307,11 @@ func (s *Syncer) syncCalendarFull(ctx context.Context, cal gcal.Calendar, result
 			}
 		}
 
+		// persistOne logs a failed index write, so a cancellation may have
+		// skipped one; stop before the checkpoint moves past this page.
+		if err := ctx.Err(); err != nil {
+			return fail(err)
+		}
 		if page.NextSyncToken != "" {
 			finalToken = page.NextSyncToken
 		}
@@ -323,18 +339,21 @@ func (s *Syncer) syncCalendarFull(ctx context.Context, cal gcal.Calendar, result
 	if limitHit || s.opts.TimeMin != "" || s.opts.TimeMax != "" {
 		finalToken = ""
 	}
-	if finalToken != "" {
-		if err := s.store.UpdateSourceSyncCursor(src.ID, finalToken); err != nil {
-			return fail(fmt.Errorf("update cursor: %w", err))
-		}
-	}
-	if err := s.store.CompleteSync(syncID, finalToken); err != nil {
-		return fail(fmt.Errorf("complete sync: %w", err))
-	}
-	if err := s.store.RecomputeConversationStats(src.ID); err != nil {
+	if err := s.store.RecomputeConversationStatsContext(ctx, src.ID); err != nil {
 		s.logger.Warn("recompute conversation stats failed", "calendar", cal.ID, "error", err)
 	}
-	_ = s.store.CheckpointWAL()
+	var completeErr error
+	if finalToken != "" {
+		completeErr = s.store.CompleteSyncAndUpdateSourceCursorContext(
+			ctx, syncID, src.ID, finalToken,
+		)
+	} else {
+		completeErr = s.store.CompleteSyncContext(ctx, syncID, finalToken)
+	}
+	if completeErr != nil {
+		return fail(fmt.Errorf("complete sync: %w", completeErr))
+	}
+	_ = s.store.CheckpointWALPassive(ctx)
 	s.logger.Info("calendar full sync complete",
 		"calendar", cal.ID, "events_processed", cp.MessagesProcessed,
 		"events_added", cp.MessagesAdded, "events_cancelled", cp.MessagesUpdated)
@@ -357,7 +376,7 @@ func encodeCalendarFullCheckpoint(pageToken string) string {
 	b, err := json.Marshal(calendarFullCheckpoint{
 		Kind:      calendarFullCheckpointKind,
 		PageToken: pageToken,
-	})
+	}, json.Deterministic(true))
 	if err != nil {
 		return ""
 	}
@@ -380,9 +399,9 @@ func decodeCalendarFullCheckpoint(raw sql.NullString) (string, bool) {
 
 // persistOne routes an event to ingest or cancellation handling and updates the
 // run result. Returns (added, cancelled).
-func (s *Syncer) persistOne(sourceID int64, cal gcal.Calendar, ev gcal.Event, result *Result) (bool, bool, error) {
+func (s *Syncer) persistOne(ctx context.Context, sourceID int64, cal gcal.Calendar, ev gcal.Event, result *Result) (bool, bool, error) {
 	if ev.IsCancelled() {
-		id, inserted, err := s.flagCancelled(sourceID, cal, ev)
+		id, inserted, err := s.flagCancelled(ctx, sourceID, cal, ev)
 		if err != nil {
 			return false, false, err
 		}
@@ -392,7 +411,7 @@ func (s *Syncer) persistOne(sourceID int64, cal gcal.Calendar, ev gcal.Event, re
 		}
 		return inserted, true, nil
 	}
-	id, err := s.ingestEvent(sourceID, cal, ev)
+	id, err := s.ingestEvent(ctx, sourceID, cal, ev)
 	if err != nil {
 		return false, false, err
 	}
@@ -481,16 +500,21 @@ func (s *Syncer) getOrCreateCalendarSource(
 ) (*store.Source, error) {
 	identifier := s.sourceIdentifier(cal)
 
-	sources, err := s.store.GetSourcesByTypeAndAccount(gcal.SourceType, s.opts.AccountEmail)
+	sources, err := s.store.GetSourcesByTypeAndAccountContext(ctx, gcal.SourceType, s.opts.AccountEmail)
 	if err != nil {
 		return nil, fmt.Errorf("find existing calendar sources: %w", err)
 	}
 
 	var source *store.Source
 	var migrate *store.Source
+	var retiredMatch bool
 	for _, src := range sources {
 		cfg := parseSourceConfig(src.SyncConfig)
 		if cfg.CalendarID != cal.ID {
+			continue
+		}
+		if src.MergedIntoSourceID != 0 {
+			retiredMatch = true
 			continue
 		}
 		if src.Identifier == identifier {
@@ -501,8 +525,11 @@ func (s *Syncer) getOrCreateCalendarSource(
 			migrate = src
 		}
 	}
+	if source == nil && migrate == nil && retiredMatch {
+		return nil, fmt.Errorf("calendar source %q is retired: %w", identifier, store.ErrSourceRetired)
+	}
 	if source == nil && migrate != nil {
-		if err := s.store.UpdateSourceIdentifier(migrate.ID, identifier); err != nil {
+		if err := s.store.UpdateSourceIdentifier(ctx, migrate.ID, identifier); err != nil {
 			return nil, fmt.Errorf("migrate calendar source identifier: %w", err)
 		}
 		migrate.Identifier = identifier
@@ -520,6 +547,39 @@ func (s *Syncer) getOrCreateCalendarSource(
 	return source, nil
 }
 
+// ValidateWritableCalendars refuses archive writes to calendars whose only
+// matching source has been retired. It performs no source migration or other
+// archive mutation, so callers can run it before changing the provider.
+func (s *Syncer) ValidateWritableCalendars(ctx context.Context, calendarIDs []string) error {
+	sources, err := s.store.GetSourcesByTypeAndAccountContext(ctx, gcal.SourceType, s.opts.AccountEmail)
+	if err != nil {
+		return fmt.Errorf("find existing calendar sources: %w", err)
+	}
+	for _, calendarID := range calendarIDs {
+		if calendarID == "" {
+			continue
+		}
+		retiredMatch := false
+		liveMatch := false
+		for _, src := range sources {
+			if parseSourceConfig(src.SyncConfig).CalendarID != calendarID {
+				continue
+			}
+			if src.MergedIntoSourceID != 0 {
+				retiredMatch = true
+				continue
+			}
+			liveMatch = true
+			break
+		}
+		if !liveMatch && retiredMatch {
+			identifier := s.opts.AccountEmail + "/" + calendarID
+			return fmt.Errorf("calendar source %q is retired: %w", identifier, store.ErrSourceRetired)
+		}
+	}
+	return nil
+}
+
 func (s *Syncer) confirmCalendarSourceIdentity(ctx context.Context, source *store.Source) error {
 	if err := s.store.AddAccountIdentityContext(
 		ctx,
@@ -532,28 +592,31 @@ func (s *Syncer) confirmCalendarSourceIdentity(ctx context.Context, source *stor
 	return nil
 }
 
-func (s *Syncer) updateCalendarSourceOAuthApp(sourceID int64, calendarID string) error {
+func (s *Syncer) updateCalendarSourceOAuthApp(ctx context.Context, sourceID int64, calendarID string) error {
 	if !s.shouldPersistOAuthApp() {
 		return nil
 	}
 	binding := sql.NullString{String: s.opts.OAuthApp, Valid: s.opts.OAuthApp != ""}
-	if err := s.store.UpdateSourceOAuthApp(sourceID, binding); err != nil {
+	if err := s.store.UpdateSourceOAuthApp(ctx, sourceID, binding); err != nil {
 		return fmt.Errorf("write oauth app for %s: %w", calendarID, err)
 	}
 	return nil
 }
 
-func (s *Syncer) updateExistingCalendarSourceOAuthApps() error {
+func (s *Syncer) updateExistingCalendarSourceOAuthApps(ctx context.Context) error {
 	if !s.shouldPersistOAuthApp() {
 		return nil
 	}
-	sources, err := s.store.GetSourcesByTypeAndAccount(gcal.SourceType, s.opts.AccountEmail)
+	sources, err := s.store.GetSourcesByTypeAndAccountContext(ctx, gcal.SourceType, s.opts.AccountEmail)
 	if err != nil {
 		return fmt.Errorf("enumerate calendar sources: %w", err)
 	}
 	for _, src := range sources {
+		if src.MergedIntoSourceID != 0 {
+			continue
+		}
 		cfg := parseSourceConfig(src.SyncConfig)
-		if err := s.updateCalendarSourceOAuthApp(src.ID, cfg.CalendarID); err != nil {
+		if err := s.updateCalendarSourceOAuthApp(ctx, src.ID, cfg.CalendarID); err != nil {
 			return err
 		}
 	}

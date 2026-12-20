@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"go.kenn.io/msgvault/internal/textimport"
+	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/ianaindex"
 )
 
@@ -21,8 +23,21 @@ type Contact struct {
 	Emails   []string // lowercased
 }
 
+// ParseFileOptions controls optional vCard projection behavior.
+// NormalizePhone receives the decoded phone candidate after tel URI and
+// phone-context assembly. A nil callback uses the package normalizer.
+type ParseFileOptions struct {
+	NormalizePhone func(string) string
+}
+
 // ParseFile reads a vCard file and projects its contact identity fields.
 func ParseFile(path string) ([]Contact, error) {
+	return ParseFileWithOptions(path, ParseFileOptions{})
+}
+
+// ParseFileWithOptions reads a vCard file and projects its contact identity
+// fields with optional phone normalization.
+func ParseFileWithOptions(path string, options ParseFileOptions) ([]Contact, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open vCard %q: %w", path, err)
@@ -32,6 +47,11 @@ func ParseFile(path string) ([]Contact, error) {
 	document, err := Decode(file)
 	if err != nil {
 		return nil, fmt.Errorf("decode vCard %q: %w", path, err)
+	}
+
+	normalize := options.NormalizePhone
+	if normalize == nil {
+		normalize = normalizePhone
 	}
 
 	contacts := make([]Contact, 0, len(document.Cards))
@@ -53,7 +73,7 @@ func ParseFile(path string) ([]Contact, error) {
 				if decodeErr != nil {
 					return nil, fmt.Errorf("decode TEL in %q: %w", path, decodeErr)
 				}
-				if normalized := normalizeLegacyPhone(strings.TrimSpace(phone)); normalized != "" {
+				if normalized := normalizeLegacyPhone(strings.TrimSpace(phone), normalize); normalized != "" {
 					contact.Phones = append(contact.Phones, normalized)
 				}
 			case strings.EqualFold(property.Name, "EMAIL"):
@@ -75,11 +95,41 @@ func ParseFile(path string) ([]Contact, error) {
 }
 
 func decodeLegacyText(property Property) (string, error) {
+	raw, err := DecodeLegacyRawValue(property)
+	if err != nil {
+		return "", err
+	}
+	return UnescapeText(raw)
+}
+
+// DecodeLegacyRawValue performs the legacy transfer and character-set
+// decoding while preserving vCard syntax escapes and structured delimiters.
+// Callers that need a TEXT value can apply UnescapeText afterwards; canonical
+// v4 rendering must keep those delimiters in values such as N and ADR.
+func DecodeLegacyRawValue(property Property) (string, error) {
+	raw, quotedPrintable, err := decodeLegacyTransfer(property)
+	if err != nil {
+		return "", err
+	}
+	if quotedPrintable {
+		raw = escapeDecodedLineBreaks(raw)
+	}
+	return raw, nil
+}
+
+// decodeLegacyTransfer undoes the quoted-printable transfer encoding and the
+// declared charset of a legacy value and reports whether it was
+// quoted-printable. Line breaks are left as decoded: a quoted-printable body
+// in a multibyte charset (UTF-16) carries CR and LF bytes inside its code
+// units, and rewriting them before the charset decode corrupts it, so callers
+// escape them only once the value is UTF-8.
+func decodeLegacyTransfer(property Property) (string, bool, error) {
 	raw := property.RawValue
-	if propertyIsQuotedPrintable(property) {
+	quotedPrintable := propertyIsQuotedPrintable(property)
+	if quotedPrintable {
 		decoded, err := DecodeQuotedPrintable(raw)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		raw = decoded
 	}
@@ -87,21 +137,45 @@ func decodeLegacyText(property Property) (string, error) {
 	if charset != "" && !strings.EqualFold(charset, "UTF-8") && !strings.EqualFold(charset, "UTF8") {
 		encoding, err := ianaindex.MIME.Encoding(charset)
 		if err != nil {
-			return "", fmt.Errorf("resolve charset %q: %w", charset, err)
+			return "", false, fmt.Errorf("resolve charset %q: %w", charset, err)
 		}
 		if encoding == nil {
-			return "", fmt.Errorf("charset %q is not supported", charset)
+			return "", false, fmt.Errorf("charset %q is not supported", charset)
 		}
 		decoded, err := encoding.NewDecoder().String(raw)
 		if err != nil {
-			return "", fmt.Errorf("decode charset %q: %w", charset, err)
+			return "", false, fmt.Errorf("decode charset %q: %w", charset, err)
 		}
 		raw = decoded
 	}
 	if !utf8.ValidString(raw) {
-		return "", errors.New("decoded text is not valid UTF-8")
+		if charset != "" {
+			return "", false, errors.New("decoded text is not valid UTF-8")
+		}
+		// vCard 2.1 leaves the charset of undeclared text to the producer, and
+		// ISO-8859-1 is what those producers wrote in practice. Every byte
+		// sequence decodes under it, so undeclared non-UTF-8 text is read as
+		// Latin-1 rather than refused, and the card stays canonicalizable.
+		decoded, err := charmap.ISO8859_1.NewDecoder().String(raw)
+		if err != nil {
+			return "", false, fmt.Errorf("decode undeclared legacy text as ISO-8859-1: %w", err)
+		}
+		raw = decoded
 	}
-	return UnescapeText(raw)
+	return raw, quotedPrintable, nil
+}
+
+// escapeDecodedLineBreaks turns the literal line breaks a quoted-printable
+// value may carry (=0D=0A in vCard 2.1 NOTE and ADR values) into the vCard
+// text escape, which is the only form a content line can hold them in. Only
+// line breaks are touched: structured delimiters and existing escapes pass
+// through untouched.
+func escapeDecodedLineBreaks(value string) string {
+	if !strings.ContainsAny(value, "\r\n") {
+		return value
+	}
+	replacer := strings.NewReplacer("\r\n", "\\n", "\r", "\\n", "\n", "\\n")
+	return replacer.Replace(value)
 }
 
 func propertyCharset(property Property) string {
@@ -138,30 +212,59 @@ func normalizePhone(raw string) string {
 	return normalized
 }
 
-func normalizeLegacyPhone(raw string) string {
-	if len(raw) < len("tel:") || !strings.EqualFold(raw[:len("tel:")], "tel:") {
-		return normalizePhone(raw)
-	}
+func normalizeLegacyPhone(raw string, normalize func(string) string) string {
+	subscriber, _ := decodeTelephoneEndpoint(raw)
+	return normalize(subscriber)
+}
 
+func decodeTelephoneEndpoint(raw string) (string, []string) {
+	if len(raw) < len("tel:") || !strings.EqualFold(raw[:len("tel:")], "tel:") {
+		return raw, nil
+	}
 	parts := strings.Split(raw[len("tel:"):], ";")
 	subscriber, err := url.PathUnescape(parts[0])
 	if err != nil {
-		return ""
+		return "", nil
 	}
-	if strings.HasPrefix(subscriber, "+") {
-		return normalizePhone(subscriber)
-	}
-
+	var parameters []string
 	for _, part := range parts[1:] {
 		name, value, found := strings.Cut(part, "=")
-		if !found || !strings.EqualFold(name, "phone-context") {
+		decoded, err := url.PathUnescape(value)
+		if err != nil {
+			if found && strings.EqualFold(name, "phone-context") && !strings.HasPrefix(subscriber, "+") {
+				return "", nil
+			}
+			decoded = value
+		}
+		name = strings.ToLower(name)
+		if found && name == "phone-context" && strings.HasPrefix(decoded, "+") {
+			if !strings.HasPrefix(subscriber, "+") {
+				subscriber = decoded + subscriber
+			}
 			continue
 		}
-		context, err := url.PathUnescape(value)
-		if err != nil || !strings.HasPrefix(context, "+") {
-			return ""
+		if found && name == "phone-context" {
+			if !strings.HasPrefix(subscriber, "+") {
+				return "", nil
+			}
+			decoded = strings.ToLower(decoded)
 		}
-		return normalizePhone(context + subscriber)
+		if found {
+			name += "=" + decoded
+		}
+		parameters = append(parameters, name)
 	}
-	return normalizePhone(subscriber)
+	slices.Sort(parameters)
+	return subscriber, parameters
+}
+
+// TelephoneParameters returns endpoint parameters after numeric phone-context assembly.
+func TelephoneParameters(raw string) []string {
+	_, parameters := decodeTelephoneEndpoint(strings.TrimSpace(raw))
+	return parameters
+}
+
+// TelephoneNumber extracts the subscriber and phone context without URI parameters.
+func TelephoneNumber(raw string) string {
+	return normalizeLegacyPhone(strings.TrimSpace(raw), func(value string) string { return value })
 }

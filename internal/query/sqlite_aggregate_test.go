@@ -1,7 +1,6 @@
 package query
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -11,6 +10,7 @@ import (
 )
 
 func TestAggregations(t *testing.T) {
+	t.Parallel()
 	type testCase struct {
 		name    string
 		aggName string
@@ -70,7 +70,69 @@ func TestAggregations(t *testing.T) {
 	}
 }
 
+func TestAggregateByTime_AttachmentPlan(t *testing.T) {
+	t.Parallel()
+	t.Run("DateFilter", func(t *testing.T) {
+		env := newTestEnv(t)
+		opts := DefaultAggregateOptions()
+		opts.After = new(time.Date(2024, 1, 16, 0, 0, 0, 0, time.UTC))
+		opts.Before = new(time.Date(2024, 1, 17, 0, 0, 0, 0, time.UTC))
+
+		plan := aggregatePlan(t, env, opts)
+		assert.Contains(t, plan, "idx_attachments_message", plan)
+		assert.NotContains(t, plan, "SCAN attachments", plan)
+	})
+
+	t.Run("Unfiltered", func(t *testing.T) {
+		env := newTestEnv(t)
+		plan := aggregatePlan(t, env, DefaultAggregateOptions())
+		assert.Contains(t, plan, "SCAN attachments", plan)
+	})
+}
+
+func aggregatePlan(t *testing.T, env *testEnv, opts AggregateOptions) string {
+	t.Helper()
+	conditions, args := optsToFilterConditions(env.Engine.dialect, opts, "m.")
+	conditions = append(conditions, emailOnlyFilterM)
+	dim, err := aggDimensionForView(env.Engine.dialect, ViewTime, opts.TimeGranularity)
+	require.NoError(t, err)
+	sort, err := sortClause(opts)
+	require.NoError(t, err)
+	sqlText := buildAggregateSQL(dim, "", conditions, sort)
+	return dbtest.ExplainQueryPlan(t, env.DB, sqlText, append(args, 100)...)
+}
+
+func TestAggregateByLabel_AttachmentFields(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+
+	// Message 2 has two attachments and both INBOX and IMPORTANT labels.
+	for _, filtered := range []bool{false, true} {
+		opts := DefaultAggregateOptions()
+		if filtered {
+			opts.After = new(time.Date(2024, 1, 16, 0, 0, 0, 0, time.UTC))
+			opts.Before = new(time.Date(2024, 1, 17, 0, 0, 0, 0, time.UTC))
+		}
+		rows, err := env.Engine.Aggregate(env.Ctx, ViewLabels, opts)
+		require.NoError(t, err)
+		want := map[string][2]int64{
+			"INBOX":     {35000, 3},
+			"IMPORTANT": {15000, 2},
+			"Work":      {20000, 1},
+		}
+		if filtered {
+			want = map[string][2]int64{"INBOX": {15000, 2}, "IMPORTANT": {15000, 2}}
+		}
+		got := make(map[string][2]int64, len(rows))
+		for _, row := range rows {
+			got[row.Key] = [2]int64{row.AttachmentSize, row.AttachmentCount}
+		}
+		assert.Equal(t, want, got, "filtered=%t", filtered)
+	}
+}
+
 func TestAggregateDefaultExcludesCalendarEvents(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	calendarSenderID := env.AddParticipant(dbtest.ParticipantOpts{
 		Email:       new("calendar@example.com"),
@@ -97,6 +159,7 @@ func TestAggregateDefaultExcludesCalendarEvents(t *testing.T) {
 }
 
 func TestSubAggregateDefaultExcludesCalendarEvents(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	aliceID := env.MustLookupParticipant("alice@example.com")
 	calendarRecipientID := env.AddParticipant(dbtest.ParticipantOpts{
@@ -126,6 +189,7 @@ func TestSubAggregateDefaultExcludesCalendarEvents(t *testing.T) {
 }
 
 func TestAggregateExplicitEmailMessageTypeIncludesLegacyRows(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	legacySenderID := env.AddParticipant(dbtest.ParticipantOpts{
 		Email:       new("legacy@example.com"),
@@ -139,7 +203,7 @@ func TestAggregateExplicitEmailMessageTypeIncludesLegacyRows(t *testing.T) {
 		FromID:  legacySenderID,
 		ToIDs:   []int64{bobID},
 	})
-	_, err := env.DB.Exec(`UPDATE messages SET message_type = '' WHERE id = ?`, legacyMessageID)
+	_, err := env.DB.ExecContext(t.Context(), `UPDATE messages SET message_type = '' WHERE id = ?`, legacyMessageID)
 	require.NoError(t, err, "clear message_type")
 
 	opts := DefaultAggregateOptions()
@@ -156,6 +220,7 @@ func TestAggregateExplicitEmailMessageTypeIncludesLegacyRows(t *testing.T) {
 }
 
 func TestAggregateBySenderName_FallbackToEmail(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	noNameID := env.AddParticipant(dbtest.ParticipantOpts{Email: new("noname@test.com"), DisplayName: nil, Domain: "test.com"})
@@ -174,6 +239,7 @@ func TestAggregateBySenderName_FallbackToEmail(t *testing.T) {
 // both empty/NULL but phone_number is set. They must surface under the phone
 // number, not vanish from the SenderNames aggregate.
 func TestAggregateBySenderName_FallbackToPhone(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	phoneOnlyID := env.AddParticipant(dbtest.ParticipantOpts{
@@ -194,6 +260,7 @@ func TestAggregateBySenderName_FallbackToPhone(t *testing.T) {
 
 // TestAggregateByRecipientName_FallbackToPhone is the recipient-side analog.
 func TestAggregateByRecipientName_FallbackToPhone(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	phoneOnlyID := env.AddParticipant(dbtest.ParticipantOpts{
@@ -216,6 +283,7 @@ func TestAggregateByRecipientName_FallbackToPhone(t *testing.T) {
 }
 
 func TestAggregateBySenderName_EmptyStringFallback(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
@@ -250,6 +318,7 @@ func TestAggregateBySenderName_EmptyStringFallback(t *testing.T) {
 // sends under many author names over time; crediting all of its traffic to
 // one arbitrary stored name misrepresents the data (see break-test F4).
 func TestAggregateBySenderName_PerMessageNames(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
@@ -284,6 +353,7 @@ func TestAggregateBySenderName_PerMessageNames(t *testing.T) {
 // TestAggregateByRecipientName_PerMessageNames is the recipient-side analog of
 // TestAggregateBySenderName_PerMessageNames.
 func TestAggregateByRecipientName_PerMessageNames(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
@@ -314,6 +384,7 @@ func TestAggregateByRecipientName_PerMessageNames(t *testing.T) {
 }
 
 func TestAggregateByTime(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	opts := DefaultAggregateOptions()
@@ -329,7 +400,73 @@ func TestAggregateByTime(t *testing.T) {
 	})
 }
 
+// TestSQLiteEngine_ListsAggregateAndDrill catches a scalar list dimension
+// being treated like a label join, which would multiply its counts or apply a
+// substring drill predicate.
+func TestSQLiteEngine_ListsAggregateAndDrill(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	env := newTestEnv(t)
+	_, err := env.DB.ExecContext(t.Context(), `UPDATE messages SET list_id = CASE id
+		WHEN 1 THEN '<dev_1@example.test>'
+		WHEN 2 THEN '<DEV_1@EXAMPLE.TEST>'
+		WHEN 3 THEN '<devA1@example.test>'
+		WHEN 4 THEN ''
+		ELSE NULL END`)
+	require.NoError(err)
+
+	rows, err := env.Engine.Aggregate(env.Ctx, ViewLists, DefaultAggregateOptions())
+	require.NoError(err)
+	assertAggregateCounts(t, rows, map[string]int64{
+		"<DEV_1@EXAMPLE.TEST>": 2,
+		"<devA1@example.test>": 1,
+	})
+	announceRow := requireAggregateRow(t, rows, "<DEV_1@EXAMPLE.TEST>")
+	assert.Equal(int64(3000), announceRow.TotalSize)
+	assert.Equal(int64(15000), announceRow.AttachmentSize)
+	assert.Equal(int64(2), announceRow.AttachmentCount)
+	assert.Equal(int64(2), announceRow.TotalUnique)
+
+	filter := MessageFilter{ListID: "<DEV_1@EXAMPLE.TEST>"}
+	messages, err := env.Engine.ListMessages(env.Ctx, filter)
+	require.NoError(err)
+	assert.Len(messages, 2)
+	assert.ElementsMatch([]int64{1, 2}, []int64{messages[0].ID, messages[1].ID})
+
+	labels, err := env.Engine.SubAggregate(env.Ctx, filter, ViewLabels, DefaultAggregateOptions())
+	require.NoError(err)
+	assertAggregateCounts(t, labels, map[string]int64{"INBOX": 2, "IMPORTANT": 1, "Work": 1})
+}
+
+// TestSQLiteEngine_ListsUnicodeCaseFold catches SQLite's built-in LOWER being
+// used for List-Id grouping or exact drill predicates. SQLite LOWER is ASCII
+// only, so the two spellings must be folded by the registered Unicode helper.
+func TestSQLiteEngine_ListsUnicodeCaseFold(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	env := newTestEnv(t)
+	_, err := env.DB.ExecContext(t.Context(), `UPDATE messages SET list_id = CASE id
+		WHEN 1 THEN '<ÉCOLE@example.test>'
+		WHEN 2 THEN '<école@example.test>'
+		ELSE NULL END`)
+	require.NoError(err)
+
+	rows, err := env.Engine.Aggregate(env.Ctx, ViewLists, DefaultAggregateOptions())
+	require.NoError(err)
+	require.Len(rows, 1)
+	assert.Equal(int64(2), rows[0].Count)
+
+	messages, err := env.Engine.ListMessages(
+		env.Ctx, MessageFilter{ListID: "<école@example.test>"})
+	require.NoError(err)
+	require.Len(messages, 2)
+	assert.ElementsMatch([]int64{1, 2}, []int64{messages[0].ID, messages[1].ID})
+}
+
 func TestAggregateWithDateFilter(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	opts := DefaultAggregateOptions()
@@ -346,6 +483,7 @@ func TestAggregateWithDateFilter(t *testing.T) {
 }
 
 func TestSortingOptions(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	t.Run("SortBySizeDesc", func(t *testing.T) {
@@ -373,6 +511,7 @@ func TestSortingOptions(t *testing.T) {
 }
 
 func TestWithAttachmentsOnlyAggregate(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	opts := DefaultAggregateOptions()
@@ -399,6 +538,7 @@ func TestWithAttachmentsOnlyAggregate(t *testing.T) {
 // =============================================================================
 
 func TestSubAggregates(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name   string
 		filter MessageFilter
@@ -453,7 +593,81 @@ func TestSubAggregates(t *testing.T) {
 	}
 }
 
+func TestSQLiteEngine_SubAggregateSourceScopePrecedence(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	sourceOne := int64(1)
+	sourceTwo := env.AddSource(dbtest.SourceOpts{Identifier: "scope@example.com"})
+	senderID := env.AddParticipant(dbtest.ParticipantOpts{
+		Email: new("scope-sender@example.com"), DisplayName: new("Scope Sender"), Domain: "example.com",
+	})
+	conversationID := env.AddConversation(dbtest.ConversationOpts{SourceID: sourceTwo, Title: "Scoped"})
+	env.AddMessage(dbtest.MessageOpts{
+		SourceID: sourceTwo, ConversationID: conversationID, FromID: senderID,
+		Subject: "Scoped message", SentAt: "2024-06-01 10:00:00",
+	})
+
+	sourceTwoID := sourceTwo
+	cases := []struct {
+		name   string
+		filter MessageFilter
+		opts   AggregateOptions
+		want   []aggExpectation
+	}{
+		{
+			name:   "option multi overrides filter single",
+			filter: MessageFilter{SourceID: &sourceOne, Sender: "scope-sender@example.com"},
+			opts:   AggregateOptions{SourceIDs: []int64{sourceTwo}},
+			want:   []aggExpectation{{"scope-sender@example.com", 1}},
+		},
+		{
+			name:   "option single overrides filter multi",
+			filter: MessageFilter{SourceIDs: []int64{sourceOne}, Sender: "scope-sender@example.com"},
+			opts:   AggregateOptions{SourceID: &sourceTwoID},
+			want:   []aggExpectation{{"scope-sender@example.com", 1}},
+		},
+		{
+			name:   "option single overrides empty filter",
+			filter: MessageFilter{SourceIDs: []int64{}, Sender: "scope-sender@example.com"},
+			opts:   AggregateOptions{SourceID: &sourceTwoID},
+			want:   []aggExpectation{{"scope-sender@example.com", 1}},
+		},
+		{
+			name:   "explicit empty option overrides filter",
+			filter: MessageFilter{SourceID: &sourceTwo, Sender: "scope-sender@example.com"},
+			opts:   AggregateOptions{SourceIDs: []int64{}},
+			want:   nil,
+		},
+		{
+			name:   "filter remains when options are nil",
+			filter: MessageFilter{SourceID: &sourceTwo, Sender: "scope-sender@example.com"},
+			opts:   DefaultAggregateOptions(),
+			want:   []aggExpectation{{"scope-sender@example.com", 1}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := assert.New(t)
+			require := require.New(t)
+			filter := tc.filter
+			opts := DefaultAggregateOptions()
+			opts.SourceID = tc.opts.SourceID
+			opts.SourceIDs = tc.opts.SourceIDs
+			rows, err := env.Engine.SubAggregate(env.Ctx, filter, ViewSenders, opts)
+			require.NoError(err, "SubAggregate")
+			assertAggRows(t, rows, tc.want)
+			if tc.filter.SourceID != nil {
+				require.NotNil(filter.SourceID)
+				assert.Equal(*tc.filter.SourceID, *filter.SourceID)
+			}
+			assert.Equal(tc.filter.SourceIDs, filter.SourceIDs)
+		})
+	}
+}
+
 func TestSubAggregate_MatchEmptySenderName(t *testing.T) {
+	t.Parallel()
 	env := newTestEnvWithEmptyBuckets(t)
 
 	filter := MessageFilter{EmptyValueTargets: map[ViewType]bool{ViewSenderNames: true}}
@@ -468,6 +682,7 @@ func TestSubAggregate_MatchEmptySenderName(t *testing.T) {
 }
 
 func TestSubAggregateIncludesDeletedMessages(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	filter := MessageFilter{Sender: "alice@example.com"}
@@ -492,6 +707,7 @@ func TestSubAggregateIncludesDeletedMessages(t *testing.T) {
 }
 
 func TestHideDeletedFromSourceAggregate(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	env := newTestEnv(t)
@@ -541,6 +757,7 @@ func TestHideDeletedFromSourceAggregate(t *testing.T) {
 }
 
 func TestSubAggregateByTime(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	env := newTestEnv(t)
 
@@ -566,6 +783,7 @@ func TestSubAggregateByTime(t *testing.T) {
 // =============================================================================
 
 func TestAggregateByRecipientName_FallbackToEmail(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	// Resolve participant IDs dynamically to avoid coupling to seed order.
@@ -581,6 +799,7 @@ func TestAggregateByRecipientName_FallbackToEmail(t *testing.T) {
 }
 
 func TestAggregateByRecipientName_EmptyStringFallback(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	// Resolve participant IDs dynamically to avoid coupling to seed order.
@@ -607,6 +826,7 @@ func TestAggregateByRecipientName_EmptyStringFallback(t *testing.T) {
 // TestSQLiteEngine_Aggregate_InvalidViewType verifies that invalid ViewType values
 // return a clear error from the Aggregate API.
 func TestSQLiteEngine_Aggregate_InvalidViewType(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	tests := []struct {
@@ -630,6 +850,8 @@ func TestSQLiteEngine_Aggregate_InvalidViewType(t *testing.T) {
 // (e.g., two labels with equal counts), results are sorted deterministically by key ASC.
 // This prevents flaky tests and non-deterministic UI ordering.
 func TestAggregateDeterministicOrderOnTies(t *testing.T) {
+	t.Parallel()
+	dbtest.SkipIfPostgres(t, "SQLite fixtures require SQLite")
 	tdb := dbtest.NewTestDB(t, "../store/schema.sql")
 
 	// Create minimal test data using helpers, explicitly threading IDs to avoid
@@ -659,7 +881,7 @@ func TestAggregateDeterministicOrderOnTies(t *testing.T) {
 	env := &testEnv{
 		TestDB: tdb,
 		Engine: NewSQLiteEngine(tdb.DB),
-		Ctx:    context.Background(),
+		Ctx:    t.Context(),
 	}
 
 	// Default sort is by count DESC. Both labels have count=1, so they should
@@ -678,6 +900,7 @@ func TestAggregateDeterministicOrderOnTies(t *testing.T) {
 // TestAggregateByLabel_WithSearchQuery verifies that label: search in the
 // Labels aggregate view only shows matching labels (case-insensitive substring).
 func TestAggregateByLabel_WithSearchQuery(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	tests := []struct {
@@ -724,9 +947,54 @@ func TestAggregateByLabel_WithSearchQuery(t *testing.T) {
 	}
 }
 
+func TestAggregateLabelSearchStatsMatchRepeatedFilterRows(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	env := newTestEnv(t)
+	searchQuery := "label:work label:important"
+
+	rows, err := env.Engine.Aggregate(env.Ctx, ViewLabels,
+		AggregateOptions{SearchQuery: searchQuery})
+	require.NoError(err)
+	assertAggRows(t, rows, []aggExpectation{{"Work", 2}, {"IMPORTANT", 1}})
+
+	stats, err := env.Engine.GetTotalStats(env.Ctx, StatsOptions{
+		SearchQuery: searchQuery,
+		SearchScope: true,
+		GroupBy:     ViewLabels,
+	})
+	require.NoError(err)
+	assert.Equal(int64(3), stats.MessageCount)
+}
+
+func TestAggregateLabelSearchStatsCorrelateFilterAndText(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	needle := env.AddLabel(dbtest.LabelOpts{Name: "Needle"})
+	env.AddMessageLabel(1, needle)
+	workNeedle := env.AddLabel(dbtest.LabelOpts{Name: "Work Needle"})
+	env.AddMessageLabel(2, workNeedle)
+	searchQuery := "label:Work Needle"
+
+	rows, err := env.Engine.Aggregate(env.Ctx, ViewLabels,
+		AggregateOptions{SearchQuery: searchQuery})
+	require.NoError(t, err)
+	assertAggRows(t, rows, []aggExpectation{{"Work Needle", 1}})
+
+	stats, err := env.Engine.GetTotalStats(env.Ctx, StatsOptions{
+		SearchQuery: searchQuery,
+		SearchScope: true,
+		GroupBy:     ViewLabels,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), stats.MessageCount)
+}
+
 // TestSubAggregate_WithSearchQuery verifies that SubAggregate applies
 // SearchQuery to filter results (not silently dropped).
 func TestSubAggregate_WithSearchQuery(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	// SubAggregate by Labels under sender alice, search "work"
@@ -742,9 +1010,80 @@ func TestSubAggregate_WithSearchQuery(t *testing.T) {
 	assert.Equal(t, "Work", rows[0].Key)
 }
 
+func TestAggregateSearchMatchesDisplayedKeysAndStats(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		query   string
+		wantKey string
+		view    ViewType
+		setup   func(*testEnv)
+	}{
+		{
+			name:    "label",
+			query:   "LabelOnly Needle",
+			wantKey: "LabelOnly Needle",
+			view:    ViewLabels,
+			setup: func(env *testEnv) {
+				labelID := env.AddLabel(dbtest.LabelOpts{Name: "LabelOnly Needle"})
+				env.AddMessageLabel(1, labelID)
+				env.AddMessageLabel(2, env.AddLabel(dbtest.LabelOpts{Name: "LabelOnly"}))
+				env.AddMessageLabel(2, env.AddLabel(dbtest.LabelOpts{Name: "Needle"}))
+			},
+		},
+		{
+			name:    "sender name",
+			query:   "SenderNameOnlyNeedle",
+			wantKey: "SenderNameOnlyNeedle",
+			view:    ViewSenderNames,
+			setup: func(env *testEnv) {
+				env.SetFromName(1, "SenderNameOnlyNeedle")
+			},
+		},
+		{
+			name:    "recipient name",
+			query:   "RecipientNameOnlyNeedle",
+			wantKey: "RecipientNameOnlyNeedle",
+			view:    ViewRecipientNames,
+			setup: func(env *testEnv) {
+				env.SetRecipientName(1, env.MustLookupParticipant("bob@company.org"), "RecipientNameOnlyNeedle")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+
+			env := newTestEnv(t)
+			env.EnableFTS()
+			tt.setup(env)
+			filter := MessageFilter{MessageType: messageTypeEmail}
+
+			rows, err := env.Engine.SubAggregate(env.Ctx, filter, tt.view,
+				AggregateOptions{SearchQuery: tt.query})
+			require.NoError(err)
+			require.Len(rows, 1)
+			assert.Equal(tt.wantKey, rows[0].Key)
+			assert.Equal(int64(1), rows[0].Count)
+
+			stats, err := env.Engine.GetTotalStats(env.Ctx, StatsOptions{
+				Filter:      &filter,
+				SearchQuery: tt.query,
+				SearchScope: true,
+				GroupBy:     tt.view,
+			})
+			require.NoError(err)
+			assert.Equal(int64(1), stats.MessageCount)
+		})
+	}
+}
+
 // TestEscapeSQLiteLike verifies that wildcard characters are escaped
 // so they match literally in label search.
 func TestEscapeSQLiteLike(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		input, want string
 	}{
@@ -765,6 +1104,7 @@ func TestEscapeSQLiteLike(t *testing.T) {
 // recipients. Message 1 has to:bob AND to:carol; a search matching both
 // must still count message 1 once.
 func TestAggregateBySender_RecipientFilterNoOvercount(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	opts := DefaultAggregateOptions()
@@ -785,6 +1125,7 @@ func TestAggregateBySender_RecipientFilterNoOvercount(t *testing.T) {
 // TestSQLiteEngine_SubAggregate_InvalidViewType verifies that invalid ViewType values
 // return a clear error from the SubAggregate API.
 func TestSQLiteEngine_SubAggregate_InvalidViewType(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	tests := []struct {

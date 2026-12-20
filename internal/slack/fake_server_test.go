@@ -71,12 +71,13 @@ func (m *fakeMsg) toJSON() map[string]any {
 }
 
 type fakeConv struct {
-	ID      string
-	Name    string
-	Kind    string // "public" | "private" | "mpim" | "im"
-	IMUser  string // peer for im
-	Members []string
-	Msgs    []fakeMsg // top-level messages, oldest → newest
+	ID        string
+	Name      string
+	Kind      string // "public" | "private" | "mpim" | "im"
+	IMUser    string // peer for im
+	Members   []string
+	Msgs      []fakeMsg // top-level messages, oldest → newest
+	NotMember bool
 }
 
 func (c *fakeConv) toJSON() map[string]any {
@@ -135,15 +136,20 @@ func (c *fakeConv) findRoot(ts string) *fakeMsg {
 type fakeSlack struct {
 	t        *testing.T
 	pageSize int
+	scopes   string
 
 	mu    sync.Mutex
 	users []map[string]any
 	convs []*fakeConv
 	// failHistory / failReplies / failMembers make the named channel / root
 	// ts answer a method error (a non-retryable fetch failure).
-	failHistory map[string]bool
-	failReplies map[string]bool
-	failMembers map[string]bool
+	failHistory  map[string]bool
+	notInChannel map[string]bool
+	failReplies  map[string]bool
+	failMembers  map[string]bool
+	// unreadableReplies makes conversations.replies answer
+	// channel_not_found for the named channel while history still reads.
+	unreadableReplies map[string]bool
 	// failSearch makes search.messages answer a method error.
 	failSearch bool
 	// searchMissingScope makes search.messages answer missing_scope (a
@@ -186,6 +192,13 @@ type fakeSlack struct {
 	// conversations.history request (test-side fault injection at a
 	// deterministic mid-run point).
 	onHistory func(channelID string)
+	// onHistoryReq, when set, runs synchronously at the top of each
+	// conversations.history request with the channel, cursor, and oldest
+	// parameters (f.mu held — do not lock).
+	onHistoryReq func(channelID, cursor, oldest string)
+	// onReplies, when set, runs synchronously at the top of each
+	// conversations.replies request (f.mu held — do not lock).
+	onReplies func(channelID, rootTS string)
 	// onSearch, when set, runs synchronously at the top of each
 	// search.messages request (f.mu held — do not lock).
 	onSearch func(query string, page int)
@@ -200,7 +213,8 @@ func newFakeSlack(t *testing.T) *fakeSlack {
 	t.Helper()
 	return &fakeSlack{
 		t: t, pageSize: 3,
-		failHistory: map[string]bool{}, failReplies: map[string]bool{},
+		scopes:      "channels:read,channels:history,groups:read,groups:history,im:read,im:history,mpim:read,mpim:history,users:read,users:read.email,files:read,search:read",
+		failHistory: map[string]bool{}, notInChannel: map[string]bool{}, failReplies: map[string]bool{},
 		failMembers: map[string]bool{}, searchHidden: map[string]bool{},
 		searchTruncateDays:    map[string]bool{},
 		searchSnapshots:       map[string][]searchHit{},
@@ -241,6 +255,7 @@ func (f *fakeSlack) serve() *httptest.Server {
 	})
 	mux.HandleFunc("/users.list", f.handleUsersList)
 	mux.HandleFunc("/users.conversations", f.handleUsersConversations)
+	mux.HandleFunc("/conversations.list", f.handleUsersConversations)
 	mux.HandleFunc("/conversations.members", f.handleMembers)
 	mux.HandleFunc("/conversations.history", f.handleHistory)
 	mux.HandleFunc("/conversations.replies", f.handleReplies)
@@ -249,6 +264,7 @@ func (f *fakeSlack) serve() *httptest.Server {
 	// the mutex held, so it must not lock).
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
+		w.Header().Set("X-Oauth-Scopes", f.scopes)
 		limited := f.rateLimit429s > 0
 		if limited {
 			f.rateLimit429s--
@@ -322,6 +338,13 @@ func (f *fakeSlack) handleUsersConversations(w http.ResponseWriter, r *http.Requ
 	defer f.mu.Unlock()
 	channels := make([]map[string]any, 0, len(f.convs))
 	for _, c := range f.convs {
+		if r.URL.Path == "/users.conversations" && c.NotMember {
+			continue
+		}
+		kind := map[string]string{"": "public_channel", "public": "public_channel", "private": "private_channel", "im": "im", "mpim": "mpim"}[c.Kind]
+		if !slices.Contains(strings.Split(r.FormValue("types"), ","), kind) {
+			continue
+		}
 		channels = append(channels, c.toJSON())
 	}
 	from, to, next := f.page(r, len(channels))
@@ -384,9 +407,16 @@ func (f *fakeSlack) handleHistory(w http.ResponseWriter, r *http.Request) {
 	if f.onHistory != nil {
 		f.onHistory(r.FormValue("channel"))
 	}
+	if f.onHistoryReq != nil {
+		f.onHistoryReq(r.FormValue("channel"), r.FormValue("cursor"), r.FormValue("oldest"))
+	}
 	c := f.conv(r.FormValue("channel"))
 	if c == nil {
 		f.replyErr(w, "channel_not_found")
+		return
+	}
+	if f.notInChannel[c.ID] {
+		f.replyErr(w, "not_in_channel")
 		return
 	}
 	if f.failHistory[c.ID] {
@@ -418,9 +448,16 @@ func (f *fakeSlack) handleReplies(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.onReplies != nil {
+		f.onReplies(r.FormValue("channel"), r.FormValue("ts"))
+	}
 	c := f.conv(r.FormValue("channel"))
-	if c == nil {
+	if c == nil || f.unreadableReplies[r.FormValue("channel")] {
 		f.replyErr(w, "channel_not_found")
+		return
+	}
+	if f.notInChannel[c.ID] {
+		f.replyErr(w, "not_in_channel")
 		return
 	}
 	rootTS := r.FormValue("ts")

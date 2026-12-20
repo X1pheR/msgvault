@@ -14,6 +14,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/msgvault/internal/attachmentpolicy"
 	internalexport "go.kenn.io/msgvault/internal/export"
 	internalmime "go.kenn.io/msgvault/internal/mime"
 	"go.kenn.io/msgvault/internal/store"
@@ -27,10 +28,11 @@ const (
 )
 
 type mediaFixture struct {
-	store     *store.Store
-	sourceID  int64
-	messageID int64
-	dir       string
+	store          *store.Store
+	sourceID       int64
+	conversationID int64
+	messageID      int64
+	dir            string
 }
 
 func newMediaFixture(t *testing.T) mediaFixture {
@@ -53,7 +55,7 @@ func newMediaFixture(t *testing.T) mediaFixture {
 		},
 	})
 	require.NoError(t, err)
-	return mediaFixture{store: st, sourceID: source.ID, messageID: messageID, dir: t.TempDir()}
+	return mediaFixture{store: st, sourceID: source.ID, conversationID: conversationID, messageID: messageID, dir: t.TempDir()}
 }
 
 func testDiscordAttachment(rawURL string, size int64) Attachment {
@@ -70,7 +72,7 @@ func testDiscordAttachment(rawURL string, size int64) Attachment {
 }
 
 func pendingDiscordRef(rawURL string) store.AttachmentRef {
-	return mapAttachments([]Attachment{testDiscordAttachment(rawURL, 0)})[0]
+	return mapAttachments([]Attachment{testDiscordAttachment(rawURL, 0)}, 0)[0]
 }
 
 func requirePendingDiscordAttachment(t *testing.T, f mediaFixture, rawURL string) {
@@ -102,7 +104,7 @@ func TestMediaArchiverStoresAttachmentAfterDurableMarker(t *testing.T) {
 	observed := make(chan observation, 1)
 	var rawURL string
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		refs, err := f.store.MessageDiscordAttachments(f.messageID)
+		refs, err := f.store.MessageDiscordAttachmentsContext(t.Context(), f.messageID)
 		marker := refs["discord:"+mediaTestAttachmentID]
 		observed <- observation{
 			authorization: r.Header.Get("Authorization"),
@@ -116,7 +118,8 @@ func TestMediaArchiverStoresAttachmentAfterDurableMarker(t *testing.T) {
 	rawURL = cdn.URL + "/attachments/301/401/archive%20image.png?ex=123&is=456&hm=secret-signature"
 	archiver := newTestArchiver(t, f, nil, 1<<20, cdn)
 	result, err := archiver.PersistAttachments(
-		context.Background(), f.messageID, []Attachment{testDiscordAttachment(rawURL, int64(len(content)))},
+		t.Context(), f.messageID, []Attachment{testDiscordAttachment(rawURL, int64(len(content)))},
+		0,
 	)
 	require.NoError(err)
 	require.Len(result.Items, 1)
@@ -133,11 +136,113 @@ func TestMediaArchiverStoresAttachmentAfterDurableMarker(t *testing.T) {
 	assert.NotEmpty(ref.ContentHash)
 	assert.Equal(len(content), ref.Size)
 	assert.Equal("image", ref.MediaType)
+	assert.Equal(store.AttachmentRoleStandalone, ref.Role)
+	assert.Equal(store.AttachmentRoleSourceProviderExplicit, ref.RoleSource)
 	assert.EqualValues(640, ref.Width)
 	assert.EqualValues(480, ref.Height)
 	stored, err := os.ReadFile(filepath.Join(f.dir, filepath.FromSlash(ref.StoragePath)))
 	require.NoError(err)
 	assert.Equal(content, stored)
+}
+
+func TestMediaArchiverPolicySkipsWithoutFetch(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := newMediaFixture(t)
+	var requests atomic.Int64
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write([]byte("must not download"))
+	}))
+	defer cdn.Close()
+
+	archiver := newTestArchiver(t, f, nil, 1<<20, cdn)
+	archiver.SetPolicy(
+		attachmentpolicy.Policy{Scope: attachmentpolicy.ScopeDirect, MaxBytes: 1 << 20},
+		attachmentpolicy.Conversation{Type: "channel", ParticipantCount: 20},
+	)
+	result, err := archiver.PersistAttachments(t.Context(), f.messageID, []Attachment{
+		testDiscordAttachment(cdn.URL+"/attachments/301/401/policy.png", 5),
+	}, 0)
+	require.NoError(err)
+	require.Len(result.Items, 1)
+	assert.Equal(MediaSkipped, result.Items[0].Outcome)
+	assert.Zero(requests.Load())
+
+	refs, err := f.store.MessageDiscordAttachments(f.messageID)
+	require.NoError(err)
+	ref := refs["discord:"+mediaTestAttachmentID]
+	assert.Equal(attachmentpolicy.StateSkipped, ref.State)
+	assert.Equal(attachmentpolicy.SkipPolicyScope, ref.SkipReason)
+}
+
+func TestMediaArchiverReuseKeepsStoredState(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := newMediaFixture(t)
+	content := []byte("stored once")
+	var requests atomic.Int32
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write(content)
+	}))
+	defer cdn.Close()
+	rawURL := cdn.URL + "/attachments/301/401/stored.bin"
+	archiver := newTestArchiver(t, f, nil, 1<<20, cdn)
+
+	_, err := archiver.PersistAttachments(t.Context(), f.messageID, []Attachment{
+		testDiscordAttachment(rawURL, int64(len(content))),
+	}, 0)
+	require.NoError(err)
+	_, err = archiver.PersistAttachments(t.Context(), f.messageID, []Attachment{
+		testDiscordAttachment(rawURL, 1),
+	}, 0)
+	require.NoError(err)
+	assert.EqualValues(1, requests.Load())
+
+	refs, err := f.store.MessageDiscordAttachments(f.messageID)
+	require.NoError(err)
+	assert.Equal(attachmentpolicy.StateStored, refs["discord:"+mediaTestAttachmentID].State)
+	assert.Equal(len(content), refs["discord:"+mediaTestAttachmentID].Size,
+		"a smaller refreshed declaration must not erase the known stored size")
+	candidates, err := f.store.ListAttachmentPolicyCandidates(t.Context())
+	require.NoError(err)
+	assert.Len(candidates, 1, "reused stored media must remain eligible for policy purge")
+}
+
+func TestMediaArchiverRefreshesVoiceMetadataWithoutRefetching(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := newMediaFixture(t)
+	var requests atomic.Int32
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write([]byte("voice bytes"))
+	}))
+	t.Cleanup(cdn.Close)
+	archiver := newTestArchiver(t, f, nil, 1<<20, cdn)
+	attachment := Attachment{
+		ID: mediaTestAttachmentID, Filename: "voice.ogg", ContentType: "audio/ogg",
+		Size: 11, URL: cdn.URL + "/attachments/301/401/voice.ogg", Waveform: "first",
+	}
+	_, err := archiver.PersistAttachments(t.Context(), f.messageID, []Attachment{attachment}, discordVoiceMessageFlag)
+	require.NoError(err)
+	before, err := f.store.MessageDiscordAttachments(f.messageID)
+	require.NoError(err)
+	beforeRef := before["discord:"+mediaTestAttachmentID]
+
+	attachment.Waveform = "%%%"
+	_, err = archiver.PersistAttachments(t.Context(), f.messageID, []Attachment{attachment}, discordVoiceMessageFlag)
+	require.NoError(err)
+	after, err := f.store.MessageDiscordAttachments(f.messageID)
+	require.NoError(err)
+	afterRef := after["discord:"+mediaTestAttachmentID]
+	assert.Equal(int32(1), requests.Load())
+	assert.Equal(beforeRef.StoragePath, afterRef.StoragePath)
+	assert.Equal(beforeRef.ContentHash, afterRef.ContentHash)
+	assert.Equal(beforeRef.State, afterRef.State)
+	assert.Equal(beforeRef.SkipReason, afterRef.SkipReason)
+	assert.JSONEq(`{"discord":{"waveform":"%%%"}}`, afterRef.Metadata)
 }
 
 func TestMediaArchiverStoresEphemeralAttachment(t *testing.T) {
@@ -156,7 +261,7 @@ func TestMediaArchiverStoresEphemeralAttachment(t *testing.T) {
 	attachment.Ephemeral = true
 	archiver := newTestArchiver(t, f, nil, 1<<20, cdn)
 
-	result, err := archiver.PersistAttachments(t.Context(), f.messageID, []Attachment{attachment})
+	result, err := archiver.PersistAttachments(t.Context(), f.messageID, []Attachment{attachment}, 0)
 	require.NoError(err)
 	require.Len(result.Items, 1)
 	assert.Equal(MediaDownloaded, result.Items[0].Outcome)
@@ -180,6 +285,7 @@ func TestMediaArchiverRejectsEphemeralPathWithoutEphemeralFlag(t *testing.T) {
 
 	result, err := archiver.PersistAttachments(
 		t.Context(), f.messageID, []Attachment{testDiscordAttachment(rawURL, 1)},
+		0,
 	)
 	require.NoError(err)
 	require.Len(result.Items, 1)
@@ -212,7 +318,7 @@ func TestMediaArchiverPreservesDuplicateContentAttachmentIDs(t *testing.T) {
 	}
 	archiver := newTestArchiver(t, f, nil, 1<<20, cdn)
 
-	result, err := archiver.PersistAttachments(context.Background(), f.messageID, attachments)
+	result, err := archiver.PersistAttachments(t.Context(), f.messageID, attachments, 0)
 	require.NoError(err)
 	require.Len(result.Items, 2)
 	assert.Equal(MediaDownloaded, result.Items[0].Outcome)
@@ -237,14 +343,14 @@ func TestMediaArchiverPreservesDuplicateContentAttachmentIDs(t *testing.T) {
 	assert.Empty(pending)
 
 	requests.Store(0)
-	result, err = archiver.PersistAttachments(context.Background(), f.messageID, attachments)
+	result, err = archiver.PersistAttachments(t.Context(), f.messageID, attachments, 0)
 	require.NoError(err)
 	require.Len(result.Items, 2)
 	assert.Equal(MediaDownloaded, result.Items[0].Outcome)
 	assert.Equal(MediaDownloaded, result.Items[1].Outcome)
 	assert.Zero(requests.Load(), "repersist must recognize both local CAS references")
 
-	result, err = archiver.BackfillMessage(context.Background(), f.messageID, mediaTestChannelID, mediaTestMessageID)
+	result, err = archiver.BackfillMessage(t.Context(), f.messageID, mediaTestChannelID, mediaTestMessageID)
 	require.NoError(err)
 	assert.Empty(result.Items, "backfill must not revisit a local hashless CAS alias")
 	refs, err = f.store.MessageDiscordAttachments(f.messageID)
@@ -261,7 +367,7 @@ func TestMediaArchiverRepeatedPayloadRefreshesSetWithoutRetryingKnownPendingRows
 	archiver := newTestArchiver(t, f, nil, 1<<20, cdn)
 
 	first := []Attachment{{ID: "401", Filename: "old.bin", Size: 1}}
-	result, err := archiver.persistAttachments(context.Background(), f.messageID, first, true)
+	result, err := archiver.persistAttachments(t.Context(), f.messageID, first, true, 0)
 	require.NoError(err)
 	require.Len(result.Items, 1)
 	assert.Equal(MediaPending, result.Items[0].Outcome)
@@ -270,7 +376,7 @@ func TestMediaArchiverRepeatedPayloadRefreshesSetWithoutRetryingKnownPendingRows
 		{ID: "401", Filename: "renamed.bin", Size: 2},
 		{ID: "402", Filename: "new.bin", Size: 3},
 	}
-	result, err = archiver.persistAttachments(context.Background(), f.messageID, newer, false)
+	result, err = archiver.persistAttachments(t.Context(), f.messageID, newer, false, 0)
 	require.NoError(err)
 	require.Len(result.Items, 1, "only the newly observed attachment is attempted and reported")
 	assert.Equal("discord:402", result.Items[0].SourceAttachmentID)
@@ -281,6 +387,41 @@ func TestMediaArchiverRepeatedPayloadRefreshesSetWithoutRetryingKnownPendingRows
 	assert.Equal("renamed.bin", refs["discord:401"].Filename)
 	assert.Equal(2, refs["discord:401"].Size)
 	assert.Equal("new.bin", refs["discord:402"].Filename)
+}
+
+func TestMediaArchiverRepeatedPayloadPreservesSuppressedOutcome(t *testing.T) {
+	tests := []struct {
+		name       string
+		state      attachmentpolicy.DownloadState
+		skipReason attachmentpolicy.SkipReason
+	}{
+		{name: "skipped", state: attachmentpolicy.StateSkipped, skipReason: attachmentpolicy.SkipSizeCap},
+		{name: "failed", state: attachmentpolicy.StateFailed, skipReason: attachmentpolicy.SkipFetchFailure},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+			f := newMediaFixture(t)
+			ref := pendingDiscordRef("")
+			ref.State = tt.state
+			ref.SkipReason = tt.skipReason
+			require.NoError(f.store.ReplaceMessageDiscordAttachments(f.messageID, []store.AttachmentRef{ref}))
+			cdn := httptest.NewServer(nil)
+			t.Cleanup(cdn.Close)
+			archiver := newTestArchiver(t, f, nil, 1<<20, cdn)
+
+			result, err := archiver.persistAttachments(
+				t.Context(), f.messageID, []Attachment{testDiscordAttachment("", 0)}, false, 0,
+			)
+			require.NoError(err)
+			assert.Empty(result.Items)
+			refs, err := f.store.MessageDiscordAttachments(f.messageID)
+			require.NoError(err)
+			assert.Equal(tt.state, refs["discord:"+mediaTestAttachmentID].State)
+			assert.Equal(tt.skipReason, refs["discord:"+mediaTestAttachmentID].SkipReason)
+		})
+	}
 }
 
 func TestMediaArchiverPersistsPendingMetadataForEmptyURL(t *testing.T) {
@@ -297,7 +438,7 @@ func TestMediaArchiverPersistsPendingMetadataForEmptyURL(t *testing.T) {
 	attachment.Filename = "unavailable.bin"
 	attachment.ContentType = "application/octet-stream"
 
-	result, err := archiver.PersistAttachments(context.Background(), f.messageID, []Attachment{attachment})
+	result, err := archiver.PersistAttachments(t.Context(), f.messageID, []Attachment{attachment}, 0)
 	require.NoError(err)
 	require.Len(result.Items, 1)
 	assert.Equal(MediaPending, result.Items[0].Outcome)
@@ -310,11 +451,16 @@ func TestMediaArchiverPersistsPendingMetadataForEmptyURL(t *testing.T) {
 		Filename: "unavailable.bin", MimeType: "application/octet-stream", Size: 42,
 		StoragePath: "discord:pending:401", SourceAttachmentID: "discord:401", MediaType: "document",
 		Width: 640, Height: 480,
+		Role:          store.AttachmentRoleUnknown,
+		RoleSource:    store.AttachmentRoleSourceUnknown,
+		SourcePartKey: "discord:401",
+		State:         attachmentpolicy.StateFailed,
+		SkipReason:    attachmentpolicy.SkipFetchFailure,
 	}, refs["discord:401"])
 	pending, err := f.store.ListDiscordPendingAttachmentMessages(f.sourceID)
 	require.NoError(err)
 	assert.Equal([]store.DiscordPendingAttachmentMessage{{
-		MessageID: f.messageID, SourceMessageID: mediaTestMessageID, ChatID: mediaTestChannelID,
+		MessageID: f.messageID, ConversationID: f.conversationID, SourceMessageID: mediaTestMessageID, ChatID: mediaTestChannelID,
 	}}, pending)
 }
 
@@ -369,16 +515,71 @@ func TestMediaArchiverEnforcesSizeCapBeforeAndDuringStreaming(t *testing.T) {
 			rawURL := cdn.URL + "/attachments/301/401/capped.bin?hm=size-secret"
 			archiver := newTestArchiver(t, f, nil, 10, cdn)
 			result, err := archiver.PersistAttachments(
-				context.Background(), f.messageID, []Attachment{testDiscordAttachment(rawURL, tt.attachmentSize)},
+				t.Context(), f.messageID, []Attachment{testDiscordAttachment(rawURL, tt.attachmentSize)},
+				0,
 			)
 			require.NoError(err)
 			require.Len(result.Items, 1)
-			assert.Equal(MediaPending, result.Items[0].Outcome)
+			assert.Equal(MediaSkipped, result.Items[0].Outcome)
 			require.ErrorIs(result.Items[0].Err, ErrMediaTooLarge)
 			assert.Equal(tt.wantRequests, requests.Load())
 			requirePendingDiscordAttachment(t, f, rawURL)
+			refs, err := f.store.MessageDiscordAttachments(f.messageID)
+			require.NoError(err)
+			assert.Greater(refs["discord:"+mediaTestAttachmentID].Size, 10,
+				"stream-detected oversize must remain excluded under the unchanged cap")
 		})
 	}
+}
+
+func TestMediaBackfillPreservesKnownSizeSkipAndChecksRefreshedSize(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := newMediaFixture(t)
+	knownID := "discord:known-large"
+	retryID := "discord:retry"
+	require.NoError(f.store.ReplaceMessageDiscordAttachments(f.messageID, []store.AttachmentRef{
+		{SourceAttachmentID: knownID, StoragePath: "old-known", Size: 11,
+			State: attachmentpolicy.StateSkipped, SkipReason: attachmentpolicy.SkipSizeCap},
+		{SourceAttachmentID: retryID, StoragePath: "old-retry", State: attachmentpolicy.StatePending},
+	}))
+	var cdnRequests atomic.Int32
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		cdnRequests.Add(1)
+		_, _ = w.Write([]byte("must not download"))
+	}))
+	defer cdn.Close()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeDiscordJSON(w, http.StatusOK, map[string]any{
+			"id": mediaTestMessageID, "channel_id": mediaTestChannelID,
+			"author": map[string]any{"id": "101"}, "timestamp": "2026-07-18T12:00:00Z",
+			"attachments": []map[string]any{
+				{"id": "known-large", "filename": "known.bin", "size": 11,
+					"url": cdn.URL + "/attachments/301/known-large/known.bin"},
+				{"id": "retry", "filename": "retry.bin", "size": 11,
+					"url": cdn.URL + "/attachments/301/retry/retry.bin"},
+			},
+		})
+	}))
+	defer api.Close()
+	client, err := NewClient(api.URL+"/api/v10", "synthetic-token")
+	require.NoError(err)
+	archiver := newTestArchiver(t, f, client, 10, cdn)
+	archiver.SetPolicy(attachmentpolicy.Policy{MaxBytes: 10}, attachmentpolicy.Conversation{Type: "channel"})
+
+	result, err := archiver.BackfillMessage(t.Context(), f.messageID, mediaTestChannelID, mediaTestMessageID)
+	require.NoError(err)
+	assert.Zero(cdnRequests.Load())
+	require.Len(result.Items, 2)
+	for _, item := range result.Items {
+		assert.Equal(MediaSkipped, item.Outcome)
+	}
+	refs, err := f.store.MessageDiscordAttachments(f.messageID)
+	require.NoError(err)
+	assert.Equal(attachmentpolicy.StateSkipped, refs[knownID].State)
+	assert.Equal(attachmentpolicy.SkipSizeCap, refs[knownID].SkipReason)
+	assert.Equal(attachmentpolicy.StateSkipped, refs[retryID].State)
+	assert.Equal(attachmentpolicy.SkipSizeCap, refs[retryID].SkipReason)
 }
 
 func TestMediaArchiverPreservesPendingMarkerOnHTTPAndStorageFailures(t *testing.T) {
@@ -411,7 +612,8 @@ func TestMediaArchiverPreservesPendingMarkerOnHTTPAndStorageFailures(t *testing.
 
 			archiver := newTestArchiver(t, f, nil, 1<<20, cdn)
 			result, err := archiver.PersistAttachments(
-				context.Background(), f.messageID, []Attachment{testDiscordAttachment(rawURL, 0)},
+				t.Context(), f.messageID, []Attachment{testDiscordAttachment(rawURL, 0)},
+				0,
 			)
 			require.NoError(err, "binary failure must not invalidate the durable message boundary")
 			require.Len(result.Items, 1)
@@ -440,14 +642,14 @@ func TestMediaArchiverCancellationLeavesPendingMarker(t *testing.T) {
 	rawURL := cdn.URL + "/attachments/301/401/cancel.bin?hm=cancel-secret"
 	archiver := newTestArchiver(t, f, nil, 1<<20, cdn)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	type persistResult struct {
 		media MediaResult
 		err   error
 	}
 	done := make(chan persistResult, 1)
 	go func() {
-		result, err := archiver.PersistAttachments(ctx, f.messageID, []Attachment{testDiscordAttachment(rawURL, 0)})
+		result, err := archiver.PersistAttachments(ctx, f.messageID, []Attachment{testDiscordAttachment(rawURL, 0)}, 0)
 		done <- persistResult{media: result, err: err}
 	}()
 	<-started
@@ -465,7 +667,7 @@ func TestMediaArchiverCancellationLeavesPendingMarker(t *testing.T) {
 func TestReadMediaFileHonorsCanceledContext(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "bounded-download.bin")
 	require.NoError(t, os.WriteFile(path, []byte("bytes that must not be published"), 0600))
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
 	content, err := readMediaFile(ctx, path)
@@ -484,7 +686,7 @@ func TestMediaArchiverCancellationAfterCASLeavesMarkerPending(t *testing.T) {
 	defer cdn.Close()
 	rawURL := cdn.URL + "/attachments/301/401/post-cas-cancel.bin?hm=cancel-after-cas"
 	archiver := newTestArchiver(t, f, nil, 1<<20, cdn)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	var orphanStoragePath string
 	archiver.storeAttachmentFile = func(dir string, attachment *internalmime.Attachment) (string, error) {
 		storagePath, err := internalexport.StoreAttachmentFile(dir, attachment)
@@ -495,6 +697,7 @@ func TestMediaArchiverCancellationAfterCASLeavesMarkerPending(t *testing.T) {
 
 	result, err := archiver.PersistAttachments(
 		ctx, f.messageID, []Attachment{testDiscordAttachment(rawURL, int64(len(content)))},
+		0,
 	)
 	require.NoError(err)
 	require.Len(result.Items, 1)
@@ -524,7 +727,8 @@ func TestMediaArchiverRejectsUnapprovedOriginsAndRedirects(t *testing.T) {
 		require.NoError(err)
 		rawURL := "https://example.invalid/attachments/301/401/private.bin?hm=origin-secret"
 		result, err := archiver.PersistAttachments(
-			context.Background(), f.messageID, []Attachment{testDiscordAttachment(rawURL, 0)},
+			t.Context(), f.messageID, []Attachment{testDiscordAttachment(rawURL, 0)},
+			0,
 		)
 		require.NoError(err)
 		require.Len(result.Items, 1)
@@ -545,7 +749,8 @@ func TestMediaArchiverRejectsUnapprovedOriginsAndRedirects(t *testing.T) {
 		rawURL := cdn.URL + "/attachments/301/401/original.bin?hm=original-secret"
 		archiver := newTestArchiver(t, f, nil, 1<<20, cdn)
 		result, err := archiver.PersistAttachments(
-			context.Background(), f.messageID, []Attachment{testDiscordAttachment(rawURL, 0)},
+			t.Context(), f.messageID, []Attachment{testDiscordAttachment(rawURL, 0)},
+			0,
 		)
 		require.NoError(err)
 		require.Len(result.Items, 1)
@@ -579,7 +784,8 @@ func TestMediaArchiverRejectsMalformedAttachmentPathsBeforeRequest(t *testing.T)
 			archiver := newTestArchiver(t, f, nil, 1<<20, cdn)
 
 			result, err := archiver.PersistAttachments(
-				context.Background(), f.messageID, []Attachment{testDiscordAttachment(rawURL, 0)},
+				t.Context(), f.messageID, []Attachment{testDiscordAttachment(rawURL, 0)},
+				0,
 			)
 			require.NoError(err)
 			require.Len(result.Items, 1)
@@ -602,7 +808,7 @@ func TestMediaBackfillRefreshesSignedURLThroughMessageEndpoint(t *testing.T) {
 	cdnAuthorization.Store("")
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cdnAuthorization.Store(r.Header.Get("Authorization"))
-		refs, err := f.store.MessageDiscordAttachments(f.messageID)
+		refs, err := f.store.MessageDiscordAttachmentsContext(t.Context(), f.messageID)
 		if err == nil && refs["discord:"+mediaTestAttachmentID].StoragePath == freshURL {
 			refreshedMarkerSeen.Store(true)
 		}
@@ -632,7 +838,7 @@ func TestMediaBackfillRefreshesSignedURLThroughMessageEndpoint(t *testing.T) {
 	require.NoError(err)
 	archiver := newTestArchiver(t, f, client, 1<<20, cdn)
 
-	result, err := archiver.BackfillMessage(context.Background(), f.messageID, mediaTestChannelID, mediaTestMessageID)
+	result, err := archiver.BackfillMessage(t.Context(), f.messageID, mediaTestChannelID, mediaTestMessageID)
 	require.NoError(err)
 	require.Len(result.Items, 1)
 	assert.Equal(MediaDownloaded, result.Items[0].Outcome)
@@ -648,6 +854,52 @@ func TestMediaBackfillRefreshesSignedURLThroughMessageEndpoint(t *testing.T) {
 	stored, err := os.ReadFile(filepath.Join(f.dir, filepath.FromSlash(ref.StoragePath)))
 	require.NoError(err)
 	assert.Equal(content, stored)
+}
+
+func TestDiscordBackfillVoiceMetadata(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := newMediaFixture(t)
+	oldURL := "https://cdn.discordapp.com/attachments/301/401/old.ogg"
+	require.NoError(f.store.ReplaceMessageDiscordAttachments(f.messageID, []store.AttachmentRef{
+		pendingDiscordRef(oldURL),
+		{SourceAttachmentID: "discord:unmatched", StoragePath: "discord:pending:unmatched"},
+	}))
+	require.NoError(f.store.SetMessageMetadata(f.messageID, sql.NullString{
+		String: `{"keep":"message"}`, Valid: true,
+	}))
+	content := []byte("backfill voice bytes")
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(content)
+	}))
+	t.Cleanup(cdn.Close)
+	freshURL := cdn.URL + "/attachments/301/401/fresh.ogg"
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeDiscordJSON(w, http.StatusOK, map[string]any{
+			"id": mediaTestMessageID, "channel_id": mediaTestChannelID, "flags": discordVoiceMessageFlag,
+			"attachments": []map[string]any{{
+				"id": mediaTestAttachmentID, "filename": "fresh.ogg", "content_type": "audio/ogg",
+				"size": len(content), "url": freshURL, "waveform": "%%%", "duration_secs": 2.5,
+			}},
+		})
+	}))
+	t.Cleanup(apiServer.Close)
+	client, err := NewClient(apiServer.URL+"/api/v10", "synthetic-token")
+	require.NoError(err)
+	archiver := newTestArchiver(t, f, client, 1<<20, cdn)
+
+	result, err := archiver.BackfillMessage(t.Context(), f.messageID, mediaTestChannelID, mediaTestMessageID)
+	require.NoError(err)
+	require.Len(result.Items, 2)
+	assert.Equal(MediaUnrecoverable, result.Items[0].Outcome)
+	assert.Equal(MediaDownloaded, result.Items[1].Outcome)
+	metadata, err := f.store.GetMessageMetadata(f.messageID)
+	require.NoError(err)
+	assert.JSONEq(`{"keep":"message"}`, metadata.String)
+	refs, err := f.store.MessageDiscordAttachments(f.messageID)
+	require.NoError(err)
+	assert.JSONEq(`{"discord":{"waveform":"%%%"}}`, refs["discord:"+mediaTestAttachmentID].Metadata)
+	assert.Equal("discord:pending:unmatched", refs["discord:unmatched"].StoragePath)
 }
 
 func TestMediaBackfillReturnsUnrecoverableOutcomeWhenSourceCannotRefresh(t *testing.T) {
@@ -686,7 +938,7 @@ func TestMediaBackfillReturnsUnrecoverableOutcomeWhenSourceCannotRefresh(t *test
 			archiver, err := NewMediaArchiver(f.store, client, f.dir, 1<<20)
 			require.NoError(err)
 
-			result, err := archiver.BackfillMessage(context.Background(), f.messageID, mediaTestChannelID, mediaTestMessageID)
+			result, err := archiver.BackfillMessage(t.Context(), f.messageID, mediaTestChannelID, mediaTestMessageID)
 			require.NoError(err)
 			require.Len(result.Items, 1)
 			assert.Equal(MediaUnrecoverable, result.Items[0].Outcome)
@@ -715,7 +967,7 @@ func TestMediaBackfillPreservesPendingMarkerOnRefreshFailure(t *testing.T) {
 	archiver, err := NewMediaArchiver(f.store, client, f.dir, 1<<20)
 	require.NoError(err)
 
-	result, err := archiver.BackfillMessage(context.Background(), f.messageID, mediaTestChannelID, mediaTestMessageID)
+	result, err := archiver.BackfillMessage(t.Context(), f.messageID, mediaTestChannelID, mediaTestMessageID)
 	require.NoError(err)
 	require.Len(result.Items, 1)
 	assert.Equal(MediaPending, result.Items[0].Outcome)

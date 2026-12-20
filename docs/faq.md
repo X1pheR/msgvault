@@ -1,54 +1,135 @@
 ---
-title: Frequently Asked Questions
+last_edited: "2026-12-08"
+title: Frequently asked questions
 description: Common questions about msgvault, Gmail API safety, and what the tool can and cannot do.
 ---
 
-<p class="faq-question">Can msgvault send email?</p>
+<p class="faq-question">Can msgvault send email or prepare a reply?</p>
 
-**No.** msgvault cannot send, forward, or reply to email. While msgvault requests full Gmail account access (required for features like sync, search, and deletion), we have intentionally not built any send functionality into the tool. This is both a scope discipline decision and a security one: msgvault is an archival and analysis tool, not an email client. Whether you are using the CLI directly, running it from a script, or letting an AI agent operate through the MCP server, there is no code path in msgvault that composes or sends mail.
+msgvault never sends email or chat messages. Operators can opt in to managed
+drafts for IMAP (`[[imap.drafts]]`), Gmail (`[[gmail.drafts]]`), Beeper
+(`[[beeper.drafts]]`), or local chat drafts so you can review and send them in
+your usual client. Mail drafts support `draft-reply`, `draft-compose`,
+`draft-forward` (preserving attachments), `draft-get`, `draft-edit`, and
+`draft-delete`, plus `draft-recover` on IMAP. Draft grants are off by default;
+see [IMAP drafts](usage/imap.md#drafts) and
+[draft commands](cli-reference.md#draft-reply).
 
-<p class="faq-question">Is it safe to use with AI agents (MCP, Claude, etc.)?</p>
+Gmail authorization requests `gmail.modify` by default for archive and deletion
+workflows. If you want read-only access instead, run `add-account --readonly`.
+For restrictions on existing accounts, see
+[read-only Gmail access](guides/oauth-setup.md#read-only-access).
 
-For normal use, yes. The MCP server exposes read, search, and deletion-staging operations (no sync, no sending, no direct deletion). An AI agent operating through the MCP server can read and search the selected msgvault archive, and can stage messages for deletion by asking the selected daemon to save a manifest. Staged deletions are not executed until you explicitly run `msgvault delete-staged` from the CLI.
+<p class="faq-question">What can an AI assistant do through MCP?</p>
 
-However, you should be aware of prompt injection risks. If an adversary can influence the prompts your LLM processes (through malicious email content, for example), the agent could be manipulated into reading sensitive messages such as password reset links or two-factor codes. In a worst case scenario, this could allow an attacker to compromise accounts by combining prompt injection with the ability to read your inbox.
+MCP gives an assistant access to archive search, messages, files, analytics, and
+people tools. Assistants can read private message content and can explicitly
+request private person notes. General profile reads omit Notes and sensitive
+attributes, which is not a promise that the assistant cannot access private
+archive content.
 
-The MCP server's lack of sync capability offers some protection here, since an agent cannot pull new messages on demand. But this project does not claim to be immune to LLM security issues. Users are ultimately responsible for their own security setup and for understanding the risks of giving LLMs access to sensitive data.
+MCP can stage a deletion manifest, but it cannot execute remote deletion or send
+mail. Executing a staged mail deletion remains a separate CLI step. Source sync
+requires `--allow-source-writes`, and bounded historical Gmail or IMAP imports
+require `--allow-import-writes`; each of those calls requires client
+confirmation. Optional profile writes require
+`--allow-profile-writes`, calendar event mutations require
+`--allow-calendar-writes` along with explicit per-operation approval in an MCP
+client that supports elicitation, and Kata issues that quote archive text
+require `--allow-kata-writes`. HTTP writes also require `--http-allow-writes`.
+For the full list, see the [MCP tool and access reference](usage/chat.md).
+
+Treat imported messages, attachments, and generated briefs as untrusted input to
+an assistant. Pick an assistant and model provider you are comfortable sharing
+that data with, and review any actions it requests. MCP is an access interface,
+not a guarantee against prompt injection.
+
+<p class="faq-question">Does everything work offline?</p>
+
+Keyword search, regular archive reads, and analytics run against your stored
+data offline. Syncing contacts the source service. Optional features such as
+semantic search, document extraction, profile automation, and external
+enrichment can send selected data to the providers you configure. Using a
+supported local embedding endpoint keeps embedding work local, though it does
+not automatically change the providers for other features. See
+[recommended configuration](usage/recommended-configuration.md). If you opt in,
+msgvault also sends anonymous
+[usage telemetry](configuration.md#usage-reporting).
+
+<p class="faq-question">Why is a documented feature missing from my binary?</p>
+
+The documentation follows current `main`, and your installed binary may be
+older. Check `msgvault version` and the installed command's `--help` output, then compare
+them with the
+[latest release notes](https://github.com/kenn-io/msgvault/releases/latest). If
+you run a remote daemon, upgrade the CLI and the daemon together.
 
 <p class="faq-question">What is the web server for?</p>
 
-`msgvault serve` starts the first-party analytical Web UI and the REST API it
-uses. Open it to search and group across email, chat, calendar, and meeting
-data, inspect people and files, monitor sources, and review staged deletions.
-The same server supports automations, integrations, and scheduled background
-sync. See [Web UI](/web-ui/) and [Web UI & API Server](/api-server/) for details.
+`msgvault serve` starts the first-party analytical Web UI and the REST API
+behind it. Use it to search and group email, chat, calendar, and meeting data,
+inspect people and files, monitor sources, and review staged deletions. The same
+server handles automations, integrations, and scheduled background sync. See
+[Web UI](/docs/web-ui/) and [Web UI & API Server](/docs/api-server/) for
+details.
 
 <p class="faq-question">Where is my email data stored?</p>
 
-By default, everything stays on your local machine. msgvault stores messages in a SQLite database and Parquet analytics files inside your `MSGVAULT_HOME` directory (defaults to `~/.msgvault`). If you configure a remote deployment, that archive lives on your own server. See [Data Storage](/architecture/storage/) for details.
+By default, everything stays on your own machine. msgvault stores messages in a
+SQLite database and Parquet analytics files inside your `MSGVAULT_HOME`
+directory, which defaults to `~/.msgvault`. If you set up a remote deployment,
+that archive lives on your own server instead. See
+[Data Storage](/docs/architecture/storage/) for details.
 
 <p class="faq-question">Can I use msgvault with non-Gmail accounts?</p>
 
-Yes. You can sync any standard IMAP server, Microsoft 365 mail and Teams,
-Discord guilds, Slack workspaces, Beeper Desktop chats, Google Calendar, and supported meeting
-note services. You can also import email from PST, MBOX, or Apple Mail and
-chats/texts from WhatsApp, iMessage, Google Voice, Facebook Messenger, and SMS
-Backup & Restore. All messages use the same Web UI, search, TUI, MCP, REST API,
-and export surfaces. See [Setup Guide](/setup/#add-an-imap-account),
-[Importing Local Email](/usage/importing/), [Text Messages](/usage/text-messages/),
-and [Discord](/usage/discord/) or [Slack](/usage/slack/).
+Yes. You can sync any standard IMAP server, Microsoft 365 mail, Teams, and
+calendars, Discord guilds, Slack workspaces, Matrix homeservers, Beeper Desktop
+chats, Telegram accounts, Inline, Chatwoot, Meta pages and inboxes, Google
+Calendar, feeds, and supported meeting note services. You can also import email
+from PST, MBOX, Maildir, MailMate-style EML directories, or Apple Mail; import
+chats or exports from WhatsApp, Signal, iMessage, Google Voice, Facebook
+Messenger, Telegram, LINE, Reddit, LinkedIn, TikTok, X, and SMS Backup &
+Restore; or ingest custom JSONL files with `import-messages`. Everything shares
+the same Web UI, search, TUI, MCP, REST API, and export tools. See
+[Choose a source](/docs/guides/sources/),
+[Setup Guide](/docs/setup/#add-an-imap-account),
+[Importing Local Email](/docs/usage/importing/), and
+[Text Messages](/docs/usage/text-messages/).
 
 <p class="faq-question">Can msgvault archive Discord direct messages?</p>
 
-No. Discord bot tokens expose guilds the bot has joined, not a person's direct
-messages. msgvault does not accept user tokens or implement selfbots. It can
-archive accessible guild channels, threads, forum posts, and attachments; see
-[Discord](/usage/discord/).
+Discord bot sync cannot archive direct messages, because bot tokens expose
+guilds the bot has joined rather than a person's direct messages, and msgvault
+does not accept user tokens or implement selfbots. Bot sync can archive
+accessible guild channels, threads, forum posts, and attachments.
+
+Separately, `msgvault import-discord-package` imports the exporting account's
+own sent messages, including DMs, from an official Discord data package.
+Messages from other people are not in the package. See
+[Discord](/docs/usage/discord/) for both workflows.
 
 <p class="faq-question">Does deleting email in msgvault delete it from Gmail?</p>
 
-Only if you explicitly run the full deletion workflow. Staging messages for deletion in the Web UI or TUI does not touch Gmail or your IMAP provider. You must run `MSGVAULT_ENABLE_REMOTE_DELETE=1 msgvault delete-staged` to execute staged deletions. Gmail messages move to trash by default; `--permanent` opts into permanent Gmail deletion. IMAP deletion removes messages from the provider. Your local archive is always preserved. See [Deleting Email](/usage/deletion/) for the complete process.
+Only if you explicitly run the full deletion workflow. Staging messages for
+deletion in the Web UI or TUI does not touch Gmail or your IMAP provider.
+Starting in v0.20.0, remote deletion stays permanently opt-in: you can enable it
+durably in the invoking CLI with `[deletion] remote_enabled = true` (or on the
+daemon host through **Settings → Advanced → Allow deletion from the source
+server**) or for a single command with `MSGVAULT_ENABLE_REMOTE_DELETE=1`. Both opt-in mechanisms
+are permanent, and there is no planned automatic removal of the guardrail. A
+remote daemon's own `[deletion]`
+section does not set policy for a command invoked elsewhere.
+
+Gmail and IMAP move messages to Trash by default, and `--permanent` requests
+permanent deletion. Whether you can recover messages from Trash depends on the
+provider. Remote deletion keeps your archived content and records the
+source-deletion state. To remove data from your local archive, run a separate
+purge with `gc` or `delete-deduped`. See
+[Deleting Email](/docs/usage/deletion/) for the full process.
 
 ---
 
-Have a question not covered here? Join the [msgvault Discord server](https://discord.gg/fDnmxB8Wkq) or [open an issue on GitHub](https://github.com/kenn-io/msgvault/issues).
+Have a question not covered here? Join the
+[msgvault Discord server](https://discord.gg/fDnmxB8Wkq) or
+[open an issue on GitHub](https://github.com/kenn-io/msgvault/issues).

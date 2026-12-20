@@ -2,9 +2,15 @@
 
 package generated
 
+import (
+	"github.com/doordash-oss/oapi-codegen-dd/v3/pkg/runtime"
+)
+
 type LoginSessionBody = SessionLoginRequest
 
 type AddAccountBody = AddAccountRequest
+
+type IssueAgentTokenBody = AgentTokenIssueRequest
 
 type CreateAttributeDefinitionBody = CreateAttributeDefinitionRequest
 
@@ -14,7 +20,31 @@ type UploadTokenBody = TokenUploadRequest
 
 type EndBackupFreezeBody = BackupFreezeEndRequest
 
+type ControlCalendarBody = CalendarRequest
+
+type SaveCardDAVAccountBody = CardDAVAccountRequest
+
+type TestCardDAVAccountBody = CardDAVAccountRequest
+
+type UpdateCardDAVBookRolesBody = CardDAVBookRolesRequest
+
+type ResolveCardDAVConflictBody = CardDAVResolveRequest
+
+type BeginGoogleCardDAVAuthorizationBody = CardDAVGoogleAuthorizeRequest
+
+type CompleteGoogleCardDAVAuthorizationBody = CardDAVGoogleCallbackRequest
+
+type BeginMicrosoftCardDAVAuthorizationBody = CardDAVMicrosoftAuthorizeRequest
+
+type ReconcileCardDAVParticipantBindingsBody = CardDAVParticipantBindingOptions
+
+type ApproveCardDAVPublicationBody = CardDAVPublicationApprovalRequest
+
+type SyncCardDAVBody = CardDAVSyncRequest
+
 type UpdateCLIAccountBody = UpdateRequest
+
+type MergeCLIAccountsBody = MergeRequest
 
 type PlanCLIAddCalendarBody = CLIAddCalendarPlanRequest
 
@@ -44,9 +74,15 @@ type DiscoverCLIIdentitiesBody = DiscoverRequest
 
 type ImportCLIIdentitiesBody = ImportRequest
 
+type RepairMessageCLIBody = CLIRepairMessageRequest
+
 type RunCLIBody = CLIRunRequest
 
+type CreateCommunicationServiceBody = CreateCommunicationServiceRequest
+
 type GetRemoteImageBody = RemoteImageRequest
+
+type CreateDayEntryBody = CreateDailyNoteEntryRequest
 
 type StageDeletionBody = StageDeletionRequest
 
@@ -57,6 +93,10 @@ type SearchDomainFilesBody = FileSearchHTTPRequest
 type GetDomainContextSummaryBody = ExploreHTTPRequest
 
 type GetDomainTimelineBody = ExploreHTTPRequest
+
+type CreateEmploymentBody = EmploymentBody
+
+type PatchEmploymentBody = EmploymentBody
 
 type ExploreBody = ExploreHTTPRequest
 
@@ -72,31 +112,135 @@ type GroupFilesBody = FileGroupsHTTPRequest
 
 type SearchFilesBody = FileSearchHTTPRequest
 
+type SuggestFilesBody = FileSuggestionHTTPRequest
+
 type LinkIdentityParticipantsBody = IdentityLinkRequest
+
+type ReviewAcceptIdentityMatchCandidateBody = DecideIdentityMatchReviewedRequest
+
+type ReviewRejectIdentityMatchCandidateBody = DecideIdentityMatchReviewedRequest
+
+type PersonMatchScoringConsentBody = PersonMatchConsentDecisionRequest
+
+type PersonMatchScoringRevokeBody = PersonMatchConsentDecisionRequest
+
+type RunPersonMatchScoringBody = PersonMatchScoringRequest
 
 type UnlinkIdentityParticipantsBody = IdentityLinkRequest
 
+type ImportHexBody = HexRemoteRequest
+
+type ImportHexRecordingBody = runtime.File
+
 type ImportMeetingBody = MeetingImportRequest
+
+type ImportMessageBody = MessageImportRequest
+
+type ImportMuesliBody = MuesliRemoteRequest
+
+type ImportMuesliRecordingBody = runtime.File
+
+type CreateImportJobBody = ImportJobRequest
+
+type PrepareKataEvidenceBody = KataEvidencePrepareRequest
+
+type CreateKataIssueBody = KataIssueCreateRequest
+
+type LinkKataEvidenceBody = KataEvidenceLinkRequest
+
+type SnoozeLoopBody = SnoozeLoopRequest
+
+type StartMailSignInBody = MailSignInRequest
+
+type ListMeetingActionItemsBody = MeetingActionsRequest
+
+type GetMeetingContextBody = MeetingContextRequest
+
+type DecideMeetingLinkBody = MeetingDecisionRequest
+
+type GetMeetingMetricsBody = MeetingMetricsRequest
+
+type ArchiveMessageBody = ArchiveChange
+
+type UpdateMessageTagsBody = MessageTagChange
 
 type CreateOrLinkMessageTaskBody = TaskLinkMutationRequest
 
-type SearchPeopleBody = IdentitySearchHTTPRequest
+type StartVisualAttachmentBuildBody = VisualBuildRequest
 
-type SearchPersonFilesBody = FileSearchHTTPRequest
+type RetireVisualAttachmentGenerationBody = VisualRetireRequest
 
-type GetPersonContextSummaryBody = ExploreHTTPRequest
+type RetryVisualAttachmentOwnerBody = VisualRetryRequest
 
-type GetPersonTimelineBody = ExploreHTTPRequest
+type CreateOrganizationBody = OrganizationCreateBody
+
+type PatchOrganizationBody = OrganizationBody
+
+type PutOrganizationProfileBody = OrganizationProfileBody
+
+type CompleteParticipantsBody = ParticipantCompletionHTTPRequest
+
+type SearchParticipantsBody = IdentitySearchHTTPRequest
+
+type SearchParticipantFilesBody = PersonFileSearchHTTPRequest
+
+type GetParticipantContextSummaryBody = ExploreHTTPRequest
+
+type GetParticipantTimelineBody = ExploreHTTPRequest
 
 type CreatePersonBody = CreatePersonRequest
 
+type CreateStandalonePersonBody = PersonCreateInput
+
+type SearchPeopleBody = PersonSearchRequest
+
 type PatchPersonBody = PatchPersonRequest
+
+type CreatePersonAgendaItemBody = PersonAgendaCreateRequest
+
+type LinkPersonAgendaItemBody = PersonAgendaLinkRequest
+
+type UpdatePersonAgendaItemBody = PersonAgendaUpdateRequest
 
 type SetPersonAttributeBody = SetPersonAttributeRequest
 
+type SetPersonBriefEnrollmentBody = PutPersonBriefEnrollmentRequest
+
+type RejectPersonBriefBody = RejectPersonBriefRequest
+
+type SetPersonFactPinBody = SetPersonFactPinRequest
+
+type SearchPersonFilesBody = PersonFileSearchHTTPRequest
+
+type SuggestPersonFilesBody = PersonFileSuggestionHTTPRequest
+
+type MergePersonsBody = MergePersonRequest
+
+type AppendPersonNoteBody = AppendPersonNoteRequest
+
+type PatchPersonStructuredProfileBody = PersonProfilePatchRequest
+
+type SplitPersonMergeBody = SplitPersonRequest
+
+type SetPersonTrackingBody = PutPersonTrackingRequest
+
+type DecidePersonMergeCandidateBody = DecidePersonMergeCandidateRequest
+
+type CreatePersonRelationshipBody = CreatePersonRelationshipRequest
+
+type PatchPersonRelationshipBody = PatchPersonRelationshipRequest
+
 type RunQueryBody = QueryRequest
 
+type RunArchiveQueryBody = QueryRequest
+
+type CreateRelationshipTypeBody = CreateRelationshipTypeRequest
+
+type PatchRelationshipTypeBody = PatchRelationshipTypeRequest
+
 type ListRelationshipsBody = RelationshipsHTTPRequest
+
+type GetRelationshipCalendarBody = RelationshipCalendarHTTPRequest
 
 type GetRelationshipTimelineBody = RelationshipTimelineHTTPRequest
 
@@ -104,6 +248,30 @@ type CreateSavedViewBody = CreateSavedViewRequest
 
 type PatchSavedViewBody = PatchSavedViewRequest
 
+type RunSavedViewBody = RunSavedViewRequest
+
+type SearchVisualAttachmentsBody = VisualTextSearchRequest
+
 type GetSearchCoverageBody = SearchCoverageRequest
 
 type PatchSettingsBody = SettingsPatchRequest
+
+type StartSettingsPeopleCodexLoginBody = PeopleCodexLoginRequest
+
+type PutSettingsPeopleCodexProfileBody = PeopleCodexProfileRequest
+
+type PutSettingsPeopleInferencePresetBody = PeopleInferencePresetCreateRequest
+
+type ConsentSettingsPeopleInferenceProviderBody = PeopleInferenceConsentRequest
+
+type PutSettingsPeopleInferenceKeyBody = PeopleInferenceKeyWriteRequest
+
+type SelectSettingsPeopleInferenceBody = PeopleInferenceSelectionRequest
+
+type PutSettingsPersonEnrichmentProviderBody = PersonEnrichmentProviderUpdate
+
+type PutSettingsProviderCredentialBody = ProviderCredentialWriteRequest
+
+type PutSourceSyncSettingsBody = MailSyncUpdate
+
+type CaptureTelemetryEventBody = TelemetryEventRequest

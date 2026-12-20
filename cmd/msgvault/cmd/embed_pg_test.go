@@ -28,7 +28,8 @@ import (
 func countEmbeddingRowsPG(t *testing.T, db *sql.DB, gen vector.GenerationID) int {
 	t.Helper()
 	var n int
-	require.NoError(t, db.QueryRowContext(context.Background(),
+	require.NoError(t, db.QueryRowContext(
+		t.Context(),
 		`SELECT COUNT(*) FROM embeddings WHERE generation_id = $1`, int64(gen)).Scan(&n),
 		"count embedding rows for generation %d", gen)
 	return n
@@ -39,21 +40,25 @@ func countEmbeddingRowsPG(t *testing.T, db *sql.DB, gen vector.GenerationID) int
 // (force=true), bypassing the coverage gate, so no embed_gen stamping is
 // needed to make the management commands treat it as finished. Returns the
 // generation id.
-func seedGenWithEmbeddingsPG(t *testing.T, pgb *pgvector.Backend, ids ...int64) vector.GenerationID {
+func seedGenWithEmbeddingsPG(t *testing.T, pgb *pgvector.Backend, dsn string, ids ...int64) vector.GenerationID {
 	t.Helper()
-	ctx := context.Background()
-	// No messages rows are inserted: embeddings.message_id has no FK to
-	// messages, and the consuming tests force-activate/retire (force=true),
-	// bypassing the coverage gate, so no live messages are needed. (The full
-	// schema's messages.id is GENERATED ALWAYS AS IDENTITY, so an explicit-id
-	// insert would be rejected anyway.)
+	ctx := t.Context()
+	st, err := store.Open(dsn)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+	source, err := st.GetOrCreateSource("gmail", "embed-test@example.com")
+	require.NoError(t, err)
+	conversation, err := st.EnsureConversation(ctx, source.ID, "thread", "Embeddings")
+	require.NoError(t, err)
 	gen, err := pgb.CreateGeneration(ctx, "test-model", 4, "test-model:4")
 	require.NoError(t, err, "CreateGeneration")
 	chunks := make([]vector.Chunk, 0, len(ids))
 	for i, id := range ids {
+		messageID, err := st.UpsertMessageContext(ctx, &store.Message{SourceID: source.ID, ConversationID: conversation, SourceMessageID: strconv.FormatInt(id, 10), MessageType: "email"})
+		require.NoError(t, err)
 		v := make([]float32, 4)
 		v[i%4] = 1
-		chunks = append(chunks, vector.Chunk{MessageID: id, ChunkIndex: 0, Vector: v})
+		chunks = append(chunks, vector.Chunk{MessageID: messageID, ChunkIndex: 0, Vector: v})
 	}
 	require.NoError(t, pgb.Upsert(ctx, gen, chunks), "Upsert")
 	// The consuming tests force-activate/retire (force=true), bypassing the
@@ -68,14 +73,16 @@ func seedGenWithEmbeddingsPG(t *testing.T, pgb *pgvector.Backend, ids ...int64) 
 // raw-SQL helper that only updated state, leaving the retired gen's vectors in
 // the shared HNSW graph.
 func TestRunEmbeddingsRetire_PG_DeletesEmbeddings(t *testing.T) {
+	cfg := testConfigValue()
+
 	assert := assert.New(t)
 	require := require.New(t)
 
 	pgb, rebind, dsn := openEmbedManagePGDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	db := pgb.DB()
 
-	gen := seedGenWithEmbeddingsPG(t, pgb, 1, 2, 3)
+	gen := seedGenWithEmbeddingsPG(t, pgb, dsn, 1, 2, 3)
 	require.Equal(3, countEmbeddingRowsPG(t, db, gen), "precondition: vectors present before retire")
 
 	savedCfg := cfg
@@ -85,13 +92,14 @@ func TestRunEmbeddingsRetire_PG_DeletesEmbeddings(t *testing.T) {
 		embeddingsRetireYes, embeddingsRetireForceActive = savedYes, savedForce
 	}()
 	cfg = &config.Config{}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
 	cfg.Data.DatabaseURL = dsn
 	cfg.Vector.Embeddings.Dimension = 4
 	embeddingsRetireYes = true
 	embeddingsRetireForceActive = true
 
 	cmd := &cobra.Command{}
-	cmd.SetContext(ctx)
+	cmd.SetContext(testCtx)
 	var out bytes.Buffer
 	cmd.SetOut(&out)
 	require.NoError(
@@ -111,20 +119,22 @@ func TestRunEmbeddingsRetire_PG_DeletesEmbeddings(t *testing.T) {
 // of cf-2: activating a new generation auto-retires the previously-active one,
 // and that auto-retire must delete the demoted generation's embeddings on PG.
 func TestRunEmbeddingsActivate_PG_AutoRetireDeletesPrevious(t *testing.T) {
+	cfg := testConfigValue()
+
 	assert := assert.New(t)
 	require := require.New(t)
 
 	pgb, rebind, dsn := openEmbedManagePGDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	db := pgb.DB()
 
-	genA := seedGenWithEmbeddingsPG(t, pgb, 1, 2)
+	genA := seedGenWithEmbeddingsPG(t, pgb, dsn, 1, 2)
 	require.NoError(
 		pgb.ActivateGeneration(ctx, genA, true), "activate A directly")
 
 	require.Equal(2, countEmbeddingRowsPG(t, db, genA), "A populated before re-embed")
 
-	genB := seedGenWithEmbeddingsPG(t, pgb, 3, 4)
+	genB := seedGenWithEmbeddingsPG(t, pgb, dsn, 3, 4)
 
 	savedCfg := cfg
 	savedYes, savedForce := embeddingsActivateYes, embeddingsActivateForce
@@ -133,6 +143,7 @@ func TestRunEmbeddingsActivate_PG_AutoRetireDeletesPrevious(t *testing.T) {
 		embeddingsActivateYes, embeddingsActivateForce = savedYes, savedForce
 	}()
 	cfg = &config.Config{}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
 	cfg.Data.DatabaseURL = dsn
 	cfg.Vector.Embeddings.Dimension = 4
 	cfg.Vector.Embeddings.Model = "test-model"
@@ -140,7 +151,7 @@ func TestRunEmbeddingsActivate_PG_AutoRetireDeletesPrevious(t *testing.T) {
 	embeddingsActivateForce = true // skip fingerprint/seeded gating in the run func
 
 	cmd := &cobra.Command{}
-	cmd.SetContext(ctx)
+	cmd.SetContext(testCtx)
 	var out bytes.Buffer
 	cmd.SetOut(&out)
 	require.NoError(
@@ -166,7 +177,7 @@ func TestRunEmbeddingsActivate_PG_AutoRetireDeletesPrevious(t *testing.T) {
 func openEmbedManagePGDB(t *testing.T) (*pgvector.Backend, func(string) string, string) {
 	t.Helper()
 	_, dsn := openServePGSchema(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	st, err := store.Open(dsn)
 	require.NoError(t, err, "store.Open")
@@ -192,6 +203,57 @@ func openEmbedManagePGDB(t *testing.T) (*pgvector.Backend, func(string) string, 
 	return pgb, (&store.PostgreSQLDialect{}).Rebind, dsn
 }
 
+func TestFillFullCoveragePartitionsScopedLiveMessagesPG(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	pgb, _, dsn := openEmbedManagePGDB(t)
+	ctx := t.Context()
+	gen, err := pgb.CreateGeneration(ctx, "example-model", 4, "example-fingerprint")
+	require.NoError(err)
+
+	main, err := store.Open(dsn)
+	require.NoError(err)
+	t.Cleanup(func() { _ = main.Close() })
+	inScope, err := main.GetOrCreateSource("gmail", "coverage@example.test")
+	require.NoError(err)
+	outOfScope, err := main.GetOrCreateSource("gmail", "other@example.test")
+	require.NoError(err)
+	addMessage := func(sourceID int64, sourceMessageID string, stamped, embedded bool) int64 {
+		conversationID, err := main.EnsureConversation(t.Context(), sourceID, "thread-"+sourceMessageID, "Coverage")
+		require.NoError(err)
+		id, err := main.UpsertMessageContext(t.Context(), &store.Message{
+			SourceID: sourceID, ConversationID: conversationID,
+			SourceMessageID: sourceMessageID, MessageType: "email",
+		})
+		require.NoError(err)
+		if stamped {
+			_, err = main.DB().ExecContext(ctx, `UPDATE messages SET embed_gen = $1 WHERE id = $2`, int64(gen), id)
+			require.NoError(err)
+		}
+		if embedded {
+			require.NoError(pgb.Upsert(ctx, gen, []vector.Chunk{{MessageID: id, Vector: []float32{1, 0, 0, 0}}}))
+		}
+		return id
+	}
+	addMessage(inScope.ID, "embedded", true, true)
+	addMessage(inScope.ID, "blank", true, false)
+	addMessage(inScope.ID, "vector-before-stamp", false, true)
+	addMessage(inScope.ID, "missing", false, false)
+	deleted := addMessage(inScope.ID, "deleted-from-source", true, true)
+	_, err = main.DB().ExecContext(ctx, `UPDATE messages SET deleted_from_source_at = NOW() WHERE id = $1`, deleted)
+	require.NoError(err)
+	addMessage(outOfScope.ID, "out-of-scope", true, true)
+
+	row := embeddingGenerationRow{ID: gen}
+	scope := vector.BuildScope{SourceIDs: []int64{inScope.ID}}
+	require.NoError(fillFullCoverage(ctx, pgb, scope, &row))
+	assert.Equal(int64(4), row.LiveCount)
+	assert.Equal(int64(1), row.EmbeddedCount, "a vector without a stamp is not embedded coverage")
+	assert.Equal(int64(1), row.BlankCount)
+	assert.Equal(int64(2), row.MissingCount)
+	assert.Equal(row.LiveCount, row.EmbeddedCount+row.BlankCount+row.MissingCount)
+}
+
 // TestListEmbeddingGenerations_PG exercises listEmbeddingGenerations through
 // the PG rebind path against a live PostgreSQL database. Validates that the
 // PG placeholder rebind and boolean-placeholder behaviour work correctly.
@@ -200,7 +262,7 @@ func TestListEmbeddingGenerations_PG(t *testing.T) {
 	require := require.New(t)
 
 	pgb, rebind, _ := openEmbedManagePGDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	db := pgb.DB()
 
 	// Start with an empty database — list must return an empty slice, not error.
@@ -232,22 +294,25 @@ func TestListEmbeddingGenerations_PG(t *testing.T) {
 // production query helpers can use. The cfg-global swap mirrors
 // TestSetupVectorFeatures_SucceedsOnPostgres.
 func TestOpenEmbeddingsMetadataDB_PG(t *testing.T) {
+	cfg := testConfigValue()
+
 	assert := assert.New(t)
 	require := require.New(t)
 
 	// Stand up an isolated schema and migrate the pgvector metadata tables
 	// into it so the helper's existence pre-check passes.
 	db, dsn := openServePGSchema(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(
 		pgvector.Migrate(ctx, db, 4, false), "pgvector.Migrate")
 
 	savedCfg := cfg
 	defer func() { cfg = savedCfg }()
 	cfg = &config.Config{}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
 	cfg.Data.DatabaseURL = dsn
 
-	mdb, rebind, closeDB, err := openEmbeddingsMetadataDB(ctx)
+	mdb, rebind, closeDB, err := openEmbeddingsMetadataDB(testCtx)
 	require.NoError(
 		err, "openEmbeddingsMetadataDB on a migrated PG schema must succeed")
 
@@ -271,6 +336,8 @@ func TestOpenEmbeddingsMetadataDB_PG(t *testing.T) {
 // friendly, build-pointing error rather than leaking a raw
 // `relation "index_generations" does not exist (SQLSTATE 42P01)`.
 func TestOpenEmbeddingsMetadataDB_PG_FriendlyErrorWhenUnmigrated(t *testing.T) {
+	cfg := testConfigValue()
+
 	// Use a search_path scoped to ONLY the fresh isolated schema (no
 	// "public") so to_regclass cannot resolve against tables that prior
 	// non-isolated test runs may have left in public — the schema genuinely
@@ -280,9 +347,10 @@ func TestOpenEmbeddingsMetadataDB_PG_FriendlyErrorWhenUnmigrated(t *testing.T) {
 	savedCfg := cfg
 	defer func() { cfg = savedCfg }()
 	cfg = &config.Config{}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
 	cfg.Data.DatabaseURL = dsn
 
-	_, _, closeDB, err := openEmbeddingsMetadataDB(context.Background())
+	_, _, closeDB, err := openEmbeddingsMetadataDB(testCtx)
 	if closeDB != nil {
 		closeDB()
 	}
@@ -312,15 +380,16 @@ func openEmptyPGSchemaSolo(t *testing.T) string {
 	setup, err := sql.Open("pgx", url)
 	require.NoError(t, err, "open setup")
 	defer func() { _ = setup.Close() }()
-	_, err = setup.Exec("CREATE SCHEMA " + schemaName)
+	_, err = setup.ExecContext(t.Context(), "CREATE SCHEMA "+schemaName)
 	require.NoError(t, err, "create schema")
+	// Cleanup runs after t.Context() is canceled.
 	t.Cleanup(func() {
 		cleanup, err := sql.Open("pgx", url)
 		if err != nil {
 			return
 		}
 		defer func() { _ = cleanup.Close() }()
-		_, _ = cleanup.Exec("DROP SCHEMA " + schemaName + " CASCADE")
+		_, _ = cleanup.ExecContext(context.WithoutCancel(t.Context()), "DROP SCHEMA "+schemaName+" CASCADE")
 	})
 
 	sep := "?"
@@ -328,4 +397,38 @@ func openEmptyPGSchemaSolo(t *testing.T) string {
 		sep = "&"
 	}
 	return url + sep + "search_path=" + schemaName
+}
+
+func TestEmbeddingsListUsesQueryOnlyPostgresHandles(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	pgb, _, dsn := openEmbedManagePGDB(t)
+	ctx := t.Context()
+	_, err := pgb.CreateGeneration(ctx, "example-model", 4, "example-fingerprint")
+	require.NoError(err)
+	cfg := config.NewDefaultConfig()
+	cfg.Data.DatabaseURL = dsn
+	cfg.Vector.Embeddings.Dimension = 4
+	ctx = testInvocationContext(ctx, cfg, invocationOptions{})
+	metadata, _, closeMetadata, err := openEmbeddingsMetadataDBWithMode(ctx, true)
+	require.NoError(err)
+	defer closeMetadata()
+	var readOnly string
+	require.NoError(metadata.QueryRowContext(ctx, "SHOW transaction_read_only").Scan(&readOnly))
+	assert.Equal("on", readOnly)
+	_, err = metadata.ExecContext(ctx, "UPDATE index_generations SET message_count=99")
+	require.Error(err)
+	backend, closeBackend, err := openEmbeddingsBackendWithMode(ctx, true)
+	require.NoError(err)
+	defer closeBackend()
+	pgBackend, ok := backend.(*pgvector.Backend)
+	require.True(ok)
+	_, err = pgBackend.DB().ExecContext(ctx, "UPDATE index_generations SET message_count=99")
+	require.Error(err)
+	cmd := &cobra.Command{Use: "list"}
+	cmd.SetContext(ctx)
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	require.NoError(runEmbeddingsList(cmd, nil))
+	assert.Contains(output.String(), "example-model")
 }

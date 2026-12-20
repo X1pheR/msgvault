@@ -8,7 +8,7 @@ import (
 
 func TestSDDDLE009ReadOnlyServeOptionsOmitStatefulTools(t *testing.T) {
 	assert := assert.New(t)
-	tools := newMCPServer(ServeOptions{ReadOnly: true}).ListTools()
+	tools := toolsByName(t, rawListTools(t, ServeOptions{ReadOnly: true}, true))
 
 	assert.Contains(tools, ToolSearchMetadata)
 	assert.Contains(tools, ToolGetMessage)

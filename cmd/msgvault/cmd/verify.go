@@ -35,7 +35,7 @@ type verifyResult struct {
 	Email                    string `json:"email"`
 	ArchiveAccountFound      bool   `json:"archive_account_found"`
 	DatabaseIntegrityChecked bool   `json:"database_integrity_checked"`
-	DatabaseIntegrityOK      *bool  `json:"database_integrity_ok,omitempty"`
+	DatabaseIntegrityOK      *bool  `json:"database_integrity_ok,omitzero"`
 
 	GmailMessagesTotal int64   `json:"gmail_messages_total"`
 	ArchivedMessages   int64   `json:"archived_messages"`
@@ -87,7 +87,7 @@ This command:
    pg_amcheck out-of-band to validate the cluster.
 2. Compares local message count with Gmail's reported total
 3. Checks how many messages have raw MIME data stored
-4. Samples random messages and verifies their MIME can be decompressed
+4. Samples random messages and verifies their raw MIME is nonempty and parses as MIME
 
 Examples:
   msgvault verify you@gmail.com
@@ -104,9 +104,15 @@ Examples:
 }
 
 func runVerifyLocal(cmd *cobra.Command, args []string) error {
+	state := invocationFromCommand(cmd)
+	if state == nil || state.cfg == nil || state.logger == nil {
+		return errors.New("configuration is unavailable")
+	}
+	cfg := state.cfg
+	logger := state.logger
 	email := args[0]
 
-	release, err := acquireDirectSQLiteWriteLock(cfg)
+	release, err := acquireDirectSQLiteWriteLock(cmd.Context(), cfg, state)
 	if err != nil {
 		return err
 	}
@@ -137,7 +143,7 @@ func runVerifyLocal(cmd *cobra.Command, args []string) error {
 	if err := s.InitSchema(); err != nil {
 		return fmt.Errorf("init schema: %w", err)
 	}
-	if err := runStartupMigrations(s); err != nil {
+	if err := runStartupMigrationsContext(cmd.Context(), s, state); err != nil {
 		return fmt.Errorf("startup migrations: %w", err)
 	}
 
@@ -155,7 +161,7 @@ func runVerifyLocal(cmd *cobra.Command, args []string) error {
 			emitln()
 		} else {
 			emitln("Running database integrity check...")
-			integrityErrors, err := runIntegrityCheck(s)
+			integrityErrors, err := runIntegrityCheck(cmd.Context(), s)
 			if err != nil {
 				return fmt.Errorf("integrity check failed: %w", err)
 			}
@@ -194,7 +200,7 @@ func runVerifyLocal(cmd *cobra.Command, args []string) error {
 	}
 
 	if !cfg.OAuth.HasAnyConfig() {
-		return errOAuthNotConfigured()
+		return errOAuthNotConfigured(cfg)
 	}
 
 	// Set up context with cancellation
@@ -224,13 +230,13 @@ func runVerifyLocal(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("service account token for %s: %w", email, err)
 		}
 	} else {
-		clientSecretsPath, secretsErr := cfg.OAuth.ClientSecretsFor(appName)
+		clientSecretsPath, secretsErr := cfg.OAuth.CredentialsFor(appName)
 		if secretsErr != nil {
 			return secretsErr
 		}
-		oauthMgr, mgrErr := oauth.NewManager(clientSecretsPath, cfg.TokensDir(), logger)
+		oauthMgr, mgrErr := oauth.NewManagerWithCredentials(ctx, clientSecretsPath, cfg.TokensDir(), cfg.OAuth.Tokens, logger, oauth.Scopes)
 		if mgrErr != nil {
-			return wrapOAuthError(fmt.Errorf("create oauth manager: %w", mgrErr))
+			return wrapOAuthError(fmt.Errorf("create oauth manager: %w", mgrErr), cfg)
 		}
 		// Machine-readable mode must not enter an interactive OAuth
 		// flow that writes prompts to stdout before the JSON object.
@@ -288,7 +294,7 @@ func runVerifyLocal(cmd *cobra.Command, args []string) error {
 	}
 
 	// Count local messages
-	archiveCount, err := s.CountMessagesForSource(source.ID)
+	archiveCount, err := s.CountNativeMessagesForSource(source.ID)
 	if err != nil {
 		return fmt.Errorf("count messages: %w", err)
 	}
@@ -359,6 +365,10 @@ func runVerifyLocal(cmd *cobra.Command, args []string) error {
 				}
 				continue
 			}
+			if len(rawData) == 0 {
+				sampleErrs = append(sampleErrs, fmt.Sprintf("msg %d: empty raw MIME", msgID))
+				continue
+			}
 
 			// Verify it can be parsed as MIME
 			_, err = mime.Parse(rawData)
@@ -414,11 +424,11 @@ func runVerifyLocal(cmd *cobra.Command, args []string) error {
 // require server-side privileges this CLI does not assume. On PG we
 // return no errors so the rest of `verify` (Gmail message round-trip)
 // still runs — the user is expected to monitor PG health separately.
-func runIntegrityCheck(s *store.Store) ([]string, error) {
+func runIntegrityCheck(ctx context.Context, s *store.Store) ([]string, error) {
 	if s.IsPostgreSQL() {
 		return nil, nil
 	}
-	rows, err := s.DB().Query("PRAGMA integrity_check(100)")
+	rows, err := s.DB().QueryContext(ctx, "PRAGMA integrity_check(100)")
 	if err != nil {
 		return nil, err
 	}

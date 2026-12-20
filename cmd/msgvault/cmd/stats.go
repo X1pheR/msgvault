@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"io"
 
@@ -15,16 +16,46 @@ var (
 
 var statsCmd = &cobra.Command{
 	Use:   "stats",
-	Short: "Show database statistics",
-	Long: `Show statistics about the archive.
+	Short: "Show archive message, thread, attachment and account totals",
+	Long: `Print archive totals: messages, threads, attachments, labels, accounts,
+and database size. Messages includes active messages and those deleted at
+the source, with separate counts when source-deleted messages exist.
+list-labels and cache-stats read the analytics cache, which retains them too.
 
-Uses configured remote server or the local daemon by default.
-Use --local to use the local daemon even when a remote is configured.`,
+Use --json for structured counts. For custom counts use query, for example:
+  msgvault query "SELECT count(*) AS n FROM messages"`,
+	Example: `  msgvault stats
+  msgvault stats --account you@example.com`,
 	Args: cobra.NoArgs,
 	RunE: runStats,
 }
 
+type statsJSONOutput struct {
+	TotalMessages         int64          `json:"total_messages"`
+	ActiveMessages        int64          `json:"active_messages"`
+	SourceDeletedMessages int64          `json:"source_deleted_messages"`
+	TotalThreads          int64          `json:"total_threads"`
+	TotalAttachments      int64          `json:"total_attachments"`
+	TotalLabels           int64          `json:"total_labels"`
+	TotalAccounts         int64          `json:"total_accounts"`
+	Scope                 statsJSONScope `json:"scope"`
+	DatabaseSizeBytes     *int64         `json:"database_size_bytes,omitzero"`
+	DatabaseSizeScope     string         `json:"database_size_scope,omitempty"`
+}
+
+type statsJSONScope struct {
+	Kind        string `json:"kind"`
+	Label       string `json:"label,omitempty"`
+	SourceCount int64  `json:"source_count"`
+}
+
 func runStats(cmd *cobra.Command, _ []string) error {
+	state := invocationFromCommand(cmd)
+	if state == nil || state.cfg == nil || state.logger == nil {
+		return errors.New("configuration is unavailable")
+	}
+	cfg := state.cfg
+	logger := state.logger
 	out := cmd.OutOrStdout()
 	scoped := statsAccount != "" || statsCollection != ""
 
@@ -40,6 +71,10 @@ func runStats(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("get stats: %w", err)
 	}
 	dbStats := resp.Stats
+	// A host that limits an unscoped request to some sources labels the
+	// result and withholds the archive's size, which is global.
+	hostScoped := !scoped && resp.ScopeLabel != ""
+	showSize := !hostScoped && info.Kind != HTTPStoreAgentDelegated
 	logger.Info("stats",
 		tableMessages, dbStats.MessageCount,
 		"threads", dbStats.ThreadCount,
@@ -49,26 +84,62 @@ func runStats(cmd *cobra.Command, _ []string) error {
 		"db_bytes", dbStats.DatabaseSize,
 	)
 
-	if scoped {
-		label := resp.ScopeLabel
-		if label == "" {
-			if statsAccount != "" {
-				label = statsAccount
-			} else {
-				label = statsCollection
-			}
+	label := resp.ScopeLabel
+	if scoped && label == "" {
+		if statsAccount != "" {
+			label = statsAccount
+		} else {
+			label = statsCollection
 		}
-		printScopedStats(out, dbStats, statsAccount != "", label, resp.ScopeSourceCount)
+	}
+	jsonOutput, _ := cmd.Flags().GetBool("json")
+	if jsonOutput {
+		scope := statsJSONScope{Kind: "archive", SourceCount: dbStats.SourceCount}
+		switch {
+		case statsAccount != "":
+			scope.Kind = "account"
+		case statsCollection != "":
+			scope.Kind = "collection"
+		case info.Kind == HTTPStoreAgentDelegated:
+			scope.Kind = "agent_grant"
+		case hostScoped:
+			scope.Kind = "authorized_sources"
+		}
+		if scoped || hostScoped || info.Kind == HTTPStoreAgentDelegated {
+			scope.Label = label
+		}
+		result := statsJSONOutput{
+			TotalMessages:         dbStats.MessageCount + dbStats.SourceDeletedCount,
+			ActiveMessages:        dbStats.MessageCount,
+			SourceDeletedMessages: dbStats.SourceDeletedCount,
+			TotalThreads:          dbStats.ThreadCount,
+			TotalAttachments:      dbStats.AttachmentCount,
+			TotalLabels:           dbStats.LabelCount,
+			TotalAccounts:         dbStats.SourceCount,
+			Scope:                 scope,
+		}
+		if showSize {
+			result.DatabaseSizeBytes = &dbStats.DatabaseSize
+			result.DatabaseSizeScope = "global"
+		}
+		return printJSONTo(out, result)
+	}
+
+	if scoped {
+		printScopedStats(out, dbStats, statsAccount != "", label, resp.ScopeSourceCount, showSize)
 		return nil
 	}
 
-	if info.Kind == HTTPStoreConfiguredRemote {
+	if info.Kind == HTTPStoreConfiguredRemote || info.Kind == HTTPStoreAgentDelegated {
 		_, _ = fmt.Fprintf(out, "Remote: %s\n", info.URL)
 	} else {
 		_, _ = fmt.Fprintf(out, "Database: %s\n", cfg.DatabaseDSN())
 	}
+	if hostScoped {
+		_, _ = fmt.Fprintf(out, "Scope: %s\n", resp.ScopeLabel)
+	}
 
-	printStats(out, dbStats)
+	printStats(out, dbStats, showSize)
 	return nil
 }
 
@@ -78,6 +149,7 @@ func printScopedStats(
 	accountScope bool,
 	label string,
 	sourceCount int,
+	showSize bool,
 ) {
 	if accountScope {
 		_, _ = fmt.Fprintf(w, "Stats for account %q:\n", label)
@@ -89,11 +161,13 @@ func printScopedStats(
 		_, _ = fmt.Fprintf(w, "Stats for collection %q (%d account%s):\n",
 			label, sourceCount, suffix)
 	}
-	printStats(w, s)
-	_, _ = fmt.Fprintln(w, "\nNote: Size is global (not scoped).")
+	printStats(w, s, showSize)
+	if showSize {
+		_, _ = fmt.Fprintln(w, "\nNote: Size is global (not scoped).")
+	}
 }
 
-func printStats(w io.Writer, s *store.Stats) {
+func printStats(w io.Writer, s *store.Stats, showSize bool) {
 	if s.SourceDeletedCount > 0 {
 		total := s.MessageCount + s.SourceDeletedCount
 		_, _ = fmt.Fprintf(w, "  Messages:    %s (%s active, %s deleted from source)\n",
@@ -105,7 +179,9 @@ func printStats(w io.Writer, s *store.Stats) {
 	_, _ = fmt.Fprintf(w, "  Attachments: %s\n", formatCount(s.AttachmentCount))
 	_, _ = fmt.Fprintf(w, "  Labels:      %s\n", formatCount(s.LabelCount))
 	_, _ = fmt.Fprintf(w, "  Accounts:    %s\n", formatCount(s.SourceCount))
-	_, _ = fmt.Fprintf(w, "  Size:        %.2f MB\n", float64(s.DatabaseSize)/(1024*1024))
+	if showSize {
+		_, _ = fmt.Fprintf(w, "  Size:        %.2f MB\n", float64(s.DatabaseSize)/(1024*1024))
+	}
 }
 
 func init() {
@@ -113,5 +189,6 @@ func init() {
 	statsCmd.Flags().StringVar(&statsAccount, "account", "", "Show stats for a specific account")
 	statsCmd.Flags().StringVar(&statsCollection, "collection", "",
 		"Show stats for all member accounts of one collection")
+	statsCmd.Flags().Bool("json", false, "Output as JSON")
 	statsCmd.MarkFlagsMutuallyExclusive("account", "collection")
 }

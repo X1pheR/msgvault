@@ -1,315 +1,330 @@
-<script lang="ts">
-  import { Button, KbdBadge, Modal, appShortcuts } from '@kenn-io/kit-ui';
-  import { onDestroy, onMount } from 'svelte';
+<script lang="ts" module>
+  import type { ChipTone } from '@kenn-io/kit-ui';
+  import { sentenceCase } from '../../explore/labels';
 
-  import type { APIClient } from '../../api/client';
-  import type { components } from '../../api/generated/schema';
+  const BATCH_STATUS: Readonly<Record<string, { label: string; tone: ChipTone }>> = {
+    pending: { label: 'Staged', tone: 'info' },
+    in_progress: { label: 'Deleting', tone: 'info' },
+    completed: { label: 'Deleted', tone: 'success' },
+    failed: { label: 'Failed', tone: 'danger' },
+    cancelled: { label: 'Cancelled', tone: 'muted' },
+  };
 
-  type ExploreSelection = components['schemas']['ExploreSelection'];
-  type Preflight = components['schemas']['ExplorePreflightResponse'];
-  type ManifestSummary = components['schemas']['DeletionManifestSummary'];
-  type ManifestDetail = components['schemas']['DeletionManifestDetail'];
-
-  let {
-    client, selection = undefined, reviewOnMount = false, onReviewStarted = () => undefined
-  }: {
-    client: APIClient;
-    selection?: ExploreSelection;
-    reviewOnMount?: boolean;
-    onReviewStarted?: () => void;
-  } = $props();
-  let manifests = $state<ManifestSummary[]>([]);
-  let detail = $state<ManifestDetail>();
-  let reviewed = $state<Preflight>();
-  let reviewedFingerprint = '';
-  let loading = $state(true);
-  let pending = $state(false);
-  let error = $state('');
-  let preview = $state('');
-  let confirmStage = $state<'explicit' | 'all_matching'>();
-  let confirmCancel = $state<ManifestSummary>();
-  let listController: AbortController | undefined;
-
-  onMount(() => {
-    void loadManifests();
-    if (reviewOnMount && selection) {
-      onReviewStarted();
-      void reviewSelection(true);
-    }
-    const releaseScope = appShortcuts.pushScope('deletions');
-    const unregister = [
-      appShortcuts.register('d', () => {
-        if (selection?.mode === 'explicit') void reviewSelection(true);
-      }, { scope: 'deletions', description: 'Stage selected messages for deletion' }),
-      appShortcuts.register('shift+d', () => {
-        if (selection?.mode === 'all_matching') void reviewSelection(true);
-      }, { scope: 'deletions', description: 'Stage all matching messages for deletion' })
-    ];
-    return () => {
-      for (const remove of unregister.reverse()) remove();
-      releaseScope();
-    };
-  });
-
-  onDestroy(() => listController?.abort());
-
-  function fingerprint(value: ExploreSelection | undefined): string {
-    return value ? JSON.stringify(value) : '';
-  }
-
-  function reviewedIsCurrent(): boolean {
-    if (!reviewed || reviewedFingerprint !== fingerprint(selection)) {
-      reviewed = undefined;
-      preview = '';
-      error = 'The selection changed. Review it again before continuing.';
-      return false;
-    }
-    return true;
-  }
-
-  async function loadManifests(): Promise<void> {
-    listController?.abort();
-    const controller = new AbortController();
-    listController = controller;
-    try {
-      const { data, error: responseError } = await client.GET('/api/v1/deletions', { signal: controller.signal });
-      if (!data) throw new Error(messageFor(responseError, 'Unable to load deletion manifests.'));
-      manifests = data.manifests ?? [];
-      error = '';
-    } catch (cause) {
-      if (!controller.signal.aborted) error = cause instanceof Error ? cause.message : 'Unable to load deletion manifests.';
-    } finally {
-      if (listController === controller) {
-        listController = undefined;
-        loading = false;
-      }
-    }
-  }
-
-  async function reviewSelection(openConfirmation = false): Promise<void> {
-    if (!selection || pending) return;
-    pending = true;
-    error = '';
-    preview = '';
-    const candidate = selection;
-    const candidateFingerprint = fingerprint(candidate);
-    try {
-      const { data, error: responseError } = await client.POST('/api/v1/explore/preflight', {
-        body: { selection: candidate }
-      });
-      if (!data) throw new Error(messageFor(responseError, 'Unable to review this selection.'));
-      if (candidateFingerprint !== fingerprint(selection)) {
-        throw new Error('The selection changed while it was being reviewed. Review it again.');
-      }
-      reviewed = data;
-      reviewedFingerprint = candidateFingerprint;
-      if (openConfirmation && !unavailableReason('stage_deletion')) confirmStage = candidate.mode;
-    } catch (cause) {
-      error = cause instanceof Error ? cause.message : 'Unable to review this selection.';
-    } finally {
-      pending = false;
-    }
-  }
-
-  function unavailableReason(action: string): string | undefined {
-    return reviewed?.unavailable_actions.find((item) => item.action === action)?.reason;
-  }
-
-  async function dryRun(): Promise<void> {
-    if (!selection || !reviewedIsCurrent()) return;
-    pending = true;
-    error = '';
-    try {
-      const { data, error: responseError } = await client.POST('/api/v1/deletions', {
-        body: {
-          selection,
-          operation_token: reviewed!.operation_token,
-          dry_run: true
-        }
-      });
-      if (!data) throw new Error(messageFor(responseError, 'Unable to run the deletion preview.'));
-      preview = `Dry run: ${data.message_count.toLocaleString()} ${data.message_count === 1 ? 'item' : 'items'} in ${data.account ?? 'the reviewed source'}`;
-    } catch (cause) {
-      error = cause instanceof Error ? cause.message : 'Unable to run the deletion preview.';
-    } finally {
-      pending = false;
-    }
-  }
-
-  async function stage(): Promise<void> {
-    if (!selection || !reviewedIsCurrent()) return;
-    pending = true;
-    error = '';
-    const stagedSelection = selection;
-    try {
-      const { data, error: responseError, response } = await client.POST('/api/v1/deletions', {
-        body: {
-          selection: stagedSelection,
-          operation_token: reviewed!.operation_token,
-          description: stagedSelection.mode === 'all_matching' ? 'reviewed matching selection' : 'reviewed explicit selection',
-          dry_run: false
-        }
-      });
-      if (!data || response.status !== 201) throw new Error(messageFor(responseError, 'Unable to stage this deletion.'));
-      reviewed = undefined;
-      preview = '';
-      confirmStage = undefined;
-      await loadManifests();
-    } catch (cause) {
-      error = cause instanceof Error ? cause.message : 'Unable to stage this deletion.';
-    } finally {
-      pending = false;
-    }
-  }
-
-  async function inspect(manifest: ManifestSummary): Promise<void> {
-    pending = true;
-    error = '';
-    try {
-      const { data, error: responseError } = await client.GET('/api/v1/deletions/{id}', {
-        params: { path: { id: manifest.id } }
-      });
-      if (!data) throw new Error(messageFor(responseError, 'Unable to inspect this deletion manifest.'));
-      detail = data;
-    } catch (cause) {
-      error = cause instanceof Error ? cause.message : 'Unable to inspect this deletion manifest.';
-    } finally {
-      pending = false;
-    }
-  }
-
-  async function cancelManifest(): Promise<void> {
-    if (!confirmCancel) return;
-    const target = confirmCancel;
-    pending = true;
-    error = '';
-    try {
-      const { data, error: responseError } = await client.DELETE('/api/v1/deletions/{id}', {
-        params: { path: { id: target.id } }
-      });
-      if (!data) throw new Error(messageFor(responseError, 'Unable to cancel this deletion manifest.'));
-      manifests = manifests.map((manifest) => manifest.id === data.id ? { ...manifest, status: data.status } : manifest);
-      if (detail?.id === data.id) detail = { ...detail, status: data.status };
-      confirmCancel = undefined;
-    } catch (cause) {
-      error = cause instanceof Error ? cause.message : 'Unable to cancel this deletion manifest.';
-    } finally {
-      pending = false;
-    }
-  }
-
-  function selectionDescription(): string {
-    if (!selection || !reviewed) return '';
-    if (selection.mode === 'all_matching') {
-      const excluded = selection.exclusions?.length ?? 0;
-      return `${reviewed.count.toLocaleString()} matching items minus ${excluded.toLocaleString()} ${excluded === 1 ? 'exclusion' : 'exclusions'}`;
-    }
-    return `${reviewed.count.toLocaleString()} selected ${reviewed.count === 1 ? 'item' : 'items'}`;
-  }
-
-  function messageFor(value: unknown, fallback: string): string {
-    return typeof value === 'object' && value !== null && 'message' in value && typeof value.message === 'string'
-      ? value.message : fallback;
+  function batchStatus(status: string): { label: string; tone: ChipTone } {
+    return Object.hasOwn(BATCH_STATUS, status)
+      ? BATCH_STATUS[status]!
+      : { label: sentenceCase(status), tone: 'neutral' };
   }
 </script>
 
-<main class="deletions" aria-label="Deletions">
-  <header><div><p>Archive workspace</p><h1>Deletions</h1></div><span>Staged manifest lifecycle</span></header>
-  {#if error}<p class="notice notice--error" role="alert">{error}</p>{/if}
+<script lang="ts">
+  import { messageCount } from '../../util/format';
+  import { Button, Checkbox, Chip, CopyCommand, CopyValue, PageHeader, Table, TableHeaderCell } from '@kenn-io/kit-ui';
+  import { onDestroy, onMount } from 'svelte';
+  import { getDeletion } from '../../api/generated/api/api';
+  import type { APIClient } from '../../api/client';
+  import type { DeletionsController } from '../../deletions/controller.svelte';
+  import type {
+    DeletionManifestSummary as GeneratedDeletionManifestSummary,
+    DeletionManifestDetail,
+  } from '../../api/generated/models';
+  import { formatBytes, formatDateTime } from '../../util/format';
+  import { EmptyState } from '@kenn-io/kit-ui';
+  import SidePanel from '../common/SidePanel.svelte';
+  import Dialog from '../common/Dialog.svelte';
 
-  <section class="staging" aria-labelledby="deletion-staging-title">
-    <div><h2 id="deletion-staging-title">Reviewed staging</h2><p>Preflight the current session selection before creating a manifest.</p></div>
-    <div class="actions">
-      <Button tone="info" surface="soft" label="Review selection" disabled={!selection || pending} onclick={() => void reviewSelection()} />
-      <span><KbdBadge keys={['d']} /> selected</span><span><KbdBadge keys={['D']} /> matching</span>
-    </div>
-    {#if reviewed}
-      <div class="review" role="status">
-        <strong>{reviewed.count.toLocaleString()} {reviewed.count === 1 ? 'item' : 'items'} · {reviewed.estimated_bytes.toLocaleString()} bytes</strong>
-        <span>Authority expires {reviewed.expires_at}</span>
-        {#if reviewed.search_deletion_scope === 'active'}
-          <span>Semantic search covers active messages only.</span>
-        {/if}
-        {#each reviewed.unavailable_actions as unavailable (`${unavailable.action}:${unavailable.reason}`)}
-          <span class="reason">{unavailable.action}: {unavailable.reason}</span>
-        {/each}
-      </div>
-      <div class="actions">
-        <Button surface="soft" label="Dry run" disabled={pending} onclick={() => void dryRun()} />
-        <Button tone="danger" surface="solid" label="Stage deletion" disabled={pending || Boolean(unavailableReason('stage_deletion'))} onclick={() => { if (reviewedIsCurrent()) confirmStage = selection?.mode; }} />
-      </div>
-    {/if}
-    {#if preview}<p class="preview" role="status">{preview}</p>{/if}
-  </section>
+  type Batch = GeneratedDeletionManifestSummary;
+  const DELETE_COMMAND = 'msgvault delete-staged';
+  let { client, controller, onChanged = () => undefined }: { client: APIClient; controller: DeletionsController; onChanged?: () => void } = $props();
+  const batches = $derived(controller.batches);
+  const loading = $derived(controller.loading);
+  let selectedID = $state<string>();
+  let panelDetail = $state<DeletionManifestDetail>();
+  let detailError = $state('');
+  let showCancelled = $state(false);
+  let error = $state('');
+  let confirmCancel = $state<Batch>();
+  let cancelling = $state(false);
+  let detailGeneration = 0;
+  let detailRequest: AbortController | undefined;
+  onDestroy(close);
 
-  {#if loading}<p role="status">Loading deletion manifests…</p>
-  {:else if manifests.length === 0}<p class="notice" role="status">No deletion manifests yet.</p>
-  {:else}
-    <section class="manifest-list" aria-label="Deletion manifests">
-      {#each manifests as manifest (manifest.id)}
-        <article>
-          <div><strong>{manifest.id}</strong><span>{manifest.description}</span></div>
-          <span>{manifest.message_count.toLocaleString()} {manifest.message_count === 1 ? 'item' : 'items'}</span>
-          <span>{manifest.status}</span>
-          <div class="actions">
-            <Button size="sm" surface="soft" label={`Inspect ${manifest.id}`} onclick={() => void inspect(manifest)} />
-            {#if manifest.status === 'pending' || manifest.status === 'in_progress'}
-              <Button size="sm" tone="danger" surface="soft" label={`Cancel ${manifest.id}`} onclick={() => { confirmCancel = manifest; }} />
-            {/if}
-          </div>
-        </article>
-      {/each}
-    </section>
-  {/if}
+  const cancelledCount = $derived(batches.filter((batch) => batch.status === 'cancelled').length);
+  const rows = $derived(
+    batches.filter(
+      (batch) => showCancelled || batch.status !== 'cancelled',
+    ),
+  );
 
-  {#if detail}
-    <aside aria-label={`Deletion manifest ${detail.id}`}>
-      <h2>{detail.id}</h2><strong>{detail.status}</strong>
-      <span>{detail.account || 'Account unavailable'}</span>
-      <span>{detail.message_count.toLocaleString()} items · {detail.description}</span>
-      {#if detail.execution}
-        <span>{detail.execution.succeeded} succeeded · {detail.execution.failed} failed</span>
-        {#each detail.execution.failed_ids ?? [] as id}<code>{id}</code>{/each}
+  onMount(() => void load());
+  async function load(): Promise<void> { await controller.refresh(); }
+  const selectedBatch = $derived(batches.find(batch => batch.id === selectedID));
+  const selectedStatus = $derived(selectedBatch?.status);
+  $effect(() => {
+    if (selectedID && selectedStatus) void readDetail(selectedID);
+  });
+  function open(batch: Batch): void {
+    if (selectedID === batch.id) { close(); return; }
+    selectedID = batch.id;
+  }
+  async function readDetail(id: string): Promise<void> {
+    const generation = ++detailGeneration;
+    detailRequest?.abort();
+    panelDetail = undefined;
+    detailError = '';
+    const request = detailRequest = new AbortController();
+    try {
+      const { data } = await getDeletion({ id }, { ...client, signal: request.signal });
+      if (generation !== detailGeneration || request.signal.aborted) return;
+      panelDetail = data;
+      if (!data) detailError = "Can't load batch details.";
+    } catch {
+      if (generation !== detailGeneration || request.signal.aborted) return;
+      panelDetail = undefined;
+      detailError = "Can't load batch details.";
+    }
+  }
+  function close(): void { detailGeneration++; detailRequest?.abort(); selectedID = undefined; }
+
+  async function cancelManifest(): Promise<void> {
+    if (!confirmCancel || cancelling) return;
+    const batch = confirmCancel;
+    cancelling = true;
+    error = '';
+    try {
+      await controller.cancel(batch.id);
+      confirmCancel = undefined;
+      onChanged();
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : "Can't cancel the batch.";
+    } finally { cancelling = false; }
+  }
+
+  const cancellable = (status: string): boolean => status === 'pending' || status === 'in_progress';
+</script>
+
+<main class="deletions" aria-label="Staged deletions">
+  <PageHeader title="Staged deletions">
+    {#snippet actions()}
+      {#if cancelledCount > 0}
+        <Checkbox bind:checked={showCancelled} label={`Show cancelled (${cancelledCount})`} />
       {/if}
-    </aside>
+    {/snippet}
+  </PageHeader>
+  {#if error || controller.error}<div class="notice" role="alert"><span>{error || controller.error}</span><Button label="Retry" onclick={() => { error = ''; void load(); }} /></div>{/if}
+
+  {#if loading}
+    <p class="muted" role="status">Loading…</p>
+  {:else if rows.length === 0}
+    {#if !controller.error}<EmptyState title="Nothing staged" />{/if}
+  {:else}
+    <Table ariaLabel="Staged deletions" zebra={false} class="batch-table" unsorted>
+      {#snippet header()}
+        <TableHeaderCell label="Date" />
+        <TableHeaderCell label="Messages" />
+        <TableHeaderCell label="Account" />
+        <TableHeaderCell label="Status" />
+      {/snippet}
+      {#each rows as batch (batch.id)}
+        {@const chip = batchStatus(batch.status)}
+        <tr class:selected={selectedID === batch.id} aria-selected={selectedID === batch.id} onclick={() => void open(batch)}>
+          <td>
+            <button
+              type="button"
+              class="row-button"
+              aria-label={`Open batch from ${formatDateTime(batch.created_at)}`}
+              onclick={(event) => {
+                event.stopPropagation();
+                void open(batch);
+              }}>{formatDateTime(batch.created_at)}</button
+            >
+          </td>
+          <td>{batch.message_count.toLocaleString()}</td>
+          <td>{batch.account || 'Account unavailable'}</td>
+          <td><Chip size="sm" tone={chip.tone} dot uppercase={false}>{chip.label}</Chip></td>
+        </tr>
+      {/each}
+    </Table>
   {/if}
+
+  <footer class="end">
+    <CopyCommand command={DELETE_COMMAND} width="fill" />
+  </footer>
 </main>
 
-{#if confirmStage && reviewed}
-  <Modal title={confirmStage === 'all_matching' ? 'Confirm matching deletion' : 'Confirm selected deletion'} tone="danger" onclose={() => { confirmStage = undefined; }}>
-    <p>{selectionDescription()}. This creates a staged manifest; it does not execute deletion.</p>
-    {#snippet footer()}
-      <Button surface="soft" label="Cancel" onclick={() => { confirmStage = undefined; }} />
-      <Button tone="danger" surface="solid" label="Confirm stage deletion" disabled={pending} onclick={() => void stage()} />
-    {/snippet}
-  </Modal>
+{#snippet cancelAction()}
+  <Button
+    tone="danger"
+    surface="soft"
+    label="Cancel batch"
+    onclick={() => confirmCancel = batches.find((batch) => batch.id === selectedID)}
+  />
+{/snippet}
+
+{#if selectedID && selectedBatch}
+  {@const status = panelDetail?.status ?? selectedBatch.status}
+  {@const chip = batchStatus(status)}
+  <SidePanel
+    title={`Staged ${formatDateTime(selectedBatch.created_at)}`}
+    onclose={close}
+    footer={cancellable(status) ? cancelAction : undefined}
+  >
+    <div class="panel">
+      {#if detailError}<div class="notice" role="alert"><span>{detailError}</span><Button label="Retry" onclick={() => void readDetail(selectedID!)} /></div>{/if}
+      <div class="line">
+        <Chip size="sm" tone={chip.tone} dot uppercase={false}>{chip.label}</Chip>
+        {#if panelDetail}<span class="muted">{panelDetail.account || 'Account unavailable'}</span>
+        {:else if !detailError}<span class="muted">Loading…</span>{/if}
+      </div>
+      {#if panelDetail?.description}<p>{panelDetail.description}</p>{/if}
+      <section class="block" aria-label="Messages">
+        <h3>{messageCount(selectedBatch.message_count)}</h3>
+        {#if panelDetail?.summary}
+          <span class="muted">
+            {formatBytes(panelDetail.summary.total_size_bytes)}{#if panelDetail.summary.date_range?.[0]} · {panelDetail.summary.date_range[0].slice(0, 10)} to {panelDetail.summary.date_range[1]?.slice(0, 10)}{/if}
+          </span>
+          {#if panelDetail.summary.top_senders?.length}
+            <ul class="senders">
+              {#each panelDetail.summary.top_senders as sender (sender.sender)}
+                <li><span>{sender.sender}</span><span class="muted">{sender.count.toLocaleString()}</span></li>
+              {/each}
+            </ul>
+          {/if}
+        {/if}
+      </section>
+      {#if panelDetail?.execution}
+        <span class="muted">
+          {panelDetail.execution.succeeded.toLocaleString()} deleted · {panelDetail.execution.failed.toLocaleString()} failed
+        </span>
+        {#if panelDetail.execution.failed_ids?.length}
+          <section class="block" aria-label="Failed message IDs">
+            <h3>Failed message IDs</h3>
+            {#each panelDetail.execution.failed_ids as id}<code>{id}</code>{/each}
+          </section>
+        {/if}
+      {/if}
+      <div class="id">
+        <span class="muted">Batch ID</span>
+        <CopyValue value={selectedBatch.id} label="batch ID" ariaLabel="Copy batch ID" wrap />
+      </div>
+    </div>
+  </SidePanel>
 {/if}
 
 {#if confirmCancel}
-  <Modal title="Cancel deletion manifest?" tone="warning" onclose={() => { confirmCancel = undefined; }}>
-    <p>Cancel {confirmCancel.id}? Completed and failed manifests cannot be cancelled.</p>
-    {#snippet footer()}
-      <Button surface="soft" label="Keep manifest" onclick={() => { confirmCancel = undefined; }} />
-      <Button tone="danger" surface="solid" label="Confirm cancel manifest" disabled={pending} onclick={() => void cancelManifest()} />
-    {/snippet}
-  </Modal>
+  <Dialog title="Cancel deletion batch?" onclose={() => { if (!cancelling) confirmCancel = undefined; }} cancelLabel="Keep staged" cancelDisabled={cancelling} primaryLabel={cancelling ? 'Cancelling…' : 'Cancel batch'} primaryDisabled={cancelling} onprimary={() => void cancelManifest()}>
+    <p>Cancel deletion of {messageCount(confirmCancel.message_count)} from the source?</p>
+    {#if error}<p role="alert">{error}</p>{/if}
+  </Dialog>
 {/if}
 
 <style>
-  .deletions { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: var(--space-4); padding: var(--space-5) var(--space-6); }
-  header, article, .actions, .staging { display: flex; align-items: center; gap: var(--space-3); }
-  header { justify-content: space-between; }
-  header p, h1, h2, .staging p { margin: 0; }
-  header p { color: var(--accent-amber); font-size: var(--font-size-2xs); font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }
-  header span, article span, .staging p, .actions span, aside span { color: var(--text-muted); font-size: var(--font-size-xs); }
-  .staging { flex-wrap: wrap; justify-content: space-between; padding: var(--space-3); border: 1px solid var(--border-muted); border-radius: var(--radius-md); background: var(--bg-surface); }
-  .review { display: grid; gap: var(--space-1); }
-  .reason, .notice--error { color: var(--text-danger); }
-  .manifest-list { display: grid; border-top: 1px solid var(--border-muted); }
-  article { justify-content: space-between; padding: var(--space-3); border-bottom: 1px solid var(--border-muted); }
-  article > div:first-child, aside { display: grid; gap: var(--space-1); }
-  .notice, .preview { padding: var(--space-3); border-left: 3px solid var(--accent-amber); background: var(--bg-subtle); }
-  .notice--error { border-color: var(--accent-red); }
-  aside { padding: var(--space-3); border: 1px solid var(--border-muted); border-radius: var(--radius-md); background: var(--bg-surface); }
-  @media (max-width: 760px) { article, .staging { align-items: stretch; flex-direction: column; } }
+  .deletions > :global(.kit-page-header) {
+    --page-header-parent-gap: var(--section-gap);
+  }
+
+  .deletions {
+    display: flex;
+    min-height: 0;
+    flex: 1;
+    flex-direction: column;
+    gap: var(--section-gap);
+    padding: var(--space-5) var(--page-gutter) var(--space-4);
+  }
+  .muted {
+    margin: 0;
+    color: var(--text-muted);
+    font-size: var(--font-size-sm);
+  }
+  .notice {
+    margin: 0;
+    padding: var(--pane-pad-y) var(--pane-pad-x);
+    border: 1px solid var(--accent-red);
+    border-radius: var(--radius-md);
+    background: var(--bg-subtle);
+    color: var(--text-danger);
+  }
+  :global(.kit-table-wrapper.batch-table) {
+    min-height: 0;
+    flex: 0 1 auto;
+    border: 1px solid var(--border-muted);
+    border-radius: var(--radius-md);
+  }
+  :global(.batch-table .kit-table) {
+    background: var(--bg-surface);
+  }
+  :global(.batch-table tbody td),
+  :global(.batch-table thead th) {
+    padding-inline: var(--pane-pad-x);
+    vertical-align: middle;
+  }
+  :global(.batch-table tbody tr) {
+    cursor: pointer;
+  }
+  tr.selected {
+    background: var(--bg-surface-hover);
+  }
+  .row-button {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--text-primary);
+    font: inherit;
+    font-size: var(--font-size-md);
+    font-weight: var(--font-weight-medium);
+    cursor: pointer;
+    text-align: left;
+  }
+  .row-button:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 2px;
+  }
+  .end {
+    margin-top: auto;
+    padding-top: var(--section-gap);
+  }
+  .panel {
+    display: grid;
+    gap: var(--section-gap);
+    padding: var(--pane-pad-y) var(--pane-pad-x);
+  }
+  .line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--control-gap);
+  }
+  .block {
+    display: grid;
+    gap: var(--field-gap);
+  }
+  h3 {
+    margin: 0;
+    font-size: var(--font-size-md);
+    font-weight: var(--font-weight-semibold);
+  }
+  .senders {
+    display: grid;
+    gap: var(--label-gap);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: var(--font-size-sm);
+  }
+  .senders li {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--control-gap);
+  }
+  .id {
+    display: grid;
+    justify-items: start;
+    gap: var(--label-gap);
+  }
+  code {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    font-family: var(--font-mono);
+    font-size: var(--font-size-xs);
+  }
 </style>

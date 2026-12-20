@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
-	"strings"
 )
 
 // ErrAlreadyLinked is returned by LinkParticipants when the requested edge
@@ -33,10 +32,10 @@ const identityRevisionKey = "identity_revision"
 // linkEdge is one row of participant_links, always normalized so a < b.
 type linkEdge struct{ a, b int64 }
 
-// edgeRows is satisfied by both *sql.Rows (non-transactional queries) and
-// *loggedRows (queries issued through a *loggedTx), letting loadLinkEdges
-// and loadLinkEdgesTx share one scan routine.
-type edgeRows interface {
+// rowsScanner is satisfied by both *sql.Rows (non-transactional queries) and
+// *loggedRows (queries issued through a *loggedTx), letting store read paths
+// share scan routines without depending on one concrete query type.
+type rowsScanner interface {
 	Next() bool
 	Scan(dest ...any) error
 	Close() error
@@ -45,7 +44,7 @@ type edgeRows interface {
 
 // scanLinkEdges drains rows into a slice of edges, closing rows before
 // returning.
-func scanLinkEdges(rows edgeRows) ([]linkEdge, error) {
+func scanLinkEdges(rows rowsScanner) ([]linkEdge, error) {
 	defer func() { _ = rows.Close() }()
 	var edges []linkEdge
 	for rows.Next() {
@@ -61,7 +60,13 @@ func scanLinkEdges(rows edgeRows) ([]linkEdge, error) {
 // loadLinkEdges reads every participant_links row outside of a transaction.
 // Used by the read-only cluster resolvers.
 func (s *Store) loadLinkEdges() ([]linkEdge, error) {
-	rows, err := s.db.Query(`SELECT participant_a, participant_b FROM participant_links`)
+	return s.loadLinkEdgesContext(context.Background())
+}
+
+// loadLinkEdgesContext is the context-aware form of loadLinkEdges.
+func (s *Store) loadLinkEdgesContext(ctx context.Context) ([]linkEdge, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT participant_a, participant_b FROM participant_links`)
 	if err != nil {
 		return nil, fmt.Errorf("query participant links: %w", err)
 	}
@@ -69,8 +74,8 @@ func (s *Store) loadLinkEdges() ([]linkEdge, error) {
 }
 
 // loadLinkEdgesTx reads every participant_links row within tx. Used by
-// Link/UnlinkParticipants so the redundant-edge check sees a consistent
-// snapshot with the write that follows it.
+// UnlinkParticipants so the cluster split sees a consistent snapshot with the
+// write that follows it.
 func (s *Store) loadLinkEdgesTx(tx *loggedTx) ([]linkEdge, error) {
 	return s.loadLinkEdgesTxContext(context.Background(), tx)
 }
@@ -83,6 +88,29 @@ func (s *Store) loadLinkEdgesTxContext(
 		`SELECT participant_a, participant_b FROM participant_links`)
 	if err != nil {
 		return nil, fmt.Errorf("query participant links: %w", err)
+	}
+	return scanLinkEdges(rows)
+}
+
+func (s *Store) loadComponentEdgesTxContext(ctx context.Context, tx *loggedTx, a, b int64) ([]linkEdge, error) {
+	return s.loadComponentEdgesContext(ctx, func(ctx context.Context, query string, args ...any) (rowsScanner, error) {
+		return tx.QueryContext(ctx, query, args...)
+	}, a, b)
+}
+
+func (s *Store) loadComponentEdgesContext(ctx context.Context, query sourceIdentityQuery, a, b int64) ([]linkEdge, error) {
+	rows, err := query(ctx, `WITH RECURSIVE walk(id, parent) AS (
+		SELECT id, CAST(0 AS BIGINT) FROM participants WHERE id IN (?, ?)
+		UNION
+		SELECT CASE WHEN l.participant_a = walk.id THEN l.participant_b ELSE l.participant_a END, walk.id
+		FROM walk JOIN participant_links l ON l.participant_a = walk.id OR l.participant_b = walk.id
+		WHERE l.participant_a <> walk.parent AND l.participant_b <> walk.parent
+	)
+	SELECT DISTINCT CASE WHEN id < parent THEN id ELSE parent END,
+		CASE WHEN id < parent THEN parent ELSE id END
+	FROM walk WHERE parent <> 0`, a, b)
+	if err != nil {
+		return nil, fmt.Errorf("query participant component links: %w", err)
 	}
 	return scanLinkEdges(rows)
 }
@@ -142,20 +170,33 @@ func normalizeEdge(a, b int64) (int64, int64) {
 	return a, b
 }
 
-// rowQuerier is satisfied by both *loggedDB and *loggedTx, letting
-// readIdentityRevision serve both the non-transactional IdentityRevision
-// and the in-transaction currentIdentityRevisionTx from one implementation.
+// rowQuerier is satisfied by both *loggedDB and *loggedTx, letting revision
+// readers share one interface.
 type rowQuerier interface {
 	QueryRow(query string, args ...any) *sql.Row
+}
+
+type contextRowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
 // readIdentityRevision reads the archive_metadata identity revision
 // through q (0 if the row does not exist yet).
 func readIdentityRevision(q rowQuerier) (int64, error) {
-	var value string
-	err := q.QueryRow(
+	return scanIdentityRevision(q.QueryRow(
 		`SELECT value FROM archive_metadata WHERE key = ?`, identityRevisionKey,
-	).Scan(&value)
+	))
+}
+
+func readIdentityRevisionContext(ctx context.Context, q contextRowQuerier) (int64, error) {
+	return scanIdentityRevision(q.QueryRowContext(ctx,
+		`SELECT value FROM archive_metadata WHERE key = ?`, identityRevisionKey,
+	))
+}
+
+func scanIdentityRevision(row scanner) (int64, error) {
+	var value string
+	err := row.Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
@@ -176,10 +217,21 @@ func (s *Store) IdentityRevision() (int64, error) {
 	return readIdentityRevision(s.db)
 }
 
+// IdentityRevisionContext is the request-aware form of IdentityRevision.
+func (s *Store) IdentityRevisionContext(ctx context.Context) (int64, error) {
+	return readArchiveMetadataRevisionContext(ctx, s.db, identityRevisionKey, "identity")
+}
+
 // currentIdentityRevisionTx reads the revision inside tx without bumping
 // it, for idempotent Link/Unlink calls that made no change.
 func (s *Store) currentIdentityRevisionTx(tx *loggedTx) (int64, error) {
 	return readIdentityRevision(tx)
+}
+
+func (s *Store) currentIdentityRevisionTxContext(
+	ctx context.Context, tx *loggedTx,
+) (int64, error) {
+	return readIdentityRevisionContext(ctx, tx)
 }
 
 // bumpIdentityRevision increments the revision inside tx and returns the
@@ -236,6 +288,13 @@ func (s *Store) lockIdentityMutationTxContext(
 	ctx context.Context,
 	tx *loggedTx,
 ) error {
+	if tx.attribution != nil {
+		// The attribution entry already took the identity row before the fence.
+		if tx.attribution.exclusive {
+			return nil
+		}
+		return errAttributionLockUpgrade
+	}
 	if _, err := tx.ExecContext(ctx, s.dialect.InsertOrIgnore(
 		`INSERT OR IGNORE INTO archive_metadata (key, value) VALUES (?, '0')`),
 		identityRevisionKey); err != nil {
@@ -254,8 +313,14 @@ func (s *Store) lockIdentityMutationTxContext(
 // caller hit an opaque foreign key violation from the INSERT (LinkParticipants)
 // or silently no-op on a nonexistent pair (UnlinkParticipants).
 func (s *Store) verifyParticipantsExistTx(tx *loggedTx, lo, hi int64) error {
+	return s.verifyParticipantsExistTxContext(context.Background(), tx, lo, hi)
+}
+
+func (s *Store) verifyParticipantsExistTxContext(
+	ctx context.Context, tx *loggedTx, lo, hi int64,
+) error {
 	var count int
-	if err := tx.QueryRow(
+	if err := tx.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM participants WHERE id IN (?, ?)`, lo, hi,
 	).Scan(&count); err != nil {
 		return fmt.Errorf("verify participants exist: %w", err)
@@ -278,61 +343,385 @@ func (s *Store) verifyParticipantsExistTx(tx *loggedTx, lo, hi int64) error {
 // revision), so person membership never drifts behind cluster membership.
 // Returns the identity revision after the call.
 func (s *Store) LinkParticipants(a, b int64) (int64, error) {
+	revision, _, err := s.linkParticipantsContext(context.Background(), a, b)
+	return revision, err
+}
+
+// linkParticipantsContext is the shared participant-link transaction. The
+// boolean reports whether this call inserted a new edge.
+func (s *Store) linkParticipantsContext(
+	ctx context.Context, a, b int64,
+) (revision int64, linked bool, err error) {
+	return s.linkParticipantsContextGuarded(ctx, a, b, nil)
+}
+
+func (s *Store) linkParticipantsContextGuarded(
+	ctx context.Context,
+	a, b int64,
+	guard func(context.Context, *loggedTx) error,
+) (revision int64, linked bool, err error) {
+	return s.linkParticipantsContextGuardedOwned(ctx, a, b, 0, guard, nil)
+}
+
+func (s *Store) restoreConfirmedMembershipsTx(ctx context.Context, tx *loggedTx, personID, lo, hi int64, members []int64, edges []linkEdge) (bool, error) {
+	if err := extendActivePersonMergeLineageTx(ctx, tx, personID, lo, hi, edges, false); err != nil {
+		return false, err
+	}
+	changed, err := s.bindPersonParticipantsOwnedTx(ctx, tx, personID, members, false)
+	if err != nil || !changed {
+		return changed, err
+	}
+	if err := s.bumpPersonRevisionsTx(ctx, tx, personID); err != nil {
+		return false, err
+	}
+	if err := s.invalidatePersonEnrichmentIdentitiesAfterRevisionTx(ctx, tx, personID); err != nil {
+		return false, err
+	}
+	if err := s.publishPersonIdentityScopeChangesTx(ctx, tx, []int64{personID}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// linkParticipantsContextGuardedOwned is the guarded link transaction with an
+// optional identity-match-candidate owner. A zero owner preserves the
+// ordinary user/import link path. The owner is written with the edge itself,
+// under the identity mutation lock, so a later system rejection can
+// distinguish an edge this candidate inserted from a pre-existing manual edge.
+func (s *Store) linkParticipantsContextGuardedOwned(
+	ctx context.Context,
+	a, b, ownerCandidateID int64,
+	guard func(context.Context, *loggedTx) error,
+	afterLink func(context.Context, *loggedTx) error,
+) (revision int64, linked bool, err error) {
 	if a == b || a <= 0 || b <= 0 {
-		return 0, fmt.Errorf("link participants: ids must be distinct positive IDs (got %d, %d): %w",
+		return 0, false, fmt.Errorf("link participants: ids must be distinct positive IDs (got %d, %d): %w",
 			a, b, ErrInvalidParticipantID)
 	}
 	lo, hi := normalizeEdge(a, b)
 
-	var revision int64
-	err := s.withTx(func(tx *loggedTx) error {
-		if err := s.lockIdentityMutationTx(tx); err != nil {
+	err = s.withTxContext(ctx, func(tx *loggedTx) error {
+		if err := s.lockIdentityMutationTxContext(ctx, tx); err != nil {
 			return err
 		}
-		if err := s.verifyParticipantsExistTx(tx, lo, hi); err != nil {
+		if guard != nil {
+			if err := guard(ctx, tx); err != nil {
+				return err
+			}
+		}
+		confirmMembership := ownerCandidateID == 0
+		if ownerCandidateID != 0 {
+			var decidedBy string
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(decided_by, 'system') FROM identity_match_candidates WHERE id = ?`, ownerCandidateID).Scan(&decidedBy); err != nil {
+				return err
+			}
+			confirmMembership = decidedBy != string(AttributeOwnershipSystem)
+		}
+		if err := s.verifyParticipantsExistTxContext(ctx, tx, lo, hi); err != nil {
 			return err
 		}
-		edges, err := s.loadLinkEdgesTx(tx)
+		edges, err := s.loadComponentEdgesTxContext(ctx, tx, lo, hi)
 		if err != nil {
 			return err
 		}
 		personID, unionMembers, err := s.personForClusterUnionTx(
-			context.Background(), tx, lo, hi, edges,
+			ctx, tx, lo, hi, edges,
 		)
 		if err != nil {
 			return err
 		}
-		for _, e := range edges {
-			if e.a == lo && e.b == hi {
-				revision, err = s.currentIdentityRevisionTx(tx)
+		if confirmMembership && personID != 0 {
+			if err := confirmCardDAVParticipantBindingsTx(ctx, tx, personID, unionMembers); err != nil {
 				return err
 			}
 		}
+		for _, e := range edges {
+			if e.a == lo && e.b == hi {
+				membershipChanged := false
+				if confirmMembership && personID != 0 {
+					withoutEdge := slices.DeleteFunc(slices.Clone(edges), func(edge linkEdge) bool { return edge == e })
+					membershipChanged, err = s.restoreConfirmedMembershipsTx(ctx, tx, personID, lo, hi, unionMembers, withoutEdge)
+					if err != nil {
+						return err
+					}
+				}
+				if ownerCandidateID == 0 {
+					result, updateErr := tx.ExecContext(ctx, `UPDATE participant_links
+						SET identity_match_candidate_id = NULL
+						WHERE participant_a = ? AND participant_b = ?
+						  AND identity_match_candidate_id IS NOT NULL`, lo, hi)
+					if updateErr != nil {
+						return fmt.Errorf("confirm participant link: %w", updateErr)
+					}
+					changed, updateErr := result.RowsAffected()
+					if updateErr != nil {
+						return fmt.Errorf("count confirmed participant link: %w", updateErr)
+					}
+					if changed > 0 {
+						revision, updateErr = s.bumpIdentityRevisionContext(ctx, tx)
+						if updateErr != nil {
+							return updateErr
+						}
+						if afterLink != nil {
+							return afterLink(ctx, tx)
+						}
+						return nil
+					}
+				}
+				if membershipChanged {
+					revision, err = s.bumpIdentityRevisionContext(ctx, tx)
+				} else {
+					revision, err = s.currentIdentityRevisionTxContext(ctx, tx)
+				}
+				if err != nil {
+					return err
+				}
+				if afterLink != nil {
+					return afterLink(ctx, tx)
+				}
+				return nil
+			}
+		}
 		if _, connected := componentOf(lo, edges)[hi]; connected {
+			// An accepted identity assertion that is already satisfied through
+			// another path has completed its application work. Its guard may
+			// have cleared durable recovery state, so commit that update while
+			// preserving ErrAlreadyLinked for ordinary manual link callers.
+			if ownerCandidateID > 0 {
+				changed := false
+				if confirmMembership && personID != 0 {
+					changed, err = s.restoreConfirmedMembershipsTx(ctx, tx, personID, lo, hi, unionMembers, edges)
+					if err != nil {
+						return err
+					}
+				}
+				if changed {
+					revision, err = s.bumpIdentityRevisionContext(ctx, tx)
+				} else {
+					revision, err = s.currentIdentityRevisionTxContext(ctx, tx)
+				}
+				if err != nil {
+					return err
+				}
+				if afterLink != nil {
+					return afterLink(ctx, tx)
+				}
+				return nil
+			}
 			return ErrAlreadyLinked
 		}
-		if _, err := tx.Exec(
-			`INSERT INTO participant_links (participant_a, participant_b) VALUES (?, ?)`,
-			lo, hi); err != nil {
-			return fmt.Errorf("insert participant link: %w", err)
+		var insertErr error
+		if ownerCandidateID > 0 {
+			_, insertErr = tx.ExecContext(ctx,
+				`INSERT INTO participant_links
+				 (participant_a, participant_b, identity_match_candidate_id)
+				 VALUES (?, ?, ?)`, lo, hi, ownerCandidateID)
+		} else {
+			_, insertErr = tx.ExecContext(ctx,
+				`INSERT INTO participant_links (participant_a, participant_b)
+				 VALUES (?, ?)`, lo, hi)
+		}
+		if insertErr != nil {
+			return fmt.Errorf("insert participant link: %w", insertErr)
 		}
 		if personID != 0 {
-			changed, err := s.bindPersonParticipantsTx(
-				context.Background(), tx, personID, unionMembers)
+			if err := extendActivePersonMergeLineageTx(
+				ctx, tx, personID, lo, hi, edges, !confirmMembership,
+			); err != nil {
+				return err
+			}
+			var changed bool
+			if confirmMembership {
+				changed, err = s.bindPersonParticipantsTx(ctx, tx, personID, unionMembers)
+			} else {
+				var owned bool
+				owned, err = cardDAVBindingOwnershipTx(ctx, tx, personID, unionMembers)
+				if err != nil {
+					return err
+				}
+				changed, err = s.bindPersonParticipantsOwnedTx(ctx, tx, personID, unionMembers, owned)
+			}
 			if err != nil {
 				return err
 			}
 			if changed {
-				if err := s.bumpPersonRevisionsTx(
-					context.Background(), tx, personID); err != nil {
+				if !confirmMembership {
+					if err := s.advanceCardDAVAutomaticBindingBaselineTx(ctx, tx, personID); err != nil {
+						return err
+					}
+				}
+
+				if err := s.bumpPersonRevisionsTx(ctx, tx, personID); err != nil {
+					return err
+				}
+				if err := s.invalidatePersonEnrichmentIdentitiesAfterRevisionTx(
+					ctx, tx, personID,
+				); err != nil {
 					return err
 				}
 			}
 		}
-		revision, err = s.bumpIdentityRevision(tx)
+		revision, err = s.bumpIdentityRevisionContext(ctx, tx)
+		if err == nil {
+			linked = true
+			if personID != 0 {
+				err = s.publishPersonIdentityScopeChangesTx(ctx, tx, []int64{personID})
+			}
+		}
+		if err == nil && afterLink != nil {
+			err = afterLink(ctx, tx)
+		}
 		return err
 	})
-	return revision, err
+	return revision, linked, err
+}
+
+type activePersonMergeLineageState struct {
+	origin  string
+	splitID sql.NullInt64
+}
+
+// extendActivePersonMergeLineageTx keeps reversible merge lineage aligned
+// with identity links added after the merge. Each pre-link component inherits
+// its one unambiguous state. A lineage-free component inherits the state of
+// the participant it is directly linked to, which remains deterministic even
+// when that participant's existing component contains both merge origins.
+// Automatic memberships can be undone, so system links omit them from lineage.
+func extendActivePersonMergeLineageTx(
+	ctx context.Context,
+	tx *loggedTx,
+	personID int64,
+	lo, hi int64,
+	edges []linkEdge,
+	skipAutomatic bool,
+) error {
+	left := sortedComponentMembers(lo, edges)
+	right := sortedComponentMembers(hi, edges)
+	members := make(map[int64]struct{}, len(left)+len(right))
+	for _, participantID := range append(slices.Clone(left), right...) {
+		members[participantID] = struct{}{}
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT lineage.merge_id,
+		lineage.participant_id, lineage.origin_side, lineage.split_id
+		FROM person_merge_participants lineage
+		JOIN person_merges merge_record ON merge_record.id = lineage.merge_id
+		WHERE merge_record.current_person_id = ?
+		ORDER BY lineage.merge_id, lineage.participant_id`, personID)
+	if err != nil {
+		return fmt.Errorf("load active person merge lineage for link: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	lineage := make(map[int64]map[int64]activePersonMergeLineageState)
+	for rows.Next() {
+		var mergeID, participantID int64
+		var state activePersonMergeLineageState
+		if err := rows.Scan(&mergeID, &participantID, &state.origin, &state.splitID); err != nil {
+			return fmt.Errorf("scan active person merge lineage for link: %w", err)
+		}
+		if _, included := members[participantID]; !included {
+			continue
+		}
+		if lineage[mergeID] == nil {
+			lineage[mergeID] = make(map[int64]activePersonMergeLineageState)
+		}
+		lineage[mergeID][participantID] = state
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate active person merge lineage for link: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close active person merge lineage for link: %w", err)
+	}
+	mergeIDs := make([]int64, 0, len(lineage))
+	for mergeID := range lineage {
+		mergeIDs = append(mergeIDs, mergeID)
+	}
+	slices.Sort(mergeIDs)
+	for _, mergeID := range mergeIDs {
+		mergeLineage := lineage[mergeID]
+		leftState, leftPresent, leftUnambiguous := activePersonMergeComponentState(
+			left, mergeLineage,
+		)
+		rightState, rightPresent, rightUnambiguous := activePersonMergeComponentState(
+			right, mergeLineage,
+		)
+		assignments := make(map[int64]activePersonMergeLineageState)
+		if leftUnambiguous {
+			assignPersonMergeComponentLineage(assignments, left, leftState)
+		}
+		if rightUnambiguous {
+			assignPersonMergeComponentLineage(assignments, right, rightState)
+		}
+		if !leftPresent {
+			state, found := mergeLineage[hi]
+			if !found && rightUnambiguous {
+				state, found = rightState, true
+			}
+			if found {
+				assignPersonMergeComponentLineage(assignments, left, state)
+			}
+		}
+		if !rightPresent {
+			state, found := mergeLineage[lo]
+			if !found && leftUnambiguous {
+				state, found = leftState, true
+			}
+			if found {
+				assignPersonMergeComponentLineage(assignments, right, state)
+			}
+		}
+		participantIDs := make([]int64, 0, len(assignments))
+		for participantID := range assignments {
+			participantIDs = append(participantIDs, participantID)
+		}
+		slices.Sort(participantIDs)
+		for _, participantID := range participantIDs {
+			state := assignments[participantID]
+			if _, err := tx.ExecContext(ctx, `INSERT INTO person_merge_participants
+				(merge_id, participant_id, origin_side, split_id)
+				SELECT ?, ?, ?, ? WHERE ? = FALSE OR NOT EXISTS (
+					SELECT 1 FROM person_participants
+					WHERE person_id = ? AND participant_id = ? AND carddav_owned = TRUE
+				)
+				ON CONFLICT (merge_id, participant_id) DO NOTHING`,
+				mergeID, participantID, state.origin, state.splitID, skipAutomatic, personID, participantID); err != nil {
+				return fmt.Errorf("extend person merge lineage for linked participant: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+func activePersonMergeComponentState(
+	component []int64,
+	lineage map[int64]activePersonMergeLineageState,
+) (activePersonMergeLineageState, bool, bool) {
+	var state activePersonMergeLineageState
+	present := false
+	for _, participantID := range component {
+		current, found := lineage[participantID]
+		if !found {
+			continue
+		}
+		if !present {
+			state, present = current, true
+			continue
+		}
+		if state != current {
+			return activePersonMergeLineageState{}, true, false
+		}
+	}
+	return state, present, present
+}
+
+func assignPersonMergeComponentLineage(
+	assignments map[int64]activePersonMergeLineageState,
+	component []int64,
+	state activePersonMergeLineageState,
+) {
+	for _, participantID := range component {
+		assignments[participantID] = state
+	}
 }
 
 // UnlinkParticipants removes the edge between a and b, if present. Returns
@@ -350,6 +739,32 @@ func (s *Store) UnlinkParticipants(a, b int64) (int64, error) {
 		if err := s.verifyParticipantsExistTx(tx, lo, hi); err != nil {
 			return err
 		}
+		edges, err := s.loadLinkEdgesTx(tx)
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, edge := range edges {
+			if edge.a == lo && edge.b == hi {
+				found = true
+				break
+			}
+		}
+		if !found {
+			revision, err = s.currentIdentityRevisionTx(tx)
+			return err
+		}
+		affectedMembers := sortedComponentMembers(lo, edges)
+		affectedPeople, err := personIDsForParticipantsTx(
+			context.Background(), tx, affectedMembers)
+		if err != nil {
+			return err
+		}
+		trackedPeople, err := s.trackedPersonIDsForParticipantsTx(
+			context.Background(), tx, affectedMembers)
+		if err != nil {
+			return err
+		}
 		res, err := tx.Exec(
 			`DELETE FROM participant_links WHERE participant_a = ? AND participant_b = ?`,
 			lo, hi)
@@ -364,13 +779,169 @@ func (s *Store) UnlinkParticipants(a, b int64) (int64, error) {
 			revision, err = s.currentIdentityRevisionTx(tx)
 			return err
 		}
+		if err := s.rejectAcceptedIdentityMatchesAcrossUnlinkTx(
+			tx, lo, hi, edges,
+		); err != nil {
+			return err
+		}
 		revision, err = s.bumpIdentityRevision(tx)
-		return err
+		if err != nil {
+			return err
+		}
+		if err := s.publishPersonIdentityScopeChangesTx(context.Background(), tx, trackedPeople); err != nil {
+			return err
+		}
+		return s.invalidatePersonEnrichmentIdentitiesTx(
+			context.Background(), tx, affectedPeople...)
 	})
 	return revision, err
 }
 
-// rewriteLinksForMerge repoints link edges from loser to winner when a
+// rejectAcceptedIdentityMatchesAcrossUnlinkTx suppresses every accepted
+// participant candidate whose endpoints would cross the two components made
+// by removing (a, b). The direct edge owner is not sufficient: another
+// accepted candidate may have observed the pair already connected and can
+// otherwise recreate the edge during accepted-match recovery. The candidate
+// scan is restricted to the component that contained the removed edge, and
+// the caller already holds the identity-mutation lock.
+func (s *Store) rejectAcceptedIdentityMatchesAcrossUnlinkTx(
+	tx *loggedTx, a, b int64, edges []linkEdge,
+) error {
+	original := componentOf(a, edges)
+	if _, ok := original[b]; !ok {
+		return nil
+	}
+	remaining := make([]linkEdge, 0, len(edges)-1)
+	removed := false
+	for _, edge := range edges {
+		if edge.a == a && edge.b == b {
+			removed = true
+			continue
+		}
+		remaining = append(remaining, edge)
+	}
+	if !removed {
+		return nil
+	}
+	left := componentOf(a, remaining)
+	right := componentOf(b, remaining)
+	if _, stillConnected := left[b]; stillConnected {
+		return nil
+	}
+
+	// Scan accepted participant candidates without interpolating the component
+	// into an IN list: a large identity cluster can exceed SQLite or PostgreSQL
+	// bind-parameter limits. The component and split checks below keep the
+	// result bounded to the original cluster in memory.
+	rows, err := tx.Query(`
+		SELECT id, left_id, right_id
+		FROM identity_match_candidates
+		WHERE state = ? AND left_kind = ? AND right_kind = ?`,
+		IdentityMatchStateAccepted,
+		IdentityMatchParticipant,
+		IdentityMatchParticipant,
+	)
+	if err != nil {
+		return fmt.Errorf("find accepted identity matches crossing unlink: %w", err)
+	}
+	candidateIDs := make([]int64, 0)
+	for rows.Next() {
+		var candidateID, leftID, rightID int64
+		if err := rows.Scan(&candidateID, &leftID, &rightID); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan accepted identity match crossing unlink: %w", err)
+		}
+		_, leftInOriginal := original[leftID]
+		_, rightInOriginal := original[rightID]
+		if !leftInOriginal || !rightInOriginal {
+			continue
+		}
+		_, leftInLeft := left[leftID]
+		_, leftInRight := right[leftID]
+		_, rightInLeft := left[rightID]
+		_, rightInRight := right[rightID]
+		if (leftInLeft && rightInRight) || (leftInRight && rightInLeft) {
+			candidateIDs = append(candidateIDs, candidateID)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate accepted identity matches crossing unlink: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close accepted identity matches crossing unlink: %w", err)
+	}
+	if len(candidateIDs) == 0 {
+		return nil
+	}
+	return s.rejectAcceptedIdentityMatchCandidatesTx(
+		context.Background(), tx, candidateIDs, "crossing unlink")
+}
+
+func (s *Store) rejectAcceptedIdentityMatchesAcrossPersonSplitTx(
+	ctx context.Context, tx *loggedTx, selected []int64,
+) error {
+	selectedSet := make(map[int64]struct{}, len(selected))
+	for _, participantID := range selected {
+		selectedSet[participantID] = struct{}{}
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id, left_id, right_id
+		FROM identity_match_candidates
+		WHERE state = ? AND left_kind = ? AND right_kind = ?`,
+		IdentityMatchStateAccepted,
+		IdentityMatchParticipant,
+		IdentityMatchParticipant,
+	)
+	if err != nil {
+		return fmt.Errorf("find accepted identity matches crossing person split: %w", err)
+	}
+	candidateIDs := make([]int64, 0)
+	for rows.Next() {
+		var candidateID, leftID, rightID int64
+		if err := rows.Scan(&candidateID, &leftID, &rightID); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan accepted identity match crossing person split: %w", err)
+		}
+		_, leftSelected := selectedSet[leftID]
+		_, rightSelected := selectedSet[rightID]
+		if leftSelected != rightSelected {
+			candidateIDs = append(candidateIDs, candidateID)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate accepted identity matches crossing person split: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close accepted identity matches crossing person split: %w", err)
+	}
+	return s.rejectAcceptedIdentityMatchCandidatesTx(
+		ctx, tx, candidateIDs, "crossing person split")
+}
+
+func (s *Store) rejectAcceptedIdentityMatchCandidatesTx(
+	ctx context.Context,
+	tx *loggedTx,
+	candidateIDs []int64,
+	operation string,
+) error {
+	for _, candidateID := range candidateIDs {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE identity_match_candidates SET
+				state = ?, decided_by = ?, decided_at = `+s.dialect.Now()+`,
+				pre_conflict_state = NULL, application_pending = FALSE,
+				updated_at = `+s.dialect.Now()+`
+			WHERE state = ? AND id = ?`,
+			IdentityMatchStateRejected, "user", IdentityMatchStateAccepted,
+			candidateID,
+		); err != nil {
+			return fmt.Errorf("reject identity match %d %s: %w", candidateID, operation, err)
+		}
+	}
+	return nil
+}
+
+// rewriteLinksForMergeContext repoints link edges from loser to winner when a
 // participant merge (MergeParticipants, mergeParticipant) absorbs loser into
 // winner. Must run inside the merge's own transaction, before the final
 // `DELETE FROM participants WHERE id = ?`: participant_links has an ON
@@ -381,30 +952,22 @@ func (s *Store) UnlinkParticipants(a, b int64) (int64, error) {
 // create a cycle. Links a-x, x-y, y-b form a path; merging b into a
 // collapses the path's endpoints together, and repointing y-b to y-a alone
 // would yield the cycle a-x-y-a. So instead of repointing in place, this
-// rebuilds the entire affected cluster as a canonical star rooted at its
-// smallest member ID, which is always cycle-free.
+// rebuilds the affected cluster as a cycle-free spanning tree of the remapped
+// original edges. Keeping those edges, rather than inventing a canonical
+// shape, gives every rebuilt edge real manual or candidate provenance.
 //
 // Both callers (MergeParticipants, mergeParticipant) bump the identity
 // revision unconditionally after calling this, regardless of whether it
 // touched any edge: a merge can change owner_participants even when it
 // touches no link edge, so there is no return value for them to condition
 // on.
-func (s *Store) rewriteLinksForMerge(tx *loggedTx, loser, winner int64) error {
-	return s.rewriteLinksForMergeContext(context.Background(), tx, loser, winner)
-}
-
-// rewriteLinksForMergeContext is the context-aware form of
-// rewriteLinksForMerge. The legacy phone-unique migration uses it: its merge
-// runs inside a maintenance transaction with the pool-wide statement_timeout
-// disabled, so on PostgreSQL nothing but ctx can cut short a statement here
-// that is waiting on a conflicting lock.
 func (s *Store) rewriteLinksForMergeContext(
 	ctx context.Context, tx *loggedTx, loser, winner int64,
 ) error {
 	if err := s.lockIdentityMutationTxContext(ctx, tx); err != nil {
 		return err
 	}
-	edges, err := s.loadLinkEdgesTxContext(ctx, tx)
+	edges, err := s.loadComponentEdgesTxContext(ctx, tx, loser, winner)
 	if err != nil {
 		return err
 	}
@@ -419,7 +982,7 @@ func (s *Store) rewriteLinksForMergeContext(
 		// simply disappears rather than being replaced by a self-loop.
 		return deleteMergeEdge(ctx, tx, loser, winner)
 	}
-	return rebuildClusterAsStar(ctx, tx, members)
+	return rebuildClusterAsSpanningTree(ctx, tx, members, loser, winner)
 }
 
 // linksReference reports whether any edge in edges has loser or winner as
@@ -459,33 +1022,181 @@ func deleteMergeEdge(ctx context.Context, tx *loggedTx, loser, winner int64) err
 	return nil
 }
 
-// rebuildClusterAsStar deletes every link edge touching a member of the
-// cluster, then reinserts a canonical star rooted at the smallest member
-// ID — the one shape vertex contraction can never turn into a cycle.
-func rebuildClusterAsStar(
+type participantLinkOwner struct {
+	a, b  int64
+	owner int64
+}
+
+func loadParticipantLinkOwnersTxContext(
+	ctx context.Context, tx *loggedTx, ids []int64,
+) ([]participantLinkOwner, error) {
+	filter, args := clusterEdgeFilter(ids)
+	rows, err := tx.QueryContext(ctx,
+		`SELECT participant_a, participant_b,
+			COALESCE(identity_match_candidate_id, 0)
+		 FROM participant_links WHERE `+filter, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query participant link ownership: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	owners := make([]participantLinkOwner, 0)
+	for rows.Next() {
+		var owner participantLinkOwner
+		if err := rows.Scan(&owner.a, &owner.b, &owner.owner); err != nil {
+			return nil, fmt.Errorf("scan participant link ownership: %w", err)
+		}
+		owners = append(owners, owner)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("query participant link ownership: %w", err)
+	}
+	return owners, nil
+}
+
+// rebuildClusterAsSpanningTree deletes every link edge touching a member of
+// the cluster, then reinserts a deterministic spanning tree selected from the
+// remapped original edges. Manual support wins when old edges collapse;
+// otherwise the lowest candidate ID owns the edge. Because no replacement
+// edge is invented, every rebuilt edge retains real provenance.
+func rebuildClusterAsSpanningTree(
 	ctx context.Context, tx *loggedTx, members map[int64]struct{},
+	loser, winner int64,
 ) error {
 	ids := make([]int64, 0, len(members))
 	for m := range members {
 		ids = append(ids, m)
 	}
 	slices.Sort(ids)
+	owners, err := loadParticipantLinkOwnersTxContext(ctx, tx, ids)
+	if err != nil {
+		return err
+	}
 
+	contributions := mergeParticipantLinkOwners(owners, loser, winner)
+	newEdges := participantLinkSpanningTree(members, contributions)
+	if len(newEdges) != len(ids)-1 {
+		return errors.New("rebuild merged participant cluster: remapped links are disconnected")
+	}
 	if err := deleteClusterEdges(ctx, tx, ids); err != nil {
 		return err
 	}
 
-	canonical := ids[0]
-	for _, other := range ids[1:] {
-		lo, hi := normalizeEdge(canonical, other)
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO participant_links (participant_a, participant_b) VALUES (?, ?)`,
-			lo, hi,
-		); err != nil {
-			return fmt.Errorf("insert canonical star link: %w", err)
+	for _, edge := range newEdges {
+		var insertErr error
+		if owner := contributions[edge]; owner != 0 {
+			_, insertErr = tx.ExecContext(ctx,
+				`INSERT INTO participant_links
+				 (participant_a, participant_b, identity_match_candidate_id)
+				 VALUES (?, ?, ?)`, edge[0], edge[1], owner)
+		} else {
+			_, insertErr = tx.ExecContext(ctx,
+				`INSERT INTO participant_links (participant_a, participant_b)
+				 VALUES (?, ?)`, edge[0], edge[1])
+		}
+		if insertErr != nil {
+			return fmt.Errorf("insert merged participant link: %w", insertErr)
 		}
 	}
 	return nil
+}
+
+func mergeParticipantLinkOwners(
+	owners []participantLinkOwner,
+	loser, winner int64,
+) map[[2]int64]int64 {
+	result := make(map[[2]int64]int64)
+	manual := make(map[[2]int64]struct{})
+	for _, old := range owners {
+		a, b := old.a, old.b
+		if a == loser {
+			a = winner
+		}
+		if b == loser {
+			b = winner
+		}
+		if a == b {
+			continue
+		}
+		a, b = normalizeEdge(a, b)
+		edge := [2]int64{a, b}
+		if old.owner == 0 {
+			result[edge] = 0
+			manual[edge] = struct{}{}
+			continue
+		}
+		if _, manualEdge := manual[edge]; manualEdge {
+			continue
+		}
+		if prior, exists := result[edge]; !exists || old.owner < prior {
+			result[edge] = old.owner
+		}
+	}
+	return result
+}
+
+func participantLinkSpanningTree(
+	members map[int64]struct{},
+	contributions map[[2]int64]int64,
+) [][2]int64 {
+	edges := make([][2]int64, 0, len(contributions))
+	for edge := range contributions {
+		if _, ok := members[edge[0]]; !ok {
+			continue
+		}
+		if _, ok := members[edge[1]]; !ok {
+			continue
+		}
+		edges = append(edges, edge)
+	}
+	slices.SortFunc(edges, func(a, b [2]int64) int {
+		aManual, bManual := contributions[a] == 0, contributions[b] == 0
+		if aManual != bManual {
+			if aManual {
+				return -1
+			}
+			return 1
+		}
+		if a[0] < b[0] || (a[0] == b[0] && a[1] < b[1]) {
+			return -1
+		}
+		if a == b {
+			return 0
+		}
+		return 1
+	})
+
+	parent := make(map[int64]int64, len(members))
+	for member := range members {
+		parent[member] = member
+	}
+	var find func(int64) int64
+	find = func(node int64) int64 {
+		if parent[node] != node {
+			parent[node] = find(parent[node])
+		}
+		return parent[node]
+	}
+	tree := make([][2]int64, 0, len(members)-1)
+	for _, edge := range edges {
+		aRoot, bRoot := find(edge[0]), find(edge[1])
+		if aRoot == bRoot {
+			continue
+		}
+		parent[bRoot] = aRoot
+		tree = append(tree, edge)
+	}
+	return tree
+}
+
+func clusterEdgeFilter(ids []int64) (string, []any) {
+	marks := placeholders(len(ids))
+	args := make([]any, 0, 2*len(ids))
+	for range 2 {
+		for _, id := range ids {
+			args = append(args, id)
+		}
+	}
+	return fmt.Sprintf(`participant_a IN (%s) OR participant_b IN (%s)`, marks, marks), args
 }
 
 // deleteClusterEdges removes every link edge with an endpoint in ids. Any
@@ -493,17 +1204,8 @@ func rebuildClusterAsStar(
 // endpoint is in componentOf(loser) by construction), so this also removes
 // the loser's edges without the loser needing to appear in ids.
 func deleteClusterEdges(ctx context.Context, tx *loggedTx, ids []int64) error {
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-	args := make([]any, 0, 2*len(ids))
-	for range 2 {
-		for _, id := range ids {
-			args = append(args, id)
-		}
-	}
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(
-		`DELETE FROM participant_links WHERE participant_a IN (%s) OR participant_b IN (%s)`,
-		placeholders, placeholders,
-	), args...); err != nil {
+	filter, args := clusterEdgeFilter(ids)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM participant_links WHERE `+filter, args...); err != nil {
 		return fmt.Errorf("delete affected cluster links: %w", err)
 	}
 	return nil
@@ -546,8 +1248,8 @@ func clustersFromEdges(edges []linkEdge) map[int64]int64 {
 // ParticipantClusters returns participant_id → canonical cluster ID
 // (the smallest member ID) for every participant that appears in a link
 // edge. Unlinked participants are their own cluster and are not returned.
-func (s *Store) ParticipantClusters() (map[int64]int64, error) {
-	edges, err := s.loadLinkEdges()
+func (s *Store) ParticipantClusters(ctx context.Context) (map[int64]int64, error) {
+	edges, err := s.loadLinkEdgesContext(ctx)
 	if err != nil {
 		return nil, err
 	}

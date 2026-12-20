@@ -4,7 +4,8 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"go.kenn.io/msgvault/internal/store"
@@ -77,12 +78,12 @@ func (imp *Importer) ImportObservations(
 		return nil, err
 	}
 
-	source, err := imp.store.GetOrCreateSource(sourceTypeDiscordLocal, opts.SourceIdentifier)
+	source, err := imp.store.GetOrCreateSourceContext(ctx, sourceTypeDiscordLocal, opts.SourceIdentifier)
 	if err != nil {
 		return nil, fmt.Errorf("get Discord observation source: %w", err)
 	}
 	if opts.SourceDisplayName != "" {
-		if err := imp.store.UpdateSourceDisplayName(source.ID, opts.SourceDisplayName); err != nil {
+		if err := imp.store.UpdateSourceDisplayNameContext(ctx, source.ID, opts.SourceDisplayName); err != nil {
 			return nil, fmt.Errorf("update Discord observation source name: %w", err)
 		}
 	}
@@ -134,7 +135,7 @@ func (imp *Importer) ImportObservations(
 			if err := validateObservationChannelSource(sourceScope, observation.Channel); err != nil {
 				return summary, fmt.Errorf("discord observation line %d: %w", line, err)
 			}
-			if _, err := imp.ensureObservedConversation(source.ID, observation.Channel); err != nil {
+			if _, err := imp.ensureObservedConversation(ctx, source.ID, observation.Channel); err != nil {
 				return summary, fmt.Errorf("discord observation line %d: %w", line, err)
 			}
 			if _, known := seenContainers[observation.Channel.ID]; !known {
@@ -200,7 +201,7 @@ func (imp *Importer) ImportObservations(
 		return summary, fmt.Errorf("read Discord observations: %w", err)
 	}
 
-	if err := imp.resolveDeferredReplies(source.ID); err != nil {
+	if err := imp.resolveDeferredReplies(ctx, source.ID); err != nil {
 		return summary, fmt.Errorf("resolve observed Discord replies: %w", err)
 	}
 	if err := imp.store.RecomputeConversationStats(source.ID); err != nil {
@@ -343,18 +344,19 @@ func (imp *Importer) importObservedMessage(
 		return err
 	}
 
-	conversationID, err := imp.ensureObservedConversation(sourceID, channel)
+	conversationID, err := imp.ensureObservedConversation(ctx, sourceID, channel)
 	if err != nil {
 		return err
 	}
 
+	// Preserve the pre-v2 persisted metadata representation for replay deduplication.
 	metadata, err := json.Marshal(struct {
 		ChannelID        string            `json:"channel_id"`
 		Author           User              `json:"author"`
 		Attachments      []Attachment      `json:"attachments"`
 		Reference        *MessageReference `json:"reference,omitempty"`
 		MirrorProvenance *MirrorProvenance `json:"mirror_provenance,omitempty"`
-	}{messageCopy.ChannelID, messageCopy.Author, messageCopy.Attachments, messageCopy.MessageReference, messageCopy.MirrorProvenance})
+	}{messageCopy.ChannelID, messageCopy.Author, messageCopy.Attachments, messageCopy.MessageReference, messageCopy.MirrorProvenance}, json.FormatNilSliceAsNull(true), jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true))
 	if err != nil {
 		return err
 	}
@@ -374,6 +376,7 @@ func (imp *Importer) importObservedMessage(
 }
 
 func (imp *Importer) ensureObservedConversation(
+	ctx context.Context,
 	sourceID int64,
 	channel *Channel,
 ) (int64, error) {
@@ -390,7 +393,7 @@ func (imp *Importer) ensureObservedConversation(
 	}
 	mapped.Conversation.ConversationType = observedConversationType(channel.Type)
 
-	conversationID, err := imp.store.EnsureConversationWithType(
+	conversationID, err := imp.store.EnsureConversationWithTypeContext(ctx,
 		sourceID,
 		mapped.Conversation.SourceConversationID,
 		mapped.Conversation.ConversationType,
@@ -404,7 +407,7 @@ func (imp *Importer) ensureObservedConversation(
 		String: string(mapped.Metadata),
 		Valid:  len(mapped.Metadata) != 0,
 	}
-	if err := imp.store.SetConversationMetadata(conversationID, metadata); err != nil {
+	if err := imp.store.SetConversationMetadataContext(ctx, conversationID, metadata); err != nil {
 		return 0, fmt.Errorf("persist observed Discord conversation metadata: %w", err)
 	}
 	return conversationID, nil

@@ -14,6 +14,7 @@ import (
 )
 
 func TestSessionCSRFRequestMatrix(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name       string
 		method     string
@@ -120,6 +121,7 @@ func TestSessionCSRFRequestMatrix(t *testing.T) {
 }
 
 func TestSessionCookieRequiresSameOrigin(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name            string
 		corsOrigins     []string
@@ -237,8 +239,9 @@ func TestSessionCookieRequiresSameOrigin(t *testing.T) {
 				CORSOrigins:     tt.corsOrigins,
 				CORSCredentials: tt.corsCredentials,
 			}}, nil, nil, testLogger())
+			// Cleanup runs after t.Context() is canceled.
 			t.Cleanup(func() {
-				require.NoError(t, srv.Shutdown(context.Background()))
+				require.NoError(t, srv.Shutdown(context.WithoutCancel(t.Context())))
 			})
 
 			login := performSessionRequest(t, srv, http.MethodPost, sessionLoginPath,
@@ -272,14 +275,16 @@ func TestSessionCookieRequiresSameOrigin(t *testing.T) {
 }
 
 func TestRejectedSessionMutationDoesNotReachOperationGate(t *testing.T) {
+	t.Parallel()
 	gate := &recordingOperationGate{allow: true}
 	srv := NewServerWithOptions(ServerOptions{
 		Config:        &config.Config{Server: config.ServerConfig{APIKey: testSessionAPIKey}},
 		Logger:        testLogger(),
 		OperationGate: gate,
 	})
+	// Cleanup runs after t.Context() is canceled.
 	t.Cleanup(func() {
-		require.NoError(t, srv.Shutdown(context.Background()))
+		require.NoError(t, srv.Shutdown(context.WithoutCancel(t.Context())))
 	})
 
 	login := performSessionRequest(t, srv, http.MethodPost, sessionLoginPath,
@@ -323,6 +328,7 @@ func TestRejectedSessionMutationDoesNotReachOperationGate(t *testing.T) {
 }
 
 func TestTrustedProxyForwardedHTTPSDefinesBrowserOrigin(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name      string
 		forwarded http.Header
@@ -364,6 +370,7 @@ func TestTrustedProxyForwardedHTTPSDefinesBrowserOrigin(t *testing.T) {
 }
 
 func TestTrustedProxyRejectsAmbiguousForwardedSchemeOrHost(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		headers http.Header
@@ -418,6 +425,7 @@ func TestTrustedProxyRejectsAmbiguousForwardedSchemeOrHost(t *testing.T) {
 }
 
 func TestMalformedForwardedLoginRemainsNoStoreAndRateLimited(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	srv := newTrustedProxySessionTestServer(t)
 	srv.rateLimiter.rate = 0
@@ -442,8 +450,9 @@ func newTrustedProxySessionTestServer(t *testing.T) *Server {
 		APIKey:         testSessionAPIKey,
 		TrustedProxies: []string{"127.0.0.1/32"},
 	}}, nil, nil, testLogger())
+	// Cleanup runs after t.Context() is canceled.
 	t.Cleanup(func() {
-		require.NoError(t, srv.Shutdown(context.Background()))
+		require.NoError(t, srv.Shutdown(context.WithoutCancel(t.Context())))
 	})
 	return srv
 }
@@ -457,7 +466,7 @@ func performProxyRequest(
 	headers http.Header,
 ) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(method, path, bytes.NewReader(body))
+	req := httptest.NewRequestWithContext(t.Context(), method, path, bytes.NewReader(body))
 	req.RemoteAddr = "127.0.0.1:4242"
 	req.Host = "proxy.internal:8080"
 	if len(body) > 0 {

@@ -26,7 +26,7 @@ const (
 )
 
 const relationshipTimelineMessagesCols = "id, source_id, source_message_id, conversation_id, subject, snippet, " +
-	"sent_at, size_estimate, has_attachments, attachment_count, deleted_from_source_at, sender_id, message_type, is_from_me, year, month"
+	"sent_at, size_estimate, has_attachments, attachment_count, deleted_from_source_at, sender_id, owner_participant_id, message_type, is_from_me, year, month"
 
 // writeRelationshipTimelineFixture writes (or rewrites in place) the
 // Parquet fixture for the relationship timeline HTTP tests: an owner, a
@@ -69,7 +69,7 @@ func writeRelationshipTimelineFixture(t *testing.T, analyticsDir string, now tim
 	var messageRows, recipientRows []string
 	for _, m := range rows {
 		messageRows = append(messageRows, fmt.Sprintf(
-			"(%d::BIGINT, 1::BIGINT, 'm%d', %d::BIGINT, '', 'Preview %d', TIMESTAMP '%s', 10::BIGINT, false, 0::INTEGER, NULL::TIMESTAMP, NULL::BIGINT, %s, %v, %d, %d)",
+			"(%d::BIGINT, 1::BIGINT, 'm%d', %d::BIGINT, '', 'Preview %d', TIMESTAMP '%s', 10::BIGINT, false, 0::INTEGER, NULL::TIMESTAMP, NULL::BIGINT, NULL::BIGINT, %s, %v, %d, %d)",
 			m.id, m.id, m.convID, m.id, m.sentAt.Format("2006-01-02 15:04:05"), sqlQuote(m.messageType), m.isFromMe, m.sentAt.Year(), int(m.sentAt.Month())))
 		recipientRows = append(recipientRows,
 			fmt.Sprintf("(%d::BIGINT, %d::BIGINT, 'from', '')", m.id, m.fromID),
@@ -122,11 +122,15 @@ func writeRelationshipTimelineFixture(t *testing.T, analyticsDir string, now tim
 			where = " WHERE false"
 		}
 		path := filepath.ToSlash(filepath.Join(dir, table.file))
-		_, err := db.Exec(fmt.Sprintf("COPY (SELECT * FROM (VALUES %s) AS t(%s)%s) TO '%s' (FORMAT PARQUET)", table.values, table.columns, where, path))
+		projection := identityFixtureProjection(table.dir)
+		if strings.HasPrefix(table.dir, "messages/") {
+			projection += ", false AS archive_only"
+		}
+		_, err := db.ExecContext(t.Context(), fmt.Sprintf("COPY (SELECT %s FROM (VALUES %s) AS t(%s)%s) TO '%s' (FORMAT PARQUET)", projection, table.values, table.columns, where, path))
 		require.NoError(t, err, "write %s", table.dir)
 	}
 
-	ensureIdentityCacheFixtureDatasets(t, db, analyticsDir)
+	ensureIdentityCacheFixtureDatasets(t, db, analyticsDir, identityCacheFixtureOptions{})
 	fingerprint, err := query.CacheDatasetFingerprint(analyticsDir)
 	require.NoError(t, err)
 	state, err := json.Marshal(query.CacheSyncState{
@@ -145,13 +149,14 @@ func newRelationshipTimelineDuckDBFixture(t *testing.T, now time.Time) (*query.D
 	t.Helper()
 	analyticsDir := t.TempDir()
 	writeRelationshipTimelineFixture(t, analyticsDir, now, false)
-	engine, err := query.NewDuckDBEngine(analyticsDir, "", nil)
+	engine, err := query.NewDuckDBEngine(t.Context(), analyticsDir, "", nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, engine.Close()) })
 	return engine, analyticsDir
 }
 
 func TestRelationshipTimelineOverHTTP(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 
@@ -176,6 +181,7 @@ func TestRelationshipTimelineOverHTTP(t *testing.T) {
 }
 
 func TestRelationshipTimelineResolvesSourceScopedIdentityBeforeAnalyzerWork(t *testing.T) {
+	t.Parallel()
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	now := time.Date(2026, 7, 20, 0, 0, 0, 0, time.UTC)
@@ -236,6 +242,7 @@ func TestRelationshipTimelineResolvesSourceScopedIdentityBeforeAnalyzerWork(t *t
 }
 
 func TestRelationshipTimelineResolvesAnyMemberIDOverHTTP(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -253,6 +260,7 @@ func TestRelationshipTimelineResolvesAnyMemberIDOverHTTP(t *testing.T) {
 }
 
 func TestRelationshipTimelinePaginatesWithStableCursor(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -283,6 +291,7 @@ func TestRelationshipTimelinePaginatesWithStableCursor(t *testing.T) {
 }
 
 func TestRelationshipTimelineCursorInvalidatedOnIdentityRevisionChange(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -308,6 +317,7 @@ func TestRelationshipTimelineCursorInvalidatedOnIdentityRevisionChange(t *testin
 }
 
 func TestRelationshipTimelineRejectsBadTimezone(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -321,6 +331,7 @@ func TestRelationshipTimelineRejectsBadTimezone(t *testing.T) {
 }
 
 func TestRelationshipTimelineRejectsBadParticipantID(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -334,6 +345,7 @@ func TestRelationshipTimelineRejectsBadParticipantID(t *testing.T) {
 }
 
 func TestRelationshipTimelineUnavailableUnderNonAnalyzerEngine(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 

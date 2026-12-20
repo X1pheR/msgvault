@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,16 +18,52 @@ import (
 	"go.kenn.io/msgvault/internal/testutil"
 )
 
+type identityCacheTestStore interface {
+	MessageStore
+	CtxMessageStore
+	IdentityLinkStore
+	ClusterLookupStore
+	IdentityMatchStore
+	PersonProfileStore
+	PersonRelationshipStore
+	PersonAttributeStore
+	PersonFactStore
+	PersonNetworkStore
+	PersonTierStore
+	PersonTrackingStore
+	PersonBriefStore
+	OrganizationStore
+	EmploymentStore
+	StandalonePersonStore
+	PersonProfileValueStore
+	PersonCompletionStore
+	ContactRouteStore
+	CommunicationServiceStore
+	AttributeDefinitionStore
+	EmailFamilyStore
+	ParticipantIdentityContextStore
+	cardDAVParticipantBindingStore
+}
+
 // stubIdentityCacheStore wraps a real *store.Store to add a controllable
 // IdentityCacheRefresher: LinkParticipants/UnlinkParticipants run for real
 // against the embedded store, while RefreshIdentityDatasets is a stub whose
 // success/failure the test controls, mirroring how the daemon's store
 // adapter refreshes the Parquet identity datasets after a real mutation.
 type stubIdentityCacheStore struct {
-	*store.Store
+	identityCacheTestStore
 
-	refreshErr   error
-	refreshCalls int
+	Store               *store.Store
+	refreshErr          error
+	refreshCalls        int
+	cardDAVRefreshCalls int
+}
+
+func newStubIdentityCacheStore(st *store.Store) *stubIdentityCacheStore {
+	return &stubIdentityCacheStore{
+		identityCacheTestStore: st,
+		Store:                  st,
+	}
 }
 
 func (s *stubIdentityCacheStore) RefreshIdentityDatasets(_ context.Context) (int64, error) {
@@ -36,11 +74,15 @@ func (s *stubIdentityCacheStore) RefreshIdentityDatasets(_ context.Context) (int
 	return 1, nil
 }
 
+func (s *stubIdentityCacheStore) QueueCardDAVIdentityCacheRefresh(context.Context) {
+	s.cardDAVRefreshCalls++
+}
+
 // mustParticipant is a thin wrapper around EnsureParticipant for these
 // table-driven tests.
 func (s *stubIdentityCacheStore) mustParticipant(t *testing.T, email, name, domain string) int64 {
 	t.Helper()
-	id, err := s.EnsureParticipant(email, name, domain)
+	id, err := s.Store.EnsureParticipant(email, name, domain)
 	require.NoError(t, err)
 	return id
 }
@@ -48,7 +90,7 @@ func (s *stubIdentityCacheStore) mustParticipant(t *testing.T, email, name, doma
 func newIdentityLinkTestServer(t *testing.T) (*Server, *stubIdentityCacheStore) {
 	t.Helper()
 	st := testutil.NewTestStore(t)
-	wrapped := &stubIdentityCacheStore{Store: st}
+	wrapped := newStubIdentityCacheStore(st)
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, wrapped, nil, testLogger())
 	return srv, wrapped
 }
@@ -76,7 +118,7 @@ func newFailingIdentityLinkTestServer(t *testing.T, err error) *Server {
 	t.Helper()
 	st := testutil.NewTestStore(t)
 	failing := &failingLinkMutationStore{
-		stubIdentityCacheStore: &stubIdentityCacheStore{Store: st},
+		stubIdentityCacheStore: newStubIdentityCacheStore(st),
 		err:                    err,
 	}
 	return NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, failing, nil, testLogger())
@@ -86,7 +128,7 @@ func postIdentityLink(t *testing.T, srv *Server, path string, body IdentityLinkR
 	t.Helper()
 	raw, err := json.Marshal(body)
 	require.NoError(t, err)
-	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, bytes.NewReader(raw))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
@@ -101,6 +143,7 @@ func decodeIdentityLinkResponse(t *testing.T, w *httptest.ResponseRecorder) Iden
 }
 
 func TestLinkIdentity_CreatesEdgeAndReportsReadyCache(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, wrapped := newIdentityLinkTestServer(t)
@@ -116,7 +159,86 @@ func TestLinkIdentity_CreatesEdgeAndReportsReadyCache(t *testing.T) {
 	assert.Equal(1, wrapped.refreshCalls)
 }
 
+func TestRefreshIdentityCache(t *testing.T) {
+	t.Parallel()
+	srv, wrapped := newIdentityLinkTestServer(t)
+	wrapped.refreshErr = errors.New("build failed")
+	refresh := func(server *Server) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/identity/cache-refresh", nil)
+		w := httptest.NewRecorder()
+		server.Router().ServeHTTP(w, req)
+		return w
+	}
+	failed := refresh(srv)
+	assert.Equal(t, http.StatusInternalServerError, failed.Code)
+	var failure ErrorResponse
+	require.NoError(t, json.Unmarshal(failed.Body.Bytes(), &failure))
+	assert.Equal(t, "Couldn't refresh related views.", failure.Message)
+	wrapped.refreshErr = nil
+	w := refresh(srv)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, IdentityLinkResponse{IdentityRevision: 1, CacheState: identityCacheStateReady}, decodeIdentityLinkResponse(t, w))
+	assert.Equal(t, 2, wrapped.refreshCalls)
+	for _, tc := range []struct {
+		err     error
+		code    string
+		message string
+	}{
+		{ErrIdentityCacheBuildRequired, "identity_cache_build_required", "Run msgvault build-cache to refresh related views."},
+		{ErrIdentityCacheUnsupported, "identity_cache_unsupported", "People and relationship analytics are unavailable with PostgreSQL."},
+	} {
+		wrapped.refreshErr = tc.err
+		response := refresh(srv)
+		assert.Equal(t, http.StatusServiceUnavailable, response.Code)
+		assert.Contains(t, response.Body.String(), tc.code)
+		assert.Contains(t, response.Body.String(), tc.message)
+	}
+	missing := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, wrapped.Store, nil, testLogger())
+	assert.Equal(t, http.StatusServiceUnavailable, refresh(missing).Code)
+}
+
+type delayedIdentityCacheStore struct {
+	MessageStore
+
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *delayedIdentityCacheStore) RefreshIdentityDatasets(ctx context.Context) (int64, error) {
+	close(s.started)
+	select {
+	case <-s.release:
+		return 1, nil
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+func TestRefreshIdentityCacheOutlastsOrdinaryRequestDeadline(t *testing.T) {
+	t.Parallel()
+	st := testutil.NewTestStore(t)
+	synctest.Test(t, func(t *testing.T) {
+		wrapped := &delayedIdentityCacheStore{MessageStore: st, started: make(chan struct{}), release: make(chan struct{})}
+		srv := NewServerWithOptions(ServerOptions{Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}}, Store: wrapped, Logger: testLogger(), RequestTimeout: time.Second})
+		defer func() { require.NoError(t, srv.Shutdown(t.Context())) }()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/identity/cache-refresh", nil)
+		w := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			srv.Router().ServeHTTP(w, req)
+			close(done)
+		}()
+		<-wrapped.started
+		synctest.Sleep(2 * time.Second)
+		close(wrapped.release)
+		<-done
+		require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+		assert.Equal(t, identityCacheStateReady, decodeIdentityLinkResponse(t, w).CacheState)
+	})
+}
+
 func TestLinkIdentity_RepeatedExactEdgeIsIdempotent(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, wrapped := newIdentityLinkTestServer(t)
@@ -136,6 +258,7 @@ func TestLinkIdentity_RepeatedExactEdgeIsIdempotent(t *testing.T) {
 }
 
 func TestLinkIdentity_IndirectEdgeConflict(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, wrapped := newIdentityLinkTestServer(t)
@@ -156,7 +279,85 @@ func TestLinkIdentity_IndirectEdgeConflict(t *testing.T) {
 	assert.Equal("already_linked", errResp.Error)
 }
 
+func TestLinkIdentityAcrossPersonsReturnsPersonMergeRequired(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	ctx := t.Context()
+	srv, st := newIdentityLinkTestServer(t)
+	leftParticipant := st.mustParticipant(t, "merge-required-left@example.com", "Left", "example.com")
+	rightParticipant := st.mustParticipant(t, "merge-required-right@example.com", "Right", "example.com")
+	left, _, err := st.Store.CreatePersonFromParticipantContext(ctx, leftParticipant)
+	require.NoError(err)
+	right, _, err := st.Store.CreatePersonFromParticipantContext(ctx, rightParticipant)
+	require.NoError(err)
+	beforeIdentityRevision, err := st.Store.IdentityRevision()
+	require.NoError(err)
+
+	response := postIdentityLink(t, srv, "/api/v1/identity/links", IdentityLinkRequest{
+		ParticipantA: leftParticipant,
+		ParticipantB: rightParticipant,
+	})
+
+	require.Equal(http.StatusConflict, response.Code, response.Body.String())
+	assertPersonMergeRequiredResponse(t, response, *left, *right)
+	assert.False(linkedParticipants(t, st, leftParticipant, rightParticipant))
+	afterIdentityRevision, err := st.Store.IdentityRevision()
+	require.NoError(err)
+	assert.Equal(beforeIdentityRevision, afterIdentityRevision)
+	for _, before := range []*store.Person{left, right} {
+		after, getErr := st.GetPersonContext(ctx, before.ID)
+		require.NoError(getErr)
+		assert.Equal(before.Revision, after.Revision)
+	}
+}
+
+func TestLinkIdentityMalformedPersonConflictKeepsGenericResponse(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	srv := newFailingIdentityLinkTestServer(t, &store.PersonBindingConflictError{
+		PersonIDs: []int64{3, 2, 1},
+	})
+
+	response := postIdentityLink(t, srv, "/api/v1/identity/links", IdentityLinkRequest{
+		ParticipantA: 1,
+		ParticipantB: 2,
+	})
+
+	require.Equal(http.StatusConflict, response.Code, response.Body.String())
+	var body ErrorResponse
+	require.NoError(json.Unmarshal(response.Body.Bytes(), &body), response.Body.String())
+	assert.Equal("person_binding_conflict", body.Error)
+	assert.NotContains(response.Body.String(), "person_merge_required")
+}
+
+func assertPersonMergeRequiredResponse(
+	t *testing.T, response *httptest.ResponseRecorder, want ...store.Person,
+) {
+	t.Helper()
+	assert := assert.New(t)
+	var body struct {
+		Error    string `json:"error"`
+		Message  string `json:"message"`
+		Profiles []struct {
+			Person store.Person `json:"person"`
+			ETag   string       `json:"etag"`
+		} `json:"profiles"`
+	}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body), response.Body.String())
+	assert.Equal("person_merge_required", body.Error)
+	assert.NotEmpty(body.Message)
+	require.Len(t, body.Profiles, len(want))
+	for index := range want {
+		assert.Equal(want[index].ID, body.Profiles[index].Person.ID)
+		assert.Equal(want[index].Revision, body.Profiles[index].Person.Revision)
+		assert.Equal(personETag(want[index]), body.Profiles[index].ETag)
+	}
+}
+
 func TestLinkIdentity_RefresherFailureReportsStaleWithoutFailingRequest(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, wrapped := newIdentityLinkTestServer(t)
@@ -173,6 +374,7 @@ func TestLinkIdentity_RefresherFailureReportsStaleWithoutFailingRequest(t *testi
 }
 
 func TestLinkIdentity_InvalidParticipantIDs(t *testing.T) {
+	t.Parallel()
 	srv, wrapped := newIdentityLinkTestServer(t)
 	a := wrapped.mustParticipant(t, "alice@example.com", "Alice", "example.com")
 
@@ -196,6 +398,7 @@ func TestLinkIdentity_InvalidParticipantIDs(t *testing.T) {
 // would be reported to the client as if they had sent a bad ID, leaking raw
 // driver text along the way.
 func TestLinkIdentity_StoreErrorMapsTo500(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv := newFailingIdentityLinkTestServer(t, errors.New("database is locked"))
@@ -212,6 +415,7 @@ func TestLinkIdentity_StoreErrorMapsTo500(t *testing.T) {
 // TestUnlinkIdentity_StoreErrorMapsTo500 mirrors
 // TestLinkIdentity_StoreErrorMapsTo500 for the unlink path.
 func TestUnlinkIdentity_StoreErrorMapsTo500(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv := newFailingIdentityLinkTestServer(t, errors.New("database is locked"))
@@ -225,6 +429,7 @@ func TestUnlinkIdentity_StoreErrorMapsTo500(t *testing.T) {
 }
 
 func TestUnlinkIdentity_RemovesEdgeAndBumpsRevision(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, wrapped := newIdentityLinkTestServer(t)
@@ -243,6 +448,7 @@ func TestUnlinkIdentity_RemovesEdgeAndBumpsRevision(t *testing.T) {
 }
 
 func TestUnlinkIdentity_RepeatedIsUnchanged(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, wrapped := newIdentityLinkTestServer(t)
@@ -271,6 +477,7 @@ func TestUnlinkIdentity_RepeatedIsUnchanged(t *testing.T) {
 // silently returned 200 (RowsAffected == 0 short-circuited to a no-op)
 // instead of 400, unlike the same IDs sent to /identity/links.
 func TestUnlinkIdentity_UnknownParticipantIsBadRequest(t *testing.T) {
+	t.Parallel()
 	srv, wrapped := newIdentityLinkTestServer(t)
 	a := wrapped.mustParticipant(t, "alice@example.com", "Alice", "example.com")
 

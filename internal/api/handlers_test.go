@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,8 +23,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kit/daemon"
@@ -30,6 +34,7 @@ import (
 	"go.kenn.io/kit/packstore"
 	"go.kenn.io/msgvault/internal/apiprotocol"
 	"go.kenn.io/msgvault/internal/attachmentstore"
+	"go.kenn.io/msgvault/internal/bland"
 	"go.kenn.io/msgvault/internal/cacheops"
 	"go.kenn.io/msgvault/internal/circleback"
 	"go.kenn.io/msgvault/internal/clirun"
@@ -39,17 +44,27 @@ import (
 	"go.kenn.io/msgvault/internal/gcal"
 	"go.kenn.io/msgvault/internal/granola"
 	"go.kenn.io/msgvault/internal/meetingimport"
+	"go.kenn.io/msgvault/internal/meta"
+	"go.kenn.io/msgvault/internal/muesli"
+	"go.kenn.io/msgvault/internal/notionmeetings"
 	"go.kenn.io/msgvault/internal/opserr"
+	"go.kenn.io/msgvault/internal/personenrichment"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/query/querytest"
+	"go.kenn.io/msgvault/internal/scheduler"
 	"go.kenn.io/msgvault/internal/search"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/synctechsms"
 	"go.kenn.io/msgvault/internal/testutil"
+	"go.kenn.io/msgvault/internal/testutil/dbtest"
+	testemail "go.kenn.io/msgvault/internal/testutil/email"
 	"go.kenn.io/msgvault/internal/testutil/storetest"
 	"go.kenn.io/msgvault/internal/vector"
 	"go.kenn.io/msgvault/internal/vector/hybrid"
+	"go.kenn.io/msgvault/internal/vector/visual"
 )
+
+const ordinaryQueryCeiling = 20 * time.Millisecond
 
 // stubEmbedder is an EmbeddingClient placeholder for tests where the
 // engine never reaches the embed step (e.g. ResolveActiveForFingerprint
@@ -110,8 +125,8 @@ func newCLIHandlerTestServer(st *mockStore) *Server {
 	return NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, nil, testLogger())
 }
 
-func servePOSTTestRequest(srv *Server, target string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodPost, target, nil)
+func servePOSTTestRequest(ctx context.Context, srv *Server, target string) *httptest.ResponseRecorder {
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, target, nil)
 	resp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(resp, req)
 	return resp
@@ -142,11 +157,12 @@ func decodeNDJSONEvents[T any](t *testing.T, body io.Reader) []T {
 }
 
 func TestHandleStats(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, _ := newTestServerWithMockStore(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/stats", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -172,9 +188,16 @@ func TestHandleStats(t *testing.T) {
 	require.NoError(json.Unmarshal(bodyBytes, &raw), "decode raw")
 	_, exists := raw["vector_search"]
 	assert.False(exists, "vector_search key present in JSON; want omitted entirely (raw=%s)", string(raw["vector_search"]))
+	for _, size := range []int64{0, 1024} {
+		body, err := json.Marshal(statsResponseFromStore(&store.Stats{DatabaseSize: size}))
+		require.NoError(err)
+		require.NoError(json.Unmarshal(body, &raw))
+		assert.JSONEq(strconv.FormatInt(size, 10), string(raw["database_size_bytes"]))
+	}
 }
 
 func TestHandleCLIStatsCollectionScope(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -185,7 +208,7 @@ func TestHandleCLIStatsCollectionScope(t *testing.T) {
 	_, err = st.CreateCollection("Important", "important mail", []int64{src.ID})
 	require.NoError(err, "CreateCollection")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/stats?collection=Important", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/stats?collection=Important", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -201,6 +224,7 @@ func TestHandleCLIStatsCollectionScope(t *testing.T) {
 }
 
 func TestHandleCLIStatsAccountScopeIncludesAssociatedCalendarSources(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -216,9 +240,9 @@ func TestHandleCLIStatsAccountScopeIncludesAssociatedCalendarSources(t *testing.
 		"calendar_id":   "primary",
 	})
 	require.NoError(err, "marshal calendar config")
-	require.NoError(st.UpdateSourceSyncConfig(calendar.ID, string(calendarConfig)), "UpdateSourceSyncConfig")
+	require.NoError(st.UpdateSourceSyncConfig(t.Context(), calendar.ID, string(calendarConfig)), "UpdateSourceSyncConfig")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/stats?account=alice@example.com", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/stats?account=alice@example.com", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -233,12 +257,13 @@ func TestHandleCLIStatsAccountScopeIncludesAssociatedCalendarSources(t *testing.
 }
 
 func TestHandleCLIStatsAccountLookupErrorReturnsInternal(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, st := newTestServerWithMockStore(t)
 	st.sourcesByLookupErr = errors.New("source index unavailable")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/stats?account=alice@example.com", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/stats?account=alice@example.com", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -252,10 +277,12 @@ func TestHandleCLIStatsAccountLookupErrorReturnsInternal(t *testing.T) {
 }
 
 func TestMarkedCLIGlobalStatsCancellationInterruptsStore(t *testing.T) {
+	t.Parallel()
 	testMarkedCLIStatsCancellationInterruptsStore(t, "/api/v1/cli/stats", false)
 }
 
 func TestMarkedCLIScopedStatsCancellationInterruptsStore(t *testing.T) {
+	t.Parallel()
 	testMarkedCLIStatsCancellationInterruptsStore(
 		t,
 		"/api/v1/cli/stats?collection=Important",
@@ -265,6 +292,8 @@ func TestMarkedCLIScopedStatsCancellationInterruptsStore(t *testing.T) {
 
 func testMarkedCLIStatsCancellationInterruptsStore(t *testing.T, target string, scoped bool) {
 	t.Helper()
+	require := require.New(t)
+	assert := assert.New(t)
 
 	callStarted := make(chan struct{})
 	callReturned := make(chan struct{})
@@ -312,8 +341,8 @@ func testMarkedCLIStatsCancellationInterruptsStore(t *testing.T, target string, 
 		Logger: testLogger(),
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	req := httptest.NewRequest(http.MethodGet, target, nil).WithContext(ctx)
+	ctx, cancel := context.WithCancel(t.Context())
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, nil).WithContext(ctx)
 	req.Header.Set("X-Api-Key", cliTimeoutTestAPIKey)
 	req.Header.Set(apiprotocol.ClientClassHeader, apiprotocol.ClientClassCLI)
 	resp := httptest.NewRecorder()
@@ -326,35 +355,36 @@ func testMarkedCLIStatsCancellationInterruptsStore(t *testing.T, target string, 
 		select {
 		case <-handlerDone:
 		case <-time.After(time.Second):
-			assert.Fail(t, "CLI stats handler did not finish during cleanup")
+			assert.Fail("CLI stats handler did not finish during cleanup")
 		}
 	})
 
 	select {
 	case <-callStarted:
 	case <-time.After(time.Second):
-		require.FailNow(t, "CLI stats store call did not start")
+		require.FailNow("CLI stats store call did not start")
 	}
 	cancel()
 
 	select {
 	case <-callReturned:
 	case <-time.After(time.Second):
-		require.FailNow(t, "CLI stats store call continued after marked request cancellation")
+		require.FailNow("CLI stats store call continued after marked request cancellation")
 	}
 	select {
 	case <-handlerDone:
 	case <-time.After(time.Second):
-		require.FailNow(t, "CLI stats handler did not return after store cancellation")
+		require.FailNow("CLI stats handler did not return after store cancellation")
 	}
 
-	require.Equal(t, http.StatusServiceUnavailable, resp.Code, "status (body: %s)", resp.Body.String())
+	require.Equal(http.StatusServiceUnavailable, resp.Code, "status (body: %s)", resp.Body.String())
 	var errResp ErrorResponse
-	require.NoError(t, json.NewDecoder(resp.Body).Decode(&errResp), "decode error response")
-	assert.Equal(t, "query_canceled", errResp.Error, "error code")
+	require.NoError(json.NewDecoder(resp.Body).Decode(&errResp), "decode error response")
+	assert.Equal("query_canceled", errResp.Error, "error code")
 }
 
 func TestHandleCLICreateDeletionManifest(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	manifest := deletion.NewManifest("tui selection", []string{"gid1", "gid2"})
@@ -370,7 +400,7 @@ func TestHandleCLICreateDeletionManifest(t *testing.T) {
 	body, err := json.Marshal(manifest)
 	require.NoError(err, "marshal manifest")
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/cli/deletion-manifests", strings.NewReader(string(body)))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/deletion-manifests", strings.NewReader(string(body)))
 	req.Header.Set("Content-Type", "application/json")
 	resp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(resp, req)
@@ -389,6 +419,7 @@ func TestHandleCLICreateDeletionManifest(t *testing.T) {
 }
 
 func TestHandleCLICreateDeletionManifestRejectsTraversalID(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	manifest := deletion.NewManifest("tui selection", []string{"gid1"})
@@ -404,7 +435,7 @@ func TestHandleCLICreateDeletionManifestRejectsTraversalID(t *testing.T) {
 	body, err := json.Marshal(manifest)
 	require.NoError(err, "marshal manifest")
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/cli/deletion-manifests", strings.NewReader(string(body)))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/deletion-manifests", strings.NewReader(string(body)))
 	req.Header.Set("Content-Type", "application/json")
 	resp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(resp, req)
@@ -418,6 +449,7 @@ func TestHandleCLICreateDeletionManifestRejectsTraversalID(t *testing.T) {
 }
 
 func TestHandleCLIIdentities(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -431,7 +463,7 @@ func TestHandleCLIIdentities(t *testing.T) {
 	_, err = st.CreateCollection("IdentityScope", "identity test", []int64{alice.ID, oldMbox.ID})
 	require.NoError(err, "CreateCollection")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/identities?collection=IdentityScope", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/identities?collection=IdentityScope", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -460,6 +492,7 @@ func TestHandleCLIIdentities(t *testing.T) {
 }
 
 func TestHandleCLIIdentitiesPrimaryOnlyAccount(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -474,11 +507,12 @@ func TestHandleCLIIdentitiesPrimaryOnlyAccount(t *testing.T) {
 		"calendar_id":   "primary",
 	})
 	require.NoError(err, "marshal calendar config")
-	require.NoError(st.UpdateSourceSyncConfig(cal.ID, string(calendarConfig)), "UpdateSourceSyncConfig")
+	require.NoError(st.UpdateSourceSyncConfig(t.Context(), cal.ID, string(calendarConfig)), "UpdateSourceSyncConfig")
 	require.NoError(st.AddAccountIdentity(alice.ID, "alice@example.com", "manual"), "AddAccountIdentity alice")
 	require.NoError(st.AddAccountIdentity(cal.ID, "calendar-self@example.com", "manual"), "AddAccountIdentity calendar")
 
-	req := httptest.NewRequest(
+	req := httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodGet,
 		"/api/v1/cli/identities?account=alice@example.com&primary_only=true",
 		nil,
@@ -497,6 +531,7 @@ func TestHandleCLIIdentitiesPrimaryOnlyAccount(t *testing.T) {
 }
 
 func TestHandleCLIIdentityAddAndRemove(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -510,7 +545,7 @@ func TestHandleCLIIdentityAddAndRemove(t *testing.T) {
 		"identifier": "extra@example.com",
 		"signal": "manual"
 	}`)
-	addHTTPReq := httptest.NewRequest(http.MethodPost, "/api/v1/cli/identities", addReq)
+	addHTTPReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/identities", addReq)
 	addResp := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(addResp, addHTTPReq)
@@ -532,7 +567,7 @@ func TestHandleCLIIdentityAddAndRemove(t *testing.T) {
 		"account": "alice@example.com",
 		"identifier": "extra@example.com"
 	}`)
-	removeHTTPReq := httptest.NewRequest(http.MethodDelete, "/api/v1/cli/identities", removeReq)
+	removeHTTPReq := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/api/v1/cli/identities", removeReq)
 	removeResp := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(removeResp, removeHTTPReq)
@@ -551,6 +586,7 @@ func TestHandleCLIIdentityAddAndRemove(t *testing.T) {
 }
 
 func TestHandleCLICollectionMutations(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -565,7 +601,7 @@ func TestHandleCLICollectionMutations(t *testing.T) {
 		"name": "Team",
 		"accounts": ["alice@example.com"]
 	}`)
-	createHTTPReq := httptest.NewRequest(http.MethodPost, "/api/v1/cli/collections", createReq)
+	createHTTPReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/collections", createReq)
 	createResp := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(createResp, createHTTPReq)
@@ -584,7 +620,7 @@ func TestHandleCLICollectionMutations(t *testing.T) {
 	assert.Equal([]int64{alice.ID}, coll.SourceIDs, "created sources")
 
 	addReq := strings.NewReader(`{"accounts":["bob@example.com"]}`)
-	addHTTPReq := httptest.NewRequest(http.MethodPatch, "/api/v1/cli/collections/Team/sources", addReq)
+	addHTTPReq := httptest.NewRequestWithContext(t.Context(), http.MethodPatch, "/api/v1/cli/collections/Team/sources", addReq)
 	addResp := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(addResp, addHTTPReq)
@@ -603,7 +639,7 @@ func TestHandleCLICollectionMutations(t *testing.T) {
 	assert.Equal([]int64{alice.ID, bob.ID}, coll.SourceIDs, "sources after add")
 
 	removeReq := strings.NewReader(`{"accounts":["alice@example.com"]}`)
-	removeHTTPReq := httptest.NewRequest(http.MethodDelete, "/api/v1/cli/collections/Team/sources", removeReq)
+	removeHTTPReq := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/api/v1/cli/collections/Team/sources", removeReq)
 	removeResp := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(removeResp, removeHTTPReq)
@@ -621,7 +657,7 @@ func TestHandleCLICollectionMutations(t *testing.T) {
 	require.NoError(err, "GetCollectionByName after remove")
 	assert.Equal([]int64{bob.ID}, coll.SourceIDs, "sources after remove")
 
-	deleteHTTPReq := httptest.NewRequest(http.MethodDelete, "/api/v1/cli/collections/Team", nil)
+	deleteHTTPReq := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/api/v1/cli/collections/Team", nil)
 	deleteResp := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(deleteResp, deleteHTTPReq)
@@ -638,59 +674,32 @@ func TestHandleCLICollectionMutations(t *testing.T) {
 }
 
 func TestDocsPageDisabledOpenAPISpecStillServed(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, nil, testLogger())
 
 	docs := httptest.NewRecorder()
-	srv.Router().ServeHTTP(docs, httptest.NewRequest(http.MethodGet, "/docs", nil))
+	srv.Router().ServeHTTP(docs, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/docs", nil))
 	assert.Equal(http.StatusNotFound, docs.Code, "docs status: %s", docs.Body.String())
 	assert.NotContains(docs.Body.String(), "unpkg.com", "docs response must not reference CDN scripts")
 
 	spec := httptest.NewRecorder()
-	srv.Router().ServeHTTP(spec, httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	srv.Router().ServeHTTP(spec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/openapi.json", nil))
 	require.Equal(http.StatusOK, spec.Code, "openapi status: %s", spec.Body.String())
 	var doc map[string]any
 	require.NoError(json.NewDecoder(spec.Body).Decode(&doc), "decode openapi")
 	assert.Equal("3.1.0", doc["openapi"], "openapi version")
 }
 
-func TestOpenAPIExportsCLIIdentityContracts(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
-	st := testutil.NewTestStore(t)
-	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, nil, testLogger())
-
-	req := httptest.NewRequest(http.MethodGet, "/openapi.json", nil)
-	resp := httptest.NewRecorder()
-
-	srv.Router().ServeHTTP(resp, req)
-
-	assert.Equal(http.StatusOK, resp.Code, "openapi status: %s", resp.Body.String())
-	var doc map[string]any
-	require.NoError(json.NewDecoder(resp.Body).Decode(&doc), "decode openapi")
-	assert.Equal("3.1.0", doc["openapi"], "openapi version")
-
-	paths, ok := doc["paths"].(map[string]any)
-	require.True(ok, "paths object")
-	identityPath, ok := paths["/api/v1/cli/identities"].(map[string]any)
-	require.True(ok, "identity path present")
-
-	for _, method := range []string{"get", "post", "delete"} {
-		op, ok := identityPath[method].(map[string]any)
-		require.True(ok, "identity %s operation present", method)
-		assert.Contains(op, "operationId", "identity %s operation id", method)
-		assert.Contains(op, "responses", "identity %s responses", method)
-	}
-}
-
 func TestOpenAPIExportsServerRouteTable(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	st := testutil.NewTestStore(t)
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, nil, testLogger())
 
-	req := httptest.NewRequest(http.MethodGet, "/openapi.json", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/openapi.json", nil)
 	resp := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(resp, req)
@@ -718,6 +727,8 @@ func TestOpenAPIExportsServerRouteTable(t *testing.T) {
 		"/api/v1/cli/repair-encoding":            {"post"},
 		"/api/v1/cli/message":                    {"get"},
 		"/api/v1/cli/message/raw":                {"get"},
+		"/api/v1/cli/message/original":           {"get"},
+		"/api/v1/cli/message/thread":             {"get"},
 		"/api/v1/cli/attachment":                 {"get"},
 		"/api/v1/cli/collections":                {"get", "post"},
 		"/api/v1/cli/collections/{name}":         {"delete"},
@@ -731,6 +742,7 @@ func TestOpenAPIExportsServerRouteTable(t *testing.T) {
 		"/api/v1/messages":                       {"get"},
 		"/api/v1/messages/{id}":                  {"get"},
 		"/api/v1/messages/{id}/inline":           {"get"},
+		"/api/v1/messages/{id}/recordings":       {"get"},
 		"/api/v1/search":                         {"get"},
 		"/api/v1/query":                          {"post"},
 		"/api/v1/aggregates":                     {"get"},
@@ -788,6 +800,7 @@ func TestOpenAPIExportsServerRouteTable(t *testing.T) {
 }
 
 func TestCLIInitDBRunsStartupMigrationsAndReturnsStats(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -798,7 +811,7 @@ func TestCLIInitDBRunsStartupMigrationsAndReturnsStats(t *testing.T) {
 	}
 	srv := NewServer(cfg, st, nil, testLogger())
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/cli/init-db", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/init-db", nil)
 	resp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(resp, req)
 
@@ -813,6 +826,7 @@ func TestCLIInitDBRunsStartupMigrationsAndReturnsStats(t *testing.T) {
 }
 
 func TestCLICacheStatsReportsMissingCacheThroughDaemon(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -823,7 +837,7 @@ func TestCLICacheStatsReportsMissingCacheThroughDaemon(t *testing.T) {
 	}
 	srv := NewServer(cfg, st, nil, testLogger())
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/cache-stats", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/cache-stats", nil)
 	resp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(resp, req)
 
@@ -834,6 +848,7 @@ func TestCLICacheStatsReportsMissingCacheThroughDaemon(t *testing.T) {
 }
 
 func TestCLICacheStatsReportsInterruptedCacheThroughDaemon(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -848,7 +863,7 @@ func TestCLICacheStatsReportsInterruptedCacheThroughDaemon(t *testing.T) {
 	}
 	srv := NewServer(cfg, st, nil, testLogger())
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/cache-stats", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/cache-stats", nil)
 	resp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(resp, req)
 
@@ -859,6 +874,7 @@ func TestCLICacheStatsReportsInterruptedCacheThroughDaemon(t *testing.T) {
 }
 
 func TestHandleCLIBuildCacheStreamsOutput(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -873,7 +889,7 @@ func TestHandleCLIBuildCacheStreamsOutput(t *testing.T) {
 	}
 	srv := newCLIHandlerTestServer(st)
 
-	resp := servePOSTTestRequest(srv, "/api/v1/cli/build-cache?full_rebuild=true")
+	resp := servePOSTTestRequest(t.Context(), srv, "/api/v1/cli/build-cache?full_rebuild=true")
 
 	requireNDJSONResponse(t, resp)
 	assert.True(gotFullRebuild, "full rebuild")
@@ -886,6 +902,7 @@ func TestHandleCLIBuildCacheStreamsOutput(t *testing.T) {
 }
 
 func TestHandleCLISyncFullStreamsOutput(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -901,6 +918,7 @@ func TestHandleCLISyncFullStreamsOutput(t *testing.T) {
 	srv := newCLIHandlerTestServer(st)
 
 	resp := servePOSTTestRequest(
+		t.Context(),
 		srv,
 		"/api/v1/cli/sync-full?email=alice@example.com&query=from%3Abob&after=2024-01-01&before=2024-12-31&limit=25&noresume=true",
 	)
@@ -924,6 +942,7 @@ func TestHandleCLISyncFullStreamsOutput(t *testing.T) {
 }
 
 func TestHandleCLISyncAcceptsFolderFilters(t *testing.T) {
+	t.Parallel()
 	var gotReq CLISyncRequest
 	st := &mockStore{
 		syncFunc: func(_ context.Context, req CLISyncRequest, _ func(CLISyncEvent) error) error {
@@ -934,6 +953,7 @@ func TestHandleCLISyncAcceptsFolderFilters(t *testing.T) {
 	srv := newCLIHandlerTestServer(st)
 
 	resp := servePOSTTestRequest(
+		t.Context(),
 		srv,
 		"/api/v1/cli/sync?email=alice@example.com&folder=INBOX&folder=Archive&skip-folder=Trash",
 	)
@@ -946,7 +966,45 @@ func TestHandleCLISyncAcceptsFolderFilters(t *testing.T) {
 	}, gotReq)
 }
 
+func TestHandleCLISyncParsesExactSourceID(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+
+	var gotReq CLISyncRequest
+	st := &mockStore{
+		syncFunc: func(_ context.Context, req CLISyncRequest, _ func(CLISyncEvent) error) error {
+			gotReq = req
+			return nil
+		},
+	}
+	srv := newCLIHandlerTestServer(st)
+
+	resp := servePOSTTestRequest(t.Context(), srv, "/api/v1/cli/sync?source_id=42")
+	requireNDJSONResponse(t, resp)
+	assert.Equal(int64(42), gotReq.SourceID)
+	assert.True(gotReq.SourceIDSet)
+	events := decodeNDJSONEvents[map[string]any](t, resp.Body)
+	require.Len(events, 1)
+	assert.Equal(cliStreamEventTypeComplete, events[0]["type"])
+	assert.NotContains(events[0], "applied_source_id")
+}
+
+func TestHandleCLISyncRejectsInvalidSourceID(t *testing.T) {
+	t.Parallel()
+	srv := newCLIHandlerTestServer(&mockStore{})
+	for _, path := range []string{
+		"/api/v1/cli/sync?source_id=0",
+		"/api/v1/cli/sync?source_id=wat",
+		"/api/v1/cli/sync?source_id=42&email=alice@example.test",
+	} {
+		resp := servePOSTTestRequest(t.Context(), srv, path)
+		assert.Equal(t, http.StatusBadRequest, resp.Code, "path: %s", path)
+	}
+}
+
 func TestHandleCLIVerifyStreamsOutput(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -962,6 +1020,7 @@ func TestHandleCLIVerifyStreamsOutput(t *testing.T) {
 	srv := newCLIHandlerTestServer(st)
 
 	resp := servePOSTTestRequest(
+		t.Context(),
 		srv,
 		"/api/v1/cli/verify?email=alice@example.com&sample=25&skip_db_check=true&json=true",
 	)
@@ -982,6 +1041,7 @@ func TestHandleCLIVerifyStreamsOutput(t *testing.T) {
 }
 
 func TestHandleCLIRepairEncodingStreamsOutput(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -994,7 +1054,7 @@ func TestHandleCLIRepairEncodingStreamsOutput(t *testing.T) {
 	}
 	srv := newCLIHandlerTestServer(st)
 
-	resp := servePOSTTestRequest(srv, "/api/v1/cli/repair-encoding")
+	resp := servePOSTTestRequest(t.Context(), srv, "/api/v1/cli/repair-encoding")
 
 	requireNDJSONResponse(t, resp)
 	events := decodeNDJSONEvents[CLIRepairEncodingEvent](t, resp.Body)
@@ -1005,6 +1065,7 @@ func TestHandleCLIRepairEncodingStreamsOutput(t *testing.T) {
 }
 
 func TestHandleCLIRunStreamsGenericCommandOutput(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -1020,7 +1081,7 @@ func TestHandleCLIRunStreamsGenericCommandOutput(t *testing.T) {
 	srv := newCLIHandlerTestServer(st)
 
 	body := strings.NewReader(`{"args":["remove-account","alice@example.com","--yes"],"env":{"MSGVAULT_IMAP_PASSWORD":"secret"},"cwd":"/caller"}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/cli/run", body)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/run", body)
 	req.Header.Set("Content-Type", "application/json")
 	resp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(resp, req)
@@ -1039,7 +1100,117 @@ func TestHandleCLIRunStreamsGenericCommandOutput(t *testing.T) {
 	assert.Equal(CLIRunEvent{Type: cliStreamEventTypeComplete}, events[2], "complete event")
 }
 
+func TestHandleCLIRunRejectsEmbeddingsStatusWatch(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	runs := 0
+	st := &mockStore{runFunc: func(context.Context, CLIRunRequest, func(CLIRunEvent) error) error {
+		runs++
+		return nil
+	}}
+	srv := newCLIHandlerTestServer(st)
+	for _, args := range []string{
+		`["embeddings","status","--watch"]`,
+		`["embeddings","--watch=true","status"]`,
+	} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/run", strings.NewReader(`{"args":`+args+`}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp := httptest.NewRecorder()
+		srv.Router().ServeHTTP(resp, req)
+		assert.Equal(http.StatusBadRequest, resp.Code, args)
+		assert.Contains(resp.Body.String(), "invalid_args", args)
+	}
+	assert.Zero(runs, "a proxied watch must not start a subprocess")
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/run", strings.NewReader(`{"args":["embeddings","status","--json"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp := httptest.NewRecorder()
+	srv.Router().ServeHTTP(resp, req)
+	assert.Equal(http.StatusOK, resp.Code)
+	assert.Equal(1, runs, "a single status read still runs")
+}
+
+func TestHandleCLIRunProtectsAddAccountGrantDecision(t *testing.T) {
+	t.Parallel()
+	t.Run("caller supplied flag is rejected", func(t *testing.T) {
+		runs := 0
+		st := &mockStore{runFunc: func(
+			context.Context, CLIRunRequest, func(CLIRunEvent) error,
+		) error {
+			runs++
+			return nil
+		}}
+		srv := newCLIHandlerTestServer(st)
+
+		body := strings.NewReader(`{"args":["add-account","user@example.com","--readonly","--grant-decided"]}`)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/run", body)
+		req.Header.Set("Content-Type", "application/json")
+		resp := httptest.NewRecorder()
+		srv.Router().ServeHTTP(resp, req)
+
+		assert.Equal(t, http.StatusBadRequest, resp.Code)
+		assert.Contains(t, resp.Body.String(), "invalid_args")
+		assert.Zero(t, runs, "rejected flag must not reach the runner")
+	})
+
+	t.Run("daemon runtime proof records a server owned decision", func(t *testing.T) {
+		require := require.New(t)
+		var gotReq CLIRunRequest
+		st := &mockStore{runFunc: func(
+			_ context.Context, req CLIRunRequest, emit func(CLIRunEvent) error,
+		) error {
+			gotReq = req
+			return emit(CLIRunEvent{Type: cliStreamEventTypeComplete})
+		}}
+		srv := NewServerWithOptions(ServerOptions{
+			Config:        &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+			Store:         st,
+			Logger:        testLogger(),
+			ShutdownToken: "runtime-secret",
+		})
+
+		body := strings.NewReader(`{"args":["add-account","user@example.com","--readonly"]}`)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/run", body)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(apiprotocol.DaemonRuntimeTokenHeader, "runtime-secret")
+		resp := httptest.NewRecorder()
+		srv.Router().ServeHTTP(resp, req)
+
+		require.Equal(http.StatusOK, resp.Code, "body: %s", resp.Body.String())
+		assert.Equal(t, []string{"add-account", "user@example.com", "--readonly"}, gotReq.Args)
+		assert.True(t, gotReq.GrantDecided)
+	})
+
+	t.Run("invalid runtime proof is rejected", func(t *testing.T) {
+		runs := 0
+		st := &mockStore{runFunc: func(
+			context.Context, CLIRunRequest, func(CLIRunEvent) error,
+		) error {
+			runs++
+			return nil
+		}}
+		srv := NewServerWithOptions(ServerOptions{
+			Config:        &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+			Store:         st,
+			Logger:        testLogger(),
+			ShutdownToken: "runtime-secret",
+		})
+
+		body := strings.NewReader(`{"args":["add-account","user@example.com","--readonly"]}`)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/run", body)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(apiprotocol.DaemonRuntimeTokenHeader, "forged")
+		resp := httptest.NewRecorder()
+		srv.Router().ServeHTTP(resp, req)
+
+		assert.Equal(t, http.StatusBadRequest, resp.Code)
+		assert.Contains(t, resp.Body.String(), "invalid_grant_preflight")
+		assert.Zero(t, runs, "invalid proof must not reach the runner")
+	})
+}
+
 func TestHandleCLIRunAllowsLegacyBuildEmbeddingsCommand(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -1054,7 +1225,7 @@ func TestHandleCLIRunAllowsLegacyBuildEmbeddingsCommand(t *testing.T) {
 	srv := newCLIHandlerTestServer(st)
 
 	body := strings.NewReader(`{"args":["build-embeddings","--backstop"]}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/cli/run", body)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/run", body)
 	req.Header.Set("Content-Type", "application/json")
 	resp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(resp, req)
@@ -1071,6 +1242,7 @@ func TestHandleCLIRunAllowsLegacyBuildEmbeddingsCommand(t *testing.T) {
 }
 
 func TestHandleCLIRunAllowsLogsCommand(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -1085,7 +1257,7 @@ func TestHandleCLIRunAllowsLogsCommand(t *testing.T) {
 	srv := newCLIHandlerTestServer(st)
 
 	body := strings.NewReader(`{"args":["logs","--lines=10"]}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/cli/run", body)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/run", body)
 	req.Header.Set("Content-Type", "application/json")
 	resp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(resp, req)
@@ -1102,84 +1274,103 @@ func TestHandleCLIRunAllowsLogsCommand(t *testing.T) {
 }
 
 func TestHandleCLIRunBypassesStandardRequestTimeout(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
-	canceled := false
-	st := &mockStore{
-		runFunc: func(ctx context.Context, req CLIRunRequest, emit func(CLIRunEvent) error) error {
-			assert.Equal([]string{"deduplicate", "--dry-run"}, req.Args, "args")
-			time.Sleep(40 * time.Millisecond)
-			if err := ctx.Err(); err != nil {
-				canceled = true
-				return err
-			}
-			return emit(CLIRunEvent{Type: cliStreamEventTypeComplete})
-		},
-	}
-	srv := NewServerWithOptions(ServerOptions{
-		Config:         &config.Config{Server: config.ServerConfig{APIPort: 8080}},
-		Store:          st,
-		Logger:         testLogger(),
-		RequestTimeout: 5 * time.Millisecond,
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
+		assert := assert.New(t)
+		canceled := false
+		st := &mockStore{
+			runFunc: func(ctx context.Context, req CLIRunRequest, emit func(CLIRunEvent) error) error {
+				assert.Equal([]string{"deduplicate", "--dry-run"}, req.Args, "args")
+				synctest.Sleep(40 * time.Millisecond)
+				if err := ctx.Err(); err != nil {
+					canceled = true
+					return err
+				}
+				return emit(CLIRunEvent{Type: cliStreamEventTypeComplete})
+			},
+		}
+		srv := NewServerWithOptions(ServerOptions{
+			Config:         &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+			Store:          st,
+			Logger:         testLogger(),
+			RequestTimeout: 5 * time.Millisecond,
+		})
+		defer func() { require.NoError(srv.Shutdown(t.Context()), "shutdown"); synctest.Wait() }()
+
+		body := strings.NewReader(`{"args":["deduplicate","--dry-run"]}`)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/run", body)
+		req.Header.Set("Content-Type", "application/json")
+		resp := httptest.NewRecorder()
+		srv.Router().ServeHTTP(resp, req)
+
+		require.Equal(http.StatusOK, resp.Code, "status: %s", resp.Body.String())
+		assert.False(canceled, "cli runner context should not use the standard request timeout")
+		assert.Contains(resp.Body.String(), `"type":"complete"`, "body")
 	})
-
-	body := strings.NewReader(`{"args":["deduplicate","--dry-run"]}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/cli/run", body)
-	req.Header.Set("Content-Type", "application/json")
-	resp := httptest.NewRecorder()
-	srv.Router().ServeHTTP(resp, req)
-
-	require.Equal(http.StatusOK, resp.Code, "status: %s", resp.Body.String())
-	assert.False(canceled, "cli runner context should not use the standard request timeout")
-	assert.Contains(resp.Body.String(), `"type":"complete"`, "body")
 }
 
 func TestHandleQueryEnforcesQueryTimeout(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
-	started := make(chan struct{})
-	srv := NewServerWithOptions(ServerOptions{
-		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
-		Logger: testLogger(),
-		SQLQueryRunner: func(ctx context.Context, _ string) (*query.QueryResult, error) {
-			close(started)
-			<-ctx.Done() // simulate a runaway query that only stops on cancellation
-			return nil, ctx.Err()
-		},
-	})
-	// Test seam: shrink the query ceiling so the timeout fires immediately.
-	srv.queryTimeout = 20 * time.Millisecond
+	t.Parallel()
+	for _, path := range []string{queryEndpointPath, archiveQueryEndpointPath} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				require := require.New(t)
+				assert := assert.New(t)
+				started := make(chan struct{})
+				waitForCancellation := func(ctx context.Context) error {
+					close(started)
+					<-ctx.Done() // simulate a runaway query that only stops on cancellation
+					return ctx.Err()
+				}
+				srv := NewServerWithOptions(ServerOptions{
+					Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+					Logger: testLogger(),
+					SQLQueryRunner: func(ctx context.Context, _ string, _ bool) (*query.QueryResult, *CacheBuildAccepted, error) {
+						return nil, nil, waitForCancellation(ctx)
+					},
+					ArchiveSQLQueryRunner: func(ctx context.Context, _ string, _ bool) (*query.QueryResult, *CacheBuildAccepted, error) {
+						return nil, nil, waitForCancellation(ctx)
+					},
+				})
+				defer func() { require.NoError(srv.Shutdown(t.Context())) }()
+				// Test seam: shrink the query ceiling so the timeout fires immediately.
+				srv.queryTimeout = ordinaryQueryCeiling
 
-	body := strings.NewReader(`{"sql":"SELECT 1"}`)
-	req := httptest.NewRequest(http.MethodPost, queryEndpointPath, body)
-	req.Header.Set("Content-Type", "application/json")
-	resp := httptest.NewRecorder()
+				body := strings.NewReader(`{"sql":"SELECT 1"}`)
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, body)
+				req.Header.Set("Content-Type", "application/json")
+				resp := httptest.NewRecorder()
 
-	done := make(chan struct{})
-	go func() {
-		srv.Router().ServeHTTP(resp, req)
-		close(done)
-	}()
+				done := make(chan struct{})
+				go func() {
+					srv.Router().ServeHTTP(resp, req)
+					close(done)
+				}()
 
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		require.FailNow("query runner never started")
+				select {
+				case <-started:
+				case <-time.After(2 * time.Second):
+					require.FailNow("query runner never started")
+				}
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+					require.FailNow("request did not return after query timeout")
+				}
+
+				require.Equal(http.StatusServiceUnavailable, resp.Code, "body: %s", resp.Body.String())
+				assert.Contains(resp.Body.String(), "query_timeout")
+			})
+		})
 	}
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		require.FailNow("request did not return after query timeout")
-	}
-
-	require.Equal(http.StatusServiceUnavailable, resp.Code, "body: %s", resp.Body.String())
-	assert.Contains(resp.Body.String(), "query_timeout")
 }
 
 func TestMarkedCLIQueryCancellationInterruptsDuckDB(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
-	engine, err := query.NewDuckDBEngine("", "", nil)
+	engine, err := query.NewDuckDBEngine(t.Context(), "", "", nil)
 	require.NoError(err, "NewDuckDBEngine")
 	t.Cleanup(func() { _ = engine.Close() })
 
@@ -1193,24 +1384,24 @@ func TestMarkedCLIQueryCancellationInterruptsDuckDB(t *testing.T) {
 			APIKey:  cliTimeoutTestAPIKey,
 		}},
 		Logger: testLogger(),
-		SQLQueryRunner: func(ctx context.Context, sql string) (*query.QueryResult, error) {
+		SQLQueryRunner: func(ctx context.Context, sql string, _ bool) (*query.QueryResult, *CacheBuildAccepted, error) {
 			_, hasDeadline := ctx.Deadline()
 			queryHasDeadline <- hasDeadline
 			close(queryStarted)
 			result, err := engine.QuerySQL(ctx, sql)
 			queryErr <- err
 			close(queryReturned)
-			return result, err
+			return result, nil, err
 		},
 	})
-	srv.queryTimeout = 20 * time.Millisecond
+	srv.queryTimeout = ordinaryQueryCeiling //nolint:kennlint // deadlinetest: the blocked DuckDB query must outlive the ordinary ceiling before caller cancellation
 	httpServer := httptest.NewServer(srv.Router())
 	t.Cleanup(httpServer.Close)
 
 	const slowSQL = `SELECT COUNT(*) FROM range(1000000) a, range(1000000) b
 		WHERE (a.range * b.range) % 7 = 0`
 	body := strings.NewReader(`{"sql":` + strconv.Quote(slowSQL) + `}`)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, httpServer.URL+queryEndpointPath, body)
 	require.NoError(err, "NewRequestWithContext")
 	req.Header.Set("Content-Type", "application/json")
@@ -1226,14 +1417,11 @@ func TestMarkedCLIQueryCancellationInterruptsDuckDB(t *testing.T) {
 		requestDone <- err
 	}()
 
-	require.Eventually(func() bool {
-		select {
-		case <-queryStarted:
-			return true
-		default:
-			return false
-		}
-	}, 2*time.Second, 10*time.Millisecond, "DuckDB query starts")
+	select {
+	case <-queryStarted:
+	case <-time.After(2 * time.Second):
+		require.FailNow("DuckDB query did not start")
+	}
 	assert.False(<-queryHasDeadline, "marked query context must not have a server deadline")
 	assert.Never(func() bool {
 		select {
@@ -1242,7 +1430,7 @@ func TestMarkedCLIQueryCancellationInterruptsDuckDB(t *testing.T) {
 		default:
 			return false
 		}
-	}, 60*time.Millisecond, 5*time.Millisecond,
+	}, 3*ordinaryQueryCeiling, 5*time.Millisecond,
 		"marked query survives the 20ms ordinary query ceiling")
 
 	cancel()
@@ -1256,6 +1444,7 @@ func TestMarkedCLIQueryCancellationInterruptsDuckDB(t *testing.T) {
 }
 
 func TestHandleCLIRunRejectsDisallowedEnv(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 
 	st := &mockStore{
@@ -1267,7 +1456,7 @@ func TestHandleCLIRunRejectsDisallowedEnv(t *testing.T) {
 	srv := newCLIHandlerTestServer(st)
 
 	body := strings.NewReader(`{"args":["add-imap"],"env":{"PATH":"/tmp/bin"}}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/cli/run", body)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/run", body)
 	req.Header.Set("Content-Type", "application/json")
 	resp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(resp, req)
@@ -1276,7 +1465,59 @@ func TestHandleCLIRunRejectsDisallowedEnv(t *testing.T) {
 	assert.Contains(resp.Body.String(), "env_not_allowed", "error body")
 }
 
+func TestHandleCLIRunEnforcesPersonEnrichmentCommandEnvironments(t *testing.T) {
+	t.Parallel()
+	requirements := require.New(t)
+	checks := assert.New(t)
+	var runs []CLIRunRequest
+	st := &mockStore{runFunc: func(
+		_ context.Context, req CLIRunRequest, _ func(CLIRunEvent) error,
+	) error {
+		runs = append(runs, req)
+		return nil
+	}}
+	srv := newCLIHandlerTestServer(st)
+	srv.cfg.People.Enrichment.SuppressionKeyEnv = "ENRICHMENT_SUPPRESSION_KEY"
+	srv.cfg.People.Enrichment.Providers = []personenrichment.ProviderConfig{
+		{Name: "exa-primary", Enabled: true, APIKeyEnv: "EXA_PRIMARY_KEY"},
+		{Name: "exa-secondary", Enabled: true, APIKeyEnv: "EXA_SECONDARY_KEY"},
+	}
+
+	request := func(args []string, env map[string]string) *httptest.ResponseRecorder {
+		body, err := json.Marshal(CLIRunRequest{Args: args, Env: env})
+		requirements.NoError(err)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/run", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp := httptest.NewRecorder()
+		srv.Router().ServeHTTP(resp, req)
+		return resp
+	}
+
+	run := []string{"person", "enrichment", "run", "--person=7", "--provider=exa-primary", "--idempotency-key=run-1"}
+	allowed := request(run, map[string]string{
+		"ENRICHMENT_SUPPRESSION_KEY": "synthetic-suppression-key",
+		"EXA_PRIMARY_KEY":            "synthetic-provider-key",
+	})
+	checks.Equal(http.StatusOK, allowed.Code, allowed.Body.String())
+	requirements.Len(runs, 1)
+	checks.Equal("synthetic-provider-key", runs[0].Env["EXA_PRIMARY_KEY"])
+
+	rejected := request(run, map[string]string{"EXA_SECONDARY_KEY": "wrong-provider-key"})
+	checks.Equal(http.StatusBadRequest, rejected.Code, rejected.Body.String())
+	checks.Contains(rejected.Body.String(), "env_not_allowed")
+	checks.Len(runs, 1, "rejected environment must not reach the CLI runner")
+
+	suppress := []string{"person", "enrichment", "suppress", "--person=7", "--reason=data_subject_request"}
+	allowed = request(suppress, map[string]string{"ENRICHMENT_SUPPRESSION_KEY": "synthetic-suppression-key"})
+	checks.Equal(http.StatusOK, allowed.Code, allowed.Body.String())
+	checks.Len(runs, 2)
+	rejected = request(suppress, map[string]string{"EXA_PRIMARY_KEY": "synthetic-provider-key"})
+	checks.Equal(http.StatusBadRequest, rejected.Code, rejected.Body.String())
+	checks.Len(runs, 2, "provider credentials must not reach person suppression")
+}
+
 func TestHandleCLIAddCalendarPlanReturnsPrompt(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -1295,7 +1536,7 @@ func TestHandleCLIAddCalendarPlanReturnsPrompt(t *testing.T) {
 	srv := newCLIHandlerTestServer(st)
 
 	body := strings.NewReader(`{"email":"alice@example.com","oauth_app":"acme","oauth_app_explicit":true,"headless":false}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/cli/add-calendar/plan", body)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/add-calendar/plan", body)
 	req.Header.Set("Content-Type", "application/json")
 	resp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(resp, req)
@@ -1317,6 +1558,7 @@ func TestHandleCLIAddCalendarPlanReturnsPrompt(t *testing.T) {
 }
 
 func TestHandleCLIEmbeddingsPlanReturnsPrompt(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -1333,7 +1575,7 @@ func TestHandleCLIEmbeddingsPlanReturnsPrompt(t *testing.T) {
 	srv := newCLIHandlerTestServer(st)
 
 	body := strings.NewReader(`{"operation":"activate","generation_id":2,"force":true}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/cli/embeddings/plan", body)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/embeddings/plan", body)
 	req.Header.Set("Content-Type", "application/json")
 	resp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(resp, req)
@@ -1352,6 +1594,7 @@ func TestHandleCLIEmbeddingsPlanReturnsPrompt(t *testing.T) {
 }
 
 func TestHandleCLIDeleteStagedPlanReturnsPrompt(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -1376,8 +1619,8 @@ func TestHandleCLIDeleteStagedPlanReturnsPrompt(t *testing.T) {
 	}
 	srv := newCLIHandlerTestServer(st)
 
-	body := strings.NewReader(`{"batch_id":"batch-123","permanent":false,"yes":false,"dry_run":false,"list":false,"account":"alice@example.com","remote_delete_enabled":true}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/cli/delete-staged/plan", body)
+	body := strings.NewReader(`{"batch_id":"batch-123","permanent":false,"yes":false,"dry_run":false,"list":false,"account":"alice@example.com","source_id":42,"remote_delete_enabled":true}`)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/delete-staged/plan", body)
 	req.Header.Set("Content-Type", "application/json")
 	resp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(resp, req)
@@ -1386,6 +1629,7 @@ func TestHandleCLIDeleteStagedPlanReturnsPrompt(t *testing.T) {
 	assert.Equal(CLIDeleteStagedPlanRequest{
 		BatchID:             "batch-123",
 		Account:             "alice@example.com",
+		SourceID:            func() *int64 { value := int64(42); return &value }(),
 		RemoteDeleteEnabled: true,
 	}, gotReq, "plan request")
 
@@ -1405,6 +1649,7 @@ func TestHandleCLIDeleteStagedPlanReturnsPrompt(t *testing.T) {
 }
 
 func TestHandleCLIDeduplicatePlanReturnsItems(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -1416,13 +1661,13 @@ func TestHandleCLIDeduplicatePlanReturnsItems(t *testing.T) {
 				PrefixStdout: "No --account specified; deduping each source independently.\n\n",
 				Items: []CLIDeduplicatePlanItem{
 					{
-						SourceID:          42,
-						ScopeLabel:        "alice@example.com",
-						Stdout:            "Duplicate groups found: 1\n",
-						DuplicateMessages: 2,
-						BackfilledCount:   3,
-						PlanFingerprint:   "fp-dedup",
-						NeedsConfirmation: true,
+						SourceID:             42,
+						ScopeLabel:           "alice@example.com",
+						Stdout:               "Duplicate groups found: 1\n",
+						DuplicateMessages:    2,
+						PendingBackfillCount: 3,
+						PlanFingerprint:      "fp-dedup",
+						NeedsConfirmation:    true,
 					},
 				},
 			}, nil
@@ -1430,14 +1675,15 @@ func TestHandleCLIDeduplicatePlanReturnsItems(t *testing.T) {
 	}
 	srv := newCLIHandlerTestServer(st)
 
-	body := strings.NewReader(`{"account":"alice@example.com","prefer":"gmail,mbox","content_hash":true,"delete_dups_from_source_server":true}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/cli/deduplicate/plan", body)
+	body := strings.NewReader(`{"plan_protocol":"explicit-backfill-v1","account":"alice@example.com","prefer":"gmail,mbox","content_hash":true,"delete_dups_from_source_server":true}`)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/deduplicate/plan", body)
 	req.Header.Set("Content-Type", "application/json")
 	resp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(resp, req)
 
 	require.Equal(http.StatusOK, resp.Code, "status: %s", resp.Body.String())
 	assert.Equal(CLIDeduplicatePlanRequest{
+		PlanProtocol:               "explicit-backfill-v1",
 		Account:                    "alice@example.com",
 		Prefer:                     "gmail,mbox",
 		ContentHash:                true,
@@ -1450,10 +1696,33 @@ func TestHandleCLIDeduplicatePlanReturnsItems(t *testing.T) {
 	require.Len(got.Items, 1, "items")
 	assert.Equal(int64(42), got.Items[0].SourceID, "source id")
 	assert.Equal("fp-dedup", got.Items[0].PlanFingerprint, "fingerprint")
+	assert.Equal(int64(3), got.Items[0].PendingBackfillCount, "pending backfill count")
 	assert.True(got.Items[0].NeedsConfirmation, "needs confirmation")
 }
 
+func TestHandleCLIDeduplicatePlanRejectsMissingProtocol(t *testing.T) {
+	t.Parallel()
+	called := false
+	st := &mockStore{
+		planDedupFunc: func(context.Context, CLIDeduplicatePlanRequest) (CLIDeduplicatePlanResponse, error) {
+			called = true
+			return CLIDeduplicatePlanResponse{}, nil
+		},
+	}
+	srv := newCLIHandlerTestServer(st)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/deduplicate/plan",
+		strings.NewReader(`{"account":"alice@example.com"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp := httptest.NewRecorder()
+
+	srv.Router().ServeHTTP(resp, req)
+
+	assert.Equal(t, http.StatusBadRequest, resp.Code)
+	assert.False(t, called, "missing protocol must fail before planning")
+}
+
 func TestHandleCLIDeduplicatePlanRequestErrorUsesAPIEnvelope(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -1464,10 +1733,11 @@ func TestHandleCLIDeduplicatePlanRequestErrorUsesAPIEnvelope(t *testing.T) {
 	}
 	srv := newCLIHandlerTestServer(st)
 
-	req := httptest.NewRequest(
+	req := httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodPost,
 		"/api/v1/cli/deduplicate/plan",
-		strings.NewReader(`{"account":"missing@example.com"}`),
+		strings.NewReader(`{"plan_protocol":"explicit-backfill-v1","account":"missing@example.com"}`),
 	)
 	req.Header.Set("Content-Type", "application/json")
 	resp := httptest.NewRecorder()
@@ -1485,6 +1755,7 @@ func TestHandleCLIDeduplicatePlanRequestErrorUsesAPIEnvelope(t *testing.T) {
 }
 
 func TestHandleCLIDeduplicatePlanInvalidCollectionUsesAPIEnvelope(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -1495,10 +1766,11 @@ func TestHandleCLIDeduplicatePlanInvalidCollectionUsesAPIEnvelope(t *testing.T) 
 	}
 	srv := newCLIHandlerTestServer(st)
 
-	req := httptest.NewRequest(
+	req := httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodPost,
 		"/api/v1/cli/deduplicate/plan",
-		strings.NewReader(`{"collection":"calendars"}`),
+		strings.NewReader(`{"plan_protocol":"explicit-backfill-v1","collection":"calendars"}`),
 	)
 	req.Header.Set("Content-Type", "application/json")
 	resp := httptest.NewRecorder()
@@ -1515,6 +1787,7 @@ func TestHandleCLIDeduplicatePlanInvalidCollectionUsesAPIEnvelope(t *testing.T) 
 }
 
 func TestHandleCLIRunRejectsDisallowedCommand(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 
 	st := &mockStore{
@@ -1526,7 +1799,7 @@ func TestHandleCLIRunRejectsDisallowedCommand(t *testing.T) {
 	srv := newCLIHandlerTestServer(st)
 
 	body := strings.NewReader(`{"args":["serve","restart"]}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/cli/run", body)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/run", body)
 	req.Header.Set("Content-Type", "application/json")
 	resp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(resp, req)
@@ -1536,6 +1809,7 @@ func TestHandleCLIRunRejectsDisallowedCommand(t *testing.T) {
 }
 
 func TestHandleCLIRunBackupSubcommandAdmission(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		args    []string
@@ -1548,13 +1822,25 @@ func TestHandleCLIRunBackupSubcommandAdmission(t *testing.T) {
 		{"backup unknown subcommand rejected", []string{"backup", "restore"}, false},
 		{"import-discord-observations allowed", []string{"import-discord-observations", "/imports/discord/sample.jsonl", "--source", "700"}, true},
 		{"logs still allowed", []string{"logs"}, true},
+		{"gc allowed", []string{"gc", "--yes"}, true},
+		{"import-maildir allowed", []string{"import-maildir", "--identifier", "me@example.test", "dir"}, true},
+		{"import-ics allowed", []string{"import-ics", "--identifier", "example-export", "example.ics"}, true},
+		{"import-eml allowed", []string{"import-eml", "--identifier", "me@example.test", "dir"}, true},
 		{"remove-account still allowed", []string{"remove-account", "alice@example.com", "--yes"}, true},
+		{"purge excluded media dry-run allowed", []string{"purge-excluded-media", "--dry-run"}, true},
 		{"pack-attachments allowed", []string{"pack-attachments"}, true},
+		{"repair-attachment-roles allowed", []string{"repair-attachment-roles"}, true},
 		{"repair-dates apply allowed", []string{"repair-dates", "--apply"}, true},
+		{"repair-labels apply allowed", []string{"repair-labels", "--apply"}, true},
+		{"repair list IDs apply allowed", []string{"repair-list-ids", "--apply"}, true},
+		{"repair-senders apply allowed", []string{"repair-senders", "--apply"}, true},
 		{"repack-attachments allowed", []string{"repack-attachments"}, true},
+		{"add-chatwoot allowed", []string{"add-chatwoot", "support"}, true},
+		{"sync-chatwoot allowed", []string{"sync-chatwoot", "support"}, true},
 		{"add-discord allowed", []string{"add-discord"}, true},
 		{"sync-discord allowed", []string{"sync-discord", "113456789012345678"}, true},
 		{"export-discord allowed", []string{"export-discord", "113456789012345678"}, true},
+		{"diagnose-gmail-inventory allowed", []string{"diagnose-gmail-inventory", "--source-id", "1", "--json"}, true},
 		{"export-messages allowed", []string{"export-messages", "--start", "2026-07-20T00:00:00Z", "--end", "2026-07-21T00:00:00Z"}, true},
 		{"backfill-discord-media allowed", []string{"backfill-discord-media", "113456789012345678"}, true},
 		{"unpack-attachments rejected", []string{"unpack-attachments"}, false},
@@ -1573,7 +1859,7 @@ func TestHandleCLIRunBackupSubcommandAdmission(t *testing.T) {
 
 			body, err := json.Marshal(CLIRunRequest{Args: tc.args})
 			require.NoError(err, "marshal request")
-			req := httptest.NewRequest(http.MethodPost, "/api/v1/cli/run", bytes.NewReader(body))
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/run", bytes.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
 			resp := httptest.NewRecorder()
 			srv.Router().ServeHTTP(resp, req)
@@ -1589,6 +1875,7 @@ func TestHandleCLIRunBackupSubcommandAdmission(t *testing.T) {
 }
 
 func TestHandleCLIRunAcceptsDiscordTokenEnvWithoutExposingSecret(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	const secret = "synthetic-discord-secret"
@@ -1611,7 +1898,7 @@ func TestHandleCLIRunAcceptsDiscordTokenEnvWithoutExposingSecret(t *testing.T) {
 		Args: []string{"add-discord"}, Env: map[string]string{clirun.EnvDiscordToken: secret},
 	})
 	require.NoError(err)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/cli/run", bytes.NewReader(body))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/run", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	resp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(resp, req)
@@ -1627,7 +1914,7 @@ func TestHandleCLIRunAcceptsDiscordTokenEnvWithoutExposingSecret(t *testing.T) {
 		Args: []string{"add-discord"}, Env: map[string]string{"UNSAFE_ENV": "value"},
 	})
 	require.NoError(err)
-	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/cli/run", bytes.NewReader(badBody))
+	badReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/run", bytes.NewReader(badBody))
 	badReq.Header.Set("Content-Type", "application/json")
 	badResp := httptest.NewRecorder()
 	srv.Router().ServeHTTP(badResp, badReq)
@@ -1639,6 +1926,7 @@ func TestHandleCLIRunAcceptsDiscordTokenEnvWithoutExposingSecret(t *testing.T) {
 }
 
 func TestCLIDeleteDedupedPlansAndExecutesThroughDaemon(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -1647,14 +1935,15 @@ func TestCLIDeleteDedupedPlansAndExecutesThroughDaemon(t *testing.T) {
 	dropA := createAPIDedupMessage(t, f, "drop-a", "dedup-api-a")
 	keepB := createAPIDedupMessage(t, f, "keep-b", "dedup-api-b")
 	dropB := createAPIDedupMessage(t, f, "drop-b", "dedup-api-b")
-	_, err := f.Store.MergeDuplicates(keepA, []int64{dropA}, "batch-a")
+	_, err := f.Store.MergeDuplicates(t.Context(), keepA, []int64{dropA}, "batch-a")
 	require.NoError(err, "merge batch-a")
-	_, err = f.Store.MergeDuplicates(keepB, []int64{dropB}, "batch-b")
+	_, err = f.Store.MergeDuplicates(t.Context(), keepB, []int64{dropB}, "batch-b")
 	require.NoError(err, "merge batch-b")
 
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, f.Store, nil, testLogger())
 
-	planReq := httptest.NewRequest(
+	planReq := httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodPost,
 		"/api/v1/cli/delete-deduped/plan",
 		strings.NewReader(`{"batch_ids":["batch-a","batch-b"]}`),
@@ -1674,7 +1963,8 @@ func TestCLIDeleteDedupedPlansAndExecutesThroughDaemon(t *testing.T) {
 	assert.Equal("batch-b", plan.Batches[1].ID, "batch-b id")
 	assert.Equal(int64(1), plan.Batches[1].Count, "batch-b count")
 
-	executeReq := httptest.NewRequest(
+	executeReq := httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodPost,
 		"/api/v1/cli/delete-deduped",
 		strings.NewReader(`{
@@ -1699,7 +1989,8 @@ func TestCLIDeleteDedupedPlansAndExecutesThroughDaemon(t *testing.T) {
 	assert.Equal(int64(2), executed.BatchCount, "execute batch count")
 
 	var count int
-	err = f.Store.DB().QueryRow(
+	err = f.Store.DB().QueryRowContext(
+		t.Context(),
 		f.Store.Rebind("SELECT COUNT(*) FROM messages WHERE id IN (?, ?)"),
 		dropA,
 		dropB,
@@ -1709,6 +2000,7 @@ func TestCLIDeleteDedupedPlansAndExecutesThroughDaemon(t *testing.T) {
 }
 
 func TestCLIDeleteDedupedRejectsChangedBatchPlan(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -1717,14 +2009,15 @@ func TestCLIDeleteDedupedRejectsChangedBatchPlan(t *testing.T) {
 	dropA := createAPIDedupMessage(t, f, "drop-a", "dedup-api-change-a")
 	keepB := createAPIDedupMessage(t, f, "keep-b", "dedup-api-change-b")
 	dropB := createAPIDedupMessage(t, f, "drop-b", "dedup-api-change-b")
-	_, err := f.Store.MergeDuplicates(keepA, []int64{dropA}, "batch-a")
+	_, err := f.Store.MergeDuplicates(t.Context(), keepA, []int64{dropA}, "batch-a")
 	require.NoError(err, "merge batch-a")
-	_, err = f.Store.MergeDuplicates(keepB, []int64{dropB}, "batch-b")
+	_, err = f.Store.MergeDuplicates(t.Context(), keepB, []int64{dropB}, "batch-b")
 	require.NoError(err, "merge batch-b")
 
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, f.Store, nil, testLogger())
 
-	executeReq := httptest.NewRequest(
+	executeReq := httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodPost,
 		"/api/v1/cli/delete-deduped",
 		strings.NewReader(`{
@@ -1745,7 +2038,8 @@ func TestCLIDeleteDedupedRejectsChangedBatchPlan(t *testing.T) {
 	assert.Equal(http.StatusConflict, executeResp.Code, "execute status: %s", executeResp.Body.String())
 
 	var count int
-	err = f.Store.DB().QueryRow(
+	err = f.Store.DB().QueryRowContext(
+		t.Context(),
 		f.Store.Rebind("SELECT COUNT(*) FROM messages WHERE id IN (?, ?)"),
 		dropA,
 		dropB,
@@ -1755,6 +2049,7 @@ func TestCLIDeleteDedupedRejectsChangedBatchPlan(t *testing.T) {
 }
 
 func TestCLIDeleteDedupedRequiresExpectedBatchesForBatchExecute(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -1763,14 +2058,15 @@ func TestCLIDeleteDedupedRequiresExpectedBatchesForBatchExecute(t *testing.T) {
 	dropA := createAPIDedupMessage(t, f, "drop-a", "dedup-api-require-a")
 	keepB := createAPIDedupMessage(t, f, "keep-b", "dedup-api-require-b")
 	dropB := createAPIDedupMessage(t, f, "drop-b", "dedup-api-require-b")
-	_, err := f.Store.MergeDuplicates(keepA, []int64{dropA}, "batch-a")
+	_, err := f.Store.MergeDuplicates(t.Context(), keepA, []int64{dropA}, "batch-a")
 	require.NoError(err, "merge batch-a")
-	_, err = f.Store.MergeDuplicates(keepB, []int64{dropB}, "batch-b")
+	_, err = f.Store.MergeDuplicates(t.Context(), keepB, []int64{dropB}, "batch-b")
 	require.NoError(err, "merge batch-b")
 
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, f.Store, nil, testLogger())
 
-	executeReq := httptest.NewRequest(
+	executeReq := httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodPost,
 		"/api/v1/cli/delete-deduped",
 		strings.NewReader(`{
@@ -1787,7 +2083,8 @@ func TestCLIDeleteDedupedRequiresExpectedBatchesForBatchExecute(t *testing.T) {
 	assert.Equal(http.StatusBadRequest, executeResp.Code, "execute status: %s", executeResp.Body.String())
 
 	var count int
-	err = f.Store.DB().QueryRow(
+	err = f.Store.DB().QueryRowContext(
+		t.Context(),
 		f.Store.Rebind("SELECT COUNT(*) FROM messages WHERE id IN (?, ?)"),
 		dropA,
 		dropB,
@@ -1811,12 +2108,14 @@ func createAPIDedupMessage(t *testing.T, f *storetest.Fixture, sourceMessageID, 
 }
 
 func TestHandleCLIIdentityAddPreservesErrorEnvelope(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, nil, testLogger())
 
-	req := httptest.NewRequest(
+	req := httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodPost,
 		"/api/v1/cli/identities",
 		strings.NewReader(`{"identifier":"extra@example.com","signal":"manual"}`),
@@ -1837,12 +2136,14 @@ func TestHandleCLIIdentityAddPreservesErrorEnvelope(t *testing.T) {
 }
 
 func TestHandleCLIIdentityAddMissingAccountUsesNotFoundCode(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, nil, testLogger())
 
-	req := httptest.NewRequest(
+	req := httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodPost,
 		"/api/v1/cli/identities",
 		strings.NewReader(`{
@@ -1864,6 +2165,7 @@ func TestHandleCLIIdentityAddMissingAccountUsesNotFoundCode(t *testing.T) {
 }
 
 func TestOperationErrorPoliciesDocumentNotFoundStatus(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	srv := &Server{logger: testLogger()}
 
@@ -1896,11 +2198,12 @@ func TestOperationErrorPoliciesDocumentNotFoundStatus(t *testing.T) {
 }
 
 func TestResolveCLIStatsScopeRejectsMutuallyExclusiveScope(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
 
-	_, err := resolveCLIStatsScope(st, "alice@example.com", "team")
+	_, err := resolveCLIStatsScope(t.Context(), st, "alice@example.com", "team")
 
 	require.Error(err, "resolveCLIStatsScope")
 	assert.Equal(opserr.KindInvalid, opserr.KindOf(err), "error kind")
@@ -1908,6 +2211,7 @@ func TestResolveCLIStatsScopeRejectsMutuallyExclusiveScope(t *testing.T) {
 }
 
 func TestHandleCLISearchCollectionScope(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -1919,13 +2223,14 @@ func TestHandleCLISearchCollectionScope(t *testing.T) {
 		Engine: engine,
 		Logger: testLogger(),
 	})
+	defer func() { require.NoError(srv.Shutdown(context.WithoutCancel(t.Context()))) }()
 
 	src, err := st.GetOrCreateSource("gmail", "alice@example.com")
 	require.NoError(err, "GetOrCreateSource")
 	_, err = st.CreateCollection("Important", "important mail", []int64{src.ID})
 	require.NoError(err, "CreateCollection")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/search?collection=Important&limit=10", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/search?collection=Important&limit=10", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -1948,74 +2253,172 @@ func TestHandleCLISearchCollectionScope(t *testing.T) {
 // completeness probe (a minute on a large archive) or a backfill is running,
 // reporting the background work's state instead of waiting on it.
 func TestHandleCLISearchDoesNotBlockOnIndexBuild(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
-
-	probeRelease := make(chan struct{})
-	backfillEntered := make(chan struct{})
-	backfillRelease := make(chan struct{})
-	st := &mockStore{
-		needsFTSBackfillFunc: func() bool {
-			<-probeRelease // closed channel unblocks both probe calls
-			return true
-		},
-		backfillFTSFunc: func(func(done, total int64)) (int64, error) {
-			close(backfillEntered)
-			<-backfillRelease
-			return 12, nil
-		},
-	}
-	engine := &querytest.MockEngine{
-		SearchFunc: func(ctx context.Context, _ *search.Query, _, _ int) ([]query.MessageSummary, error) {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
+		assert := assert.New(t)
+		probeRelease := make(chan struct{})
+		backfillEntered := make(chan struct{})
+		backfillRelease := make(chan struct{})
+		var probeReleaseOnce sync.Once
+		releaseProbe := func() { probeReleaseOnce.Do(func() { close(probeRelease) }) }
+		var backfillReleaseOnce sync.Once
+		releaseBackfill := func() { backfillReleaseOnce.Do(func() { close(backfillRelease) }) }
+		st := &mockStore{
+			needsFTSBackfillFunc: func() bool { <-probeRelease; return true },
+			backfillFTSFunc: func(func(done, total int64)) (int64, error) {
+				close(backfillEntered)
+				<-backfillRelease
+				return 12, nil
+			},
+		}
+		engine := &querytest.MockEngine{
+			SearchFunc: func(ctx context.Context, _ *search.Query, _, _ int) ([]query.MessageSummary, error) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return []query.MessageSummary{{ID: 1, Subject: "match"}}, nil
+			},
+		}
+		srv := NewServerWithOptions(ServerOptions{
+			Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+			Store:  st, Engine: engine, Logger: testLogger(), RequestTimeout: 5 * time.Millisecond,
+		})
+		defer func() {
+			releaseProbe()
+			releaseBackfill()
+			require.NoError(srv.Shutdown(t.Context()), "shutdown")
+			synctest.Wait()
+		}()
+		searchIndexState := func() string {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/search?q=hello&limit=10", nil)
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, req)
+			require.Equal(http.StatusOK, w.Code, "status: %s", w.Body.String())
+			var resp struct {
+				Results []struct {
+					Subject string `json:"subject"`
+				} `json:"results"`
+				IndexBuilt bool   `json:"index_built"`
+				IndexState string `json:"index_state"`
 			}
-			return []query.MessageSummary{{ID: 1, Subject: "match"}}, nil
+			require.NoError(json.NewDecoder(w.Body).Decode(&resp), "decode response")
+			require.Len(resp.Results, 1, "results")
+			assert.Equal("match", resp.Results[0].Subject, "subject")
+			assert.False(resp.IndexBuilt, "index_built is a pre-0.18 synchronous-build field")
+			return resp.IndexState
+		}
+		assert.Equal("checking", searchIndexState(), "state while the probe runs")
+		releaseProbe()
+		synctest.Wait()
+		<-backfillEntered
+		assert.Equal("building", searchIndexState(), "state while the backfill runs")
+		releaseBackfill()
+		synctest.Wait()
+		assert.True(srv.ftsIndexComplete.Load(), "backfill completion must set the memo flag")
+		assert.Empty(searchIndexState(), "state once the index is complete")
+	})
+}
+
+func TestHandleCLISearchDeletionScope(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		rawScope  string
+		wantScope search.DeletionScope
+	}{
+		{name: "default_active", wantScope: search.DeletionScopeActive},
+		{name: "explicit_active", rawScope: "active", wantScope: search.DeletionScopeActive},
+		{name: "deleted", rawScope: "deleted", wantScope: search.DeletionScopeDeleted},
+		{name: "any", rawScope: "any", wantScope: search.DeletionScopeAny},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotScope search.DeletionScope
+			engine := &querytest.MockEngine{
+				SearchFunc: func(_ context.Context, q *search.Query, _, _ int) ([]query.MessageSummary, error) {
+					gotScope = q.DeletionScope
+					return nil, nil
+				},
+			}
+			srv := NewServerWithOptions(ServerOptions{
+				Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+				Store:  &mockStore{}, Engine: engine, Logger: testLogger(),
+			})
+			srv.ftsIndexComplete.Store(true)
+			target := "/api/v1/cli/search?q=scope"
+			if tt.rawScope != "" {
+				target += "&deletion_scope=" + tt.rawScope
+			}
+			resp := httptest.NewRecorder()
+			srv.Router().ServeHTTP(resp, httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, nil))
+			require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+			assert.Equal(t, tt.wantScope, gotScope)
+		})
+	}
+}
+
+func TestHandleCLISearchHasMore(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		matches  int
+		wantMore bool
+	}{
+		{name: "exact_50", matches: 50},
+		{name: "overflow_50", matches: 51, wantMore: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert, require := assert.New(t), require.New(t)
+			engine := &querytest.MockEngine{
+				SearchFunc: func(_ context.Context, _ *search.Query, limit, _ int) ([]query.MessageSummary, error) {
+					assert.Equal(51, limit, "probe one row past the page")
+					rows := make([]query.MessageSummary, tc.matches)
+					for i := range rows {
+						rows[i].ID = int64(i + 1)
+					}
+					return rows, nil
+				},
+			}
+			srv := NewServerWithOptions(ServerOptions{
+				Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+				Store:  &mockStore{}, Engine: engine, Logger: testLogger(),
+			})
+			srv.ftsIndexComplete.Store(true)
+			resp := httptest.NewRecorder()
+			srv.Router().ServeHTTP(resp, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/search?q=scope&limit=50", nil))
+			require.Equal(http.StatusOK, resp.Code, resp.Body.String())
+			var page struct {
+				Results []json.RawMessage `json:"results"`
+				HasMore bool              `json:"has_more"`
+			}
+			require.NoError(json.Unmarshal(resp.Body.Bytes(), &page))
+			assert.Len(page.Results, 50)
+			assert.Equal(tc.wantMore, page.HasMore)
+		})
+	}
+}
+
+func TestHandleCLISearchRejectsInvalidDeletionScope(t *testing.T) {
+	t.Parallel()
+	called := false
+	engine := &querytest.MockEngine{
+		SearchFunc: func(context.Context, *search.Query, int, int) ([]query.MessageSummary, error) {
+			called = true
+			return nil, nil
 		},
 	}
 	srv := NewServerWithOptions(ServerOptions{
-		Config:         &config.Config{Server: config.ServerConfig{APIPort: 8080}},
-		Store:          st,
-		Engine:         engine,
-		Logger:         testLogger(),
-		RequestTimeout: 5 * time.Millisecond,
+		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+		Store:  &mockStore{}, Engine: engine, Logger: testLogger(),
 	})
+	srv.ftsIndexComplete.Store(true)
+	resp := httptest.NewRecorder()
+	srv.Router().ServeHTTP(resp, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"/api/v1/cli/search?q=scope&deletion_scope=bogus", nil))
 
-	searchIndexState := func() string {
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/search?q=hello&limit=10", nil)
-		w := httptest.NewRecorder()
-		srv.Router().ServeHTTP(w, req)
-		require.Equal(http.StatusOK, w.Code, "status: %s", w.Body.String())
-		var resp struct {
-			Results []struct {
-				Subject string `json:"subject"`
-			} `json:"results"`
-			IndexBuilt bool   `json:"index_built"`
-			IndexState string `json:"index_state"`
-		}
-		require.NoError(json.NewDecoder(w.Body).Decode(&resp), "decode response")
-		require.Len(resp.Results, 1, "results")
-		assert.Equal("match", resp.Results[0].Subject, "subject")
-		assert.False(resp.IndexBuilt, "index_built is a pre-0.18 synchronous-build field")
-		return resp.IndexState
-	}
-
-	// The full probe is blocked and the quick tail-check found nothing, so
-	// the first search answers instantly and quietly.
-	assert.Equal("checking", searchIndexState(), "state while the probe runs")
-
-	close(probeRelease)
-	select {
-	case <-backfillEntered:
-	case <-time.After(time.Second):
-		require.FailNow("background worker never reached the backfill")
-	}
-	assert.Equal("building", searchIndexState(), "state while the backfill runs")
-
-	close(backfillRelease)
-	require.Eventually(func() bool { return srv.ftsIndexComplete.Load() },
-		time.Second, 5*time.Millisecond, "backfill completion must set the memo flag")
-	assert.Empty(searchIndexState(), "state once the index is complete")
+	assert.Equal(t, http.StatusBadRequest, resp.Code, resp.Body.String())
+	assert.False(t, called, "invalid scope must be rejected before search")
 }
 
 // TestHandleCLISearchProbeDiscardsResultStaleAfterRebuild reproduces the
@@ -2026,58 +2429,61 @@ func TestHandleCLISearchDoesNotBlockOnIndexBuild(t *testing.T) {
 // the rebuild fails, so re-memoizing complete=true would make later searches
 // trust an index the rebuild left partial.
 func TestHandleCLISearchProbeDiscardsResultStaleAfterRebuild(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
+		assert := assert.New(t)
 
-	probeEntered := make(chan struct{})
-	releaseProbe := make(chan struct{})
-	st := &mockStore{
-		needsFTSBackfillFunc: func() bool {
-			close(probeEntered)
-			<-releaseProbe
-			return false // observed the PRE-rebuild, complete index
-		},
-		rebuildFTSFunc: func(func(done, total int64)) (int64, error) {
-			return 0, errors.New("rebuild exploded mid-batch")
-		},
-	}
-	engine := &querytest.MockEngine{
-		SearchFunc: func(context.Context, *search.Query, int, int) ([]query.MessageSummary, error) {
-			return nil, nil
-		},
-	}
-	srv := NewServerWithOptions(ServerOptions{
-		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
-		Store:  st,
-		Engine: engine,
-		Logger: testLogger(),
+		probeEntered := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseProbe) }) }
+		st := &mockStore{
+			needsFTSBackfillFunc: func() bool {
+				close(probeEntered)
+				<-releaseProbe
+				return false // observed the PRE-rebuild, complete index
+			},
+			rebuildFTSFunc: func(func(done, total int64)) (int64, error) {
+				return 0, errors.New("rebuild exploded mid-batch")
+			},
+		}
+		engine := &querytest.MockEngine{
+			SearchFunc: func(context.Context, *search.Query, int, int) ([]query.MessageSummary, error) {
+				return nil, nil
+			},
+		}
+		srv := NewServerWithOptions(ServerOptions{
+			Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+			Store:  st,
+			Engine: engine,
+			Logger: testLogger(),
+		})
+		defer func() { release(); require.NoError(srv.Shutdown(t.Context()), "shutdown"); synctest.Wait() }()
+
+		// First search spawns the ensure worker, which blocks inside the probe.
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/search?q=hello", nil)
+		w := httptest.NewRecorder()
+		srv.Router().ServeHTTP(w, req)
+		require.Equal(http.StatusOK, w.Code, "search status: %s", w.Body.String())
+		synctest.Wait()
+		<-probeEntered
+
+		// A rebuild starts and fails while the probe is still scanning.
+		resp := servePOSTTestRequest(t.Context(), srv, "/api/v1/cli/rebuild-fts")
+		requireNDJSONResponse(t, resp)
+		_ = decodeNDJSONEvents[cliRebuildFTSEvent](t, resp.Body)
+		require.False(srv.ftsIndexComplete.Load(),
+			"precondition: a failed rebuild leaves the completeness flag cleared")
+
+		// The probe finishes with its pre-rebuild observation; the worker must
+		// discard it rather than re-memoize complete=true over the failed rebuild.
+		release()
+		synctest.Wait()
+		require.False(srv.ftsEnsureRunning.Load(), "ensure worker must finish")
+		assert.False(srv.ftsIndexComplete.Load(),
+			"a probe result observed before a rebuild must not be memoized")
 	})
-
-	// First search spawns the ensure worker, which blocks inside the probe.
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/search?q=hello", nil)
-	w := httptest.NewRecorder()
-	srv.Router().ServeHTTP(w, req)
-	require.Equal(http.StatusOK, w.Code, "search status: %s", w.Body.String())
-	select {
-	case <-probeEntered:
-	case <-time.After(time.Second):
-		require.FailNow("the search never spawned the FTS completeness probe")
-	}
-
-	// A rebuild starts and fails while the probe is still scanning.
-	resp := servePOSTTestRequest(srv, "/api/v1/cli/rebuild-fts")
-	requireNDJSONResponse(t, resp)
-	_ = decodeNDJSONEvents[cliRebuildFTSEvent](t, resp.Body)
-	require.False(srv.ftsIndexComplete.Load(),
-		"precondition: a failed rebuild leaves the completeness flag cleared")
-
-	// The probe finishes with its pre-rebuild observation; the worker must
-	// discard it rather than re-memoize complete=true over the failed rebuild.
-	close(releaseProbe)
-	require.Eventually(func() bool { return !srv.ftsEnsureRunning.Load() },
-		time.Second, 5*time.Millisecond, "ensure worker must finish")
-	assert.False(srv.ftsIndexComplete.Load(),
-		"a probe result observed before a rebuild must not be memoized")
 }
 
 // TestHandleCLISearchProbeRefusesMemoizeDuringRebuild covers the second
@@ -2087,58 +2493,58 @@ func TestHandleCLISearchProbeDiscardsResultStaleAfterRebuild(t *testing.T) {
 // A "complete" observation under an odd generation must not be memoized —
 // here the rebuild is still running when the probe finishes, then fails.
 func TestHandleCLISearchProbeRefusesMemoizeDuringRebuild(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
+		assert := assert.New(t)
 
-	rebuildEntered := make(chan struct{})
-	releaseRebuild := make(chan struct{})
-	st := &mockStore{
-		needsFTSBackfill: false, // probe sees the pre-clear "complete" index
-		rebuildFTSFunc: func(func(done, total int64)) (int64, error) {
-			close(rebuildEntered)
-			<-releaseRebuild
-			return 0, errors.New("rebuild exploded mid-batch")
-		},
-	}
-	engine := &querytest.MockEngine{
-		SearchFunc: func(context.Context, *search.Query, int, int) ([]query.MessageSummary, error) {
-			return nil, nil
-		},
-	}
-	srv := newCLIHandlerTestServer(st)
-	srv.SetAnalyticsEngine(engine, srv.AnalyticsMode())
+		rebuildEntered := make(chan struct{})
+		releaseRebuild := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseRebuild) }) }
+		st := &mockStore{
+			needsFTSBackfill: false, // probe sees the pre-clear "complete" index
+			rebuildFTSFunc: func(func(done, total int64)) (int64, error) {
+				close(rebuildEntered)
+				<-releaseRebuild
+				return 0, errors.New("rebuild exploded mid-batch")
+			},
+		}
+		engine := &querytest.MockEngine{
+			SearchFunc: func(context.Context, *search.Query, int, int) ([]query.MessageSummary, error) {
+				return nil, nil
+			},
+		}
+		srv := newCLIHandlerTestServer(st)
+		srv.SetAnalyticsEngine(engine, srv.AnalyticsMode())
+		defer func() { release(); require.NoError(srv.Shutdown(t.Context()), "shutdown"); synctest.Wait() }()
 
-	rebuildDone := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		rebuildDone <- servePOSTTestRequest(srv, "/api/v1/cli/rebuild-fts")
-	}()
-	select {
-	case <-rebuildEntered:
-	case <-time.After(time.Second):
-		require.FailNow("rebuild never started")
-	}
+		rebuildDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			rebuildDone <- servePOSTTestRequest(t.Context(), srv, "/api/v1/cli/rebuild-fts")
+		}()
+		synctest.Wait()
+		<-rebuildEntered
 
-	// A search arrives while the rebuild is mid-flight; its ensure worker
-	// probes the (snapshot-wise still complete) index.
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/search?q=hello", nil)
-	w := httptest.NewRecorder()
-	srv.Router().ServeHTTP(w, req)
-	require.Equal(http.StatusOK, w.Code, "search status: %s", w.Body.String())
-	require.Eventually(func() bool { return !srv.ftsEnsureRunning.Load() },
-		time.Second, 5*time.Millisecond, "ensure worker must finish")
+		// A search arrives while the rebuild is mid-flight; its ensure worker
+		// probes the (snapshot-wise still complete) index.
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/search?q=hello", nil)
+		w := httptest.NewRecorder()
+		srv.Router().ServeHTTP(w, req)
+		require.Equal(http.StatusOK, w.Code, "search status: %s", w.Body.String())
+		synctest.Wait()
+		require.False(srv.ftsEnsureRunning.Load(), "ensure worker must finish")
 
-	assert.False(srv.ftsIndexComplete.Load(),
-		"a probe observation made while a rebuild is mid-flight must not be memoized")
+		assert.False(srv.ftsIndexComplete.Load(),
+			"a probe observation made while a rebuild is mid-flight must not be memoized")
 
-	close(releaseRebuild)
-	select {
-	case resp := <-rebuildDone:
+		release()
+		synctest.Wait()
+		resp := <-rebuildDone
 		requireNDJSONResponse(t, resp)
-	case <-time.After(time.Second):
-		require.FailNow("rebuild request did not finish")
-	}
-	assert.False(srv.ftsIndexComplete.Load(),
-		"the failed rebuild must leave the completeness flag cleared")
+		assert.False(srv.ftsIndexComplete.Load(),
+			"the failed rebuild must leave the completeness flag cleared")
+	})
 }
 
 // TestHandleCLISearchQuickCheckReportsBuildingImmediately verifies that when
@@ -2147,6 +2553,7 @@ func TestHandleCLISearchProbeRefusesMemoizeDuringRebuild(t *testing.T) {
 // results right away instead of staying silent for the minutes the full
 // completeness probe can take (roborev finding on 2328a4f).
 func TestHandleCLISearchQuickCheckReportsBuildingImmediately(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	probeRelease := make(chan struct{})
 	t.Cleanup(func() { close(probeRelease) })
@@ -2169,7 +2576,7 @@ func TestHandleCLISearchQuickCheckReportsBuildingImmediately(t *testing.T) {
 		Logger: testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/search?q=hello", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/search?q=hello", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 	require.Equal(http.StatusOK, w.Code, "status: %s", w.Body.String())
@@ -2182,54 +2589,140 @@ func TestHandleCLISearchQuickCheckReportsBuildingImmediately(t *testing.T) {
 		"a stale tail must be reported as building on the first response")
 }
 
-func TestHandleCLISearchBackfillUsesOperationGate(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
-	gate := NewSerialOperationGate()
-	releaseGate, ok := gate.BeginWork()
-	require.True(ok, "occupy operation gate")
+type recordingBackfillStoreBackend interface {
+	MessageStore
+	CLIStore
+	ContextCLIStore
+	searchMetadataProvider
+}
 
-	backfillStarted := make(chan struct{}, 1)
-	st := &mockStore{
-		needsFTSBackfill: true,
-		backfillFTSFunc: func(func(done, total int64)) (int64, error) {
-			backfillStarted <- struct{}{}
-			return 1, nil
-		},
+type recordingBackfillStore struct {
+	recordingBackfillStoreBackend
+
+	started  chan struct{}
+	postgres bool
+}
+
+func (s *recordingBackfillStore) IsPostgreSQL() bool { return s.postgres }
+
+func (s *recordingBackfillStore) NeedsFTSBackfillQuick() bool {
+	return s.NeedsFTSBackfillQuickContext(context.Background())
+}
+func (s *recordingBackfillStore) NeedsFTSBackfillQuickContext(ctx context.Context) bool {
+	return true
+}
+func (*recordingBackfillStore) NeedsFTSBackfillContext(ctx context.Context) (bool, error) {
+	return true, ctx.Err()
+}
+func (s *recordingBackfillStore) BackfillFTSContext(ctx context.Context, _ func(int64, int64)) (int64, error) {
+	s.started <- struct{}{}
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+func TestStartupSearchRepair(t *testing.T) {
+	for _, postgres := range []bool{false, true} {
+		t.Run(strconv.FormatBool(postgres), func(t *testing.T) {
+			require := require.New(t)
+			st := &recordingBackfillStore{recordingBackfillStoreBackend: testutil.NewTestStore(t), started: make(chan struct{}, 1), postgres: postgres}
+			srv := NewServerWithOptions(ServerOptions{Config: &config.Config{}, Store: st, Logger: testLogger()})
+			listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+			require.NoError(err)
+			done := make(chan error, 1)
+			go func() { done <- srv.StartOnListener(listener) }()
+			t.Cleanup(func() {
+				_ = srv.Shutdown(context.WithoutCancel(t.Context()))
+				<-done
+			})
+			require.NoError(srv.WaitStarted(t.Context()))
+			if postgres {
+				require.Eventually(func() bool { return len(st.started) == 1 }, 5*time.Second, time.Millisecond)
+			}
+			require.NoError(srv.Shutdown(context.WithoutCancel(t.Context())))
+			if !postgres {
+				assert.Empty(t, st.started)
+			}
+		})
 	}
-	engine := &querytest.MockEngine{
-		SearchFunc: func(context.Context, *search.Query, int, int) ([]query.MessageSummary, error) {
-			return []query.MessageSummary{{ID: 1, Subject: "match"}}, nil
-		},
-	}
-	srv := NewServerWithOptions(ServerOptions{
-		Config:        &config.Config{Server: config.ServerConfig{APIPort: 8080}},
-		Store:         st,
-		Engine:        engine,
-		Logger:        testLogger(),
-		OperationGate: gate,
+}
+
+func TestSearchRepairBlocksIdleAndStopsOnShutdown(t *testing.T) {
+	base := testutil.NewTestStore(t)
+	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
+		gate := NewSerialOperationGate()
+		idle := newIdleTrackerFixture(t, 20*time.Millisecond)
+		st := &recordingBackfillStore{recordingBackfillStoreBackend: base, started: make(chan struct{}, 1)}
+		srv := NewServerWithOptions(ServerOptions{Config: &config.Config{}, Store: st, Logger: testLogger(), OperationGate: gate, IdleTracker: idle.tracker})
+		defer srv.cancelImports()
+		srv.ensureCLISearchIndexAsync(bindCLIStoreContext(t.Context(), st), true)
+		synctest.Wait()
+		require.NotEmpty(st.started, "backfill did not start")
+		idle.run(t)
+		idle.requireNotFiredWithin(t, 35*time.Millisecond, "idle fired while search repair was active")
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		require.NoError(srv.Shutdown(ctx), "shutdown must cancel the running backfill")
+		idle.requireFiredWithin(t, 80*time.Millisecond, "idle did not fire after search repair")
 	})
+}
 
-	// The search itself must not queue behind the held gate.
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/search?q=hello&limit=10", nil)
-	resp := httptest.NewRecorder()
-	srv.Router().ServeHTTP(resp, req)
-	assert.Equal(http.StatusOK, resp.Code, "status: %s", resp.Body.String())
+func TestHandleCLISearchBackfillUsesOperationGate(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
+		assert := assert.New(t)
+		gate := NewSerialOperationGate()
+		releaseGate, ok := gate.BeginWork()
+		require.True(ok, "occupy operation gate")
 
-	select {
-	case <-backfillStarted:
-		assert.Fail("backfill started while operation gate was occupied")
-	case <-time.After(40 * time.Millisecond):
-	}
+		backfillStarted := make(chan struct{}, 1)
+		st := &mockStore{
+			needsFTSBackfill: true,
+			backfillFTSFunc: func(func(done, total int64)) (int64, error) {
+				backfillStarted <- struct{}{}
+				return 1, nil
+			},
+		}
+		engine := &querytest.MockEngine{
+			SearchFunc: func(context.Context, *search.Query, int, int) ([]query.MessageSummary, error) {
+				return []query.MessageSummary{{ID: 1, Subject: "match"}}, nil
+			},
+		}
+		srv := NewServerWithOptions(ServerOptions{
+			Config:        &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+			Store:         st,
+			Engine:        engine,
+			Logger:        testLogger(),
+			OperationGate: gate,
+		})
+		defer func() { require.NoError(srv.Shutdown(t.Context()), "shutdown"); synctest.Wait() }()
 
-	releaseGate()
-	select {
-	case <-backfillStarted:
-	case <-time.After(500 * time.Millisecond):
-		require.FailNow("backfill did not start after gate release")
-	}
-	require.Eventually(func() bool { return srv.ftsIndexComplete.Load() },
-		time.Second, 5*time.Millisecond, "backfill completion must set the memo flag")
+		// The search itself must not queue behind the held gate.
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/search?q=hello&limit=10", nil)
+		resp := httptest.NewRecorder()
+		srv.Router().ServeHTTP(resp, req)
+		assert.Equal(http.StatusOK, resp.Code, "status: %s", resp.Body.String())
+
+		synctest.Wait()
+		assert.Empty(backfillStarted, "backfill started while operation gate was occupied")
+
+		// The full probe found a gap, but rebuilding still waits for sync.
+		queuedReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/search?q=hello", nil)
+		queuedResp := httptest.NewRecorder()
+		srv.Router().ServeHTTP(queuedResp, queuedReq)
+		require.Equal(http.StatusOK, queuedResp.Code)
+		var queued struct {
+			IndexState string `json:"index_state"`
+		}
+		require.NoError(json.NewDecoder(queuedResp.Body).Decode(&queued))
+		assert.Equal("building", queued.IndexState, "known gaps must be visible while rebuilding is queued")
+
+		releaseGate()
+		synctest.Wait()
+		assert.NotEmpty(backfillStarted, "backfill did not start after gate release")
+		assert.True(srv.ftsIndexComplete.Load(), "backfill completion must set the memo flag")
+	})
 }
 
 // TestHandleCLISearchMemoizesFTSComplete verifies that once the FTS index is
@@ -2237,37 +2730,41 @@ func TestHandleCLISearchBackfillUsesOperationGate(t *testing.T) {
 // NeedsFTSBackfill probe (an anti-join that scans every message on a healthy
 // index). This is the fix for the CLI-search-slow-vs-fast-search divergence.
 func TestHandleCLISearchMemoizesFTSComplete(t *testing.T) {
-	assert := assert.New(t)
-	st := &mockStore{needsFTSBackfill: false}
-	engine := &querytest.MockEngine{
-		SearchFunc: func(context.Context, *search.Query, int, int) ([]query.MessageSummary, error) {
-			return []query.MessageSummary{{ID: 1, Subject: "match"}}, nil
-		},
-	}
-	srv := NewServerWithOptions(ServerOptions{
-		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
-		Store:  st,
-		Engine: engine,
-		Logger: testLogger(),
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		assert := assert.New(t)
+		st := &mockStore{needsFTSBackfill: false}
+		engine := &querytest.MockEngine{
+			SearchFunc: func(context.Context, *search.Query, int, int) ([]query.MessageSummary, error) {
+				return []query.MessageSummary{{ID: 1, Subject: "match"}}, nil
+			},
+		}
+		srv := NewServerWithOptions(ServerOptions{
+			Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+			Store:  st,
+			Engine: engine,
+			Logger: testLogger(),
+		})
+		defer func() { require.NoError(t, srv.Shutdown(t.Context()), "shutdown"); synctest.Wait() }()
+
+		doSearch := func() {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/search?q=hello&limit=10", nil)
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, req)
+			assert.Equal(http.StatusOK, w.Code, "status: %s", w.Body.String())
+		}
+
+		doSearch()
+		// The probe runs in a background worker now; wait for it to confirm
+		// completeness before checking that later searches skip it.
+		synctest.Wait()
+		assert.True(srv.ftsIndexComplete.Load(), "probe must confirm the index complete")
+		doSearch()
+		doSearch()
+
+		assert.Equal(int32(1), st.needsFTSBackfillCalls.Load(),
+			"NeedsFTSBackfill should be probed once, then memoized")
 	})
-
-	doSearch := func() {
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/search?q=hello&limit=10", nil)
-		w := httptest.NewRecorder()
-		srv.Router().ServeHTTP(w, req)
-		assert.Equal(http.StatusOK, w.Code, "status: %s", w.Body.String())
-	}
-
-	doSearch()
-	// The probe runs in a background worker now; wait for it to confirm
-	// completeness before checking that later searches skip it.
-	require.Eventually(t, func() bool { return srv.ftsIndexComplete.Load() },
-		time.Second, 5*time.Millisecond, "probe must confirm the index complete")
-	doSearch()
-	doSearch()
-
-	assert.Equal(int32(1), st.needsFTSBackfillCalls.Load(),
-		"NeedsFTSBackfill should be probed once, then memoized")
 }
 
 // TestHandleCLISearchReportsProbeInAuthenticatedHealth verifies that while
@@ -2275,59 +2772,60 @@ func TestHandleCLISearchMemoizesFTSComplete(t *testing.T) {
 // completeness probe, authenticated /health tells clients what the daemon is
 // doing instead of reporting it idle.
 func TestHandleCLISearchReportsProbeInAuthenticatedHealth(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
+		assert := assert.New(t)
 
-	probeEntered := make(chan struct{})
-	releaseProbe := make(chan struct{})
-	st := &mockStore{needsFTSBackfillFunc: func() bool {
-		close(probeEntered)
-		<-releaseProbe
-		return false
-	}}
-	engine := &querytest.MockEngine{
-		SearchFunc: func(context.Context, *search.Query, int, int) ([]query.MessageSummary, error) {
-			return nil, nil
-		},
-	}
-	srv := NewServerWithOptions(ServerOptions{
-		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080, APIKey: "secret-key"}},
-		Store:  st,
-		Engine: engine,
-		Logger: testLogger(),
-	})
+		probeEntered := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseProbe) }) }
+		st := &mockStore{needsFTSBackfillFunc: func() bool {
+			close(probeEntered)
+			<-releaseProbe
+			return false
+		}}
+		engine := &querytest.MockEngine{
+			SearchFunc: func(context.Context, *search.Query, int, int) ([]query.MessageSummary, error) {
+				return nil, nil
+			},
+		}
+		srv := NewServerWithOptions(ServerOptions{
+			Config: &config.Config{Server: config.ServerConfig{APIPort: 8080, APIKey: "secret-key"}},
+			Store:  st,
+			Engine: engine,
+			Logger: testLogger(),
+		})
+		defer func() { release(); require.NoError(srv.Shutdown(t.Context()), "shutdown"); synctest.Wait() }()
 
-	// The first search spawns the probe worker and returns without waiting.
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/search?q=hello", nil)
-	req.Header.Set("X-Api-Key", "secret-key")
-	w := httptest.NewRecorder()
-	srv.Router().ServeHTTP(w, req)
-	assert.Equal(http.StatusOK, w.Code, "search status: %s", w.Body.String())
+		// The first search spawns the probe worker and returns without waiting.
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/search?q=hello", nil)
+		req.Header.Set("X-Api-Key", "secret-key")
+		w := httptest.NewRecorder()
+		srv.Router().ServeHTTP(w, req)
+		assert.Equal(http.StatusOK, w.Code, "search status: %s", w.Body.String())
 
-	select {
-	case <-probeEntered:
-	case <-time.After(time.Second):
-		require.FailNow("the search never spawned the FTS completeness probe")
-	}
+		synctest.Wait()
 
-	healthReq := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
-	healthReq.Header.Set("X-Api-Key", "secret-key")
-	healthResp := httptest.NewRecorder()
-	srv.Router().ServeHTTP(healthResp, healthReq)
-	require.Equal(http.StatusOK, healthResp.Code, "health status")
-	var health HealthResponse
-	require.NoError(json.Unmarshal(healthResp.Body.Bytes(), &health), "decode health body")
-	require.NotNil(health.Operation, "health must report the running probe")
-	assert.True(health.Operation.Busy, "probe must report busy")
-	assert.Equal("checking the search index", health.Operation.Label, "probe label")
-	assert.NotNil(health.Operation.StartedAt, "probe start time")
+		healthReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/health", nil)
+		healthReq.Header.Set("X-Api-Key", "secret-key")
+		healthResp := httptest.NewRecorder()
+		srv.Router().ServeHTTP(healthResp, healthReq)
+		require.Equal(http.StatusOK, healthResp.Code, "health status")
+		var health HealthResponse
+		require.NoError(json.Unmarshal(healthResp.Body.Bytes(), &health), "decode health body")
+		require.NotNil(health.Operation, "health must report the running probe")
+		assert.True(health.Operation.Busy, "probe must report busy")
+		assert.Equal("checking the search index", health.Operation.Label, "probe label")
+		assert.NotNil(health.Operation.StartedAt, "probe start time")
 
-	close(releaseProbe)
-	require.Eventually(func() bool {
+		release()
+		synctest.Wait()
 		_, _, active := srv.currentActivity()
-		return !active && srv.ftsIndexComplete.Load()
-	}, time.Second, 5*time.Millisecond,
-		"activity must clear and the memo flag must set once the probe finishes")
+		assert.False(active, "activity must clear once the probe finishes")
+		assert.True(srv.ftsIndexComplete.Load(), "probe must set the memo flag")
+	})
 }
 
 // TestHandleCLISearchBackfillProgressUpdatesActivityLabel verifies the
@@ -2335,43 +2833,48 @@ func TestHandleCLISearchReportsProbeInAuthenticatedHealth(t *testing.T) {
 // label, so clients polling /health see live counts rather than a static
 // gate label.
 func TestHandleCLISearchBackfillProgressUpdatesActivityLabel(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
+		assert := assert.New(t)
 
-	st := &mockStore{needsFTSBackfill: true}
-	engine := &querytest.MockEngine{
-		SearchFunc: func(context.Context, *search.Query, int, int) ([]query.MessageSummary, error) {
-			return nil, nil
-		},
-	}
-	srv := NewServerWithOptions(ServerOptions{
-		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
-		Store:  st,
-		Engine: engine,
-		Logger: testLogger(),
+		st := &mockStore{needsFTSBackfill: true}
+		engine := &querytest.MockEngine{
+			SearchFunc: func(context.Context, *search.Query, int, int) ([]query.MessageSummary, error) {
+				return nil, nil
+			},
+		}
+		srv := NewServerWithOptions(ServerOptions{
+			Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+			Store:  st,
+			Engine: engine,
+			Logger: testLogger(),
+		})
+		defer func() { require.NoError(srv.Shutdown(t.Context()), "shutdown"); synctest.Wait() }()
+
+		var labelDuringBackfill string
+		st.backfillFTSFunc = func(progress func(done, total int64)) (int64, error) {
+			progress(2, 4)
+			labelDuringBackfill, _, _ = srv.currentActivity()
+			return 4, nil
+		}
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/search?q=hello", nil)
+		w := httptest.NewRecorder()
+		srv.Router().ServeHTTP(w, req)
+		require.Equal(http.StatusOK, w.Code, "search status: %s", w.Body.String())
+
+		synctest.Wait()
+		require.True(srv.ftsIndexComplete.Load(), "background backfill must complete")
+		assert.Equal("building the search index (2/4 messages)", labelDuringBackfill,
+			"activity label must carry backfill progress")
+		_, _, active := srv.currentActivity()
+		assert.False(active, "activity must be cleared once the backfill finishes")
 	})
-
-	var labelDuringBackfill string
-	st.backfillFTSFunc = func(progress func(done, total int64)) (int64, error) {
-		progress(2, 4)
-		labelDuringBackfill, _, _ = srv.currentActivity()
-		return 4, nil
-	}
-
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/search?q=hello", nil)
-	w := httptest.NewRecorder()
-	srv.Router().ServeHTTP(w, req)
-	require.Equal(http.StatusOK, w.Code, "search status: %s", w.Body.String())
-
-	require.Eventually(func() bool { return srv.ftsIndexComplete.Load() },
-		time.Second, 5*time.Millisecond, "background backfill must complete")
-	assert.Equal("building the search index (2/4 messages)", labelDuringBackfill,
-		"activity label must carry backfill progress")
-	_, _, active := srv.currentActivity()
-	assert.False(active, "activity must be cleared once the backfill finishes")
 }
 
 func TestHandleCLIRebuildFTSStreamsProgress(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := &mockStore{
@@ -2383,7 +2886,7 @@ func TestHandleCLIRebuildFTSStreamsProgress(t *testing.T) {
 	}
 	srv := newCLIHandlerTestServer(st)
 
-	resp := servePOSTTestRequest(srv, "/api/v1/cli/rebuild-fts")
+	resp := servePOSTTestRequest(t.Context(), srv, "/api/v1/cli/rebuild-fts")
 
 	requireNDJSONResponse(t, resp)
 	events := decodeNDJSONEvents[cliRebuildFTSEvent](t, resp.Body)
@@ -2403,6 +2906,7 @@ func TestHandleCLIRebuildFTSStreamsProgress(t *testing.T) {
 // searches re-probe instead of trusting a stale cache) and re-set only after a
 // successful rebuild.
 func TestHandleCLIRebuildFTSInvalidatesCompletenessCache(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 
 	var duringRebuild bool
@@ -2417,7 +2921,7 @@ func TestHandleCLIRebuildFTSInvalidatesCompletenessCache(t *testing.T) {
 		return 1, nil
 	}
 
-	resp := servePOSTTestRequest(srv, "/api/v1/cli/rebuild-fts")
+	resp := servePOSTTestRequest(t.Context(), srv, "/api/v1/cli/rebuild-fts")
 	requireNDJSONResponse(t, resp)
 	_ = decodeNDJSONEvents[cliRebuildFTSEvent](t, resp.Body)
 
@@ -2429,6 +2933,7 @@ func TestHandleCLIRebuildFTSInvalidatesCompletenessCache(t *testing.T) {
 // rebuild leaves the completeness flag cleared, so later CLI searches re-detect
 // the (possibly incomplete) index instead of trusting a stale cache.
 func TestHandleCLIRebuildFTSFailureLeavesCacheInvalidated(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 
 	st := &mockStore{
@@ -2439,7 +2944,7 @@ func TestHandleCLIRebuildFTSFailureLeavesCacheInvalidated(t *testing.T) {
 	srv := newCLIHandlerTestServer(st)
 	srv.ftsIndexComplete.Store(true)
 
-	resp := servePOSTTestRequest(srv, "/api/v1/cli/rebuild-fts")
+	resp := servePOSTTestRequest(t.Context(), srv, "/api/v1/cli/rebuild-fts")
 	requireNDJSONResponse(t, resp)
 	_ = decodeNDJSONEvents[cliRebuildFTSEvent](t, resp.Body)
 
@@ -2448,6 +2953,7 @@ func TestHandleCLIRebuildFTSFailureLeavesCacheInvalidated(t *testing.T) {
 }
 
 func TestHandleCLIRebuildFTSFlushesProgressThroughMiddleware(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	releaseComplete := make(chan struct{})
@@ -2474,8 +2980,14 @@ func TestHandleCLIRebuildFTSFlushesProgressThroughMiddleware(t *testing.T) {
 	respCh := make(chan *http.Response, 1)
 	errCh := make(chan error, 1)
 	go func() {
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, httpSrv.URL+"/api/v1/cli/rebuild-fts", nil)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		request.Header.Set("Content-Type", "application/json")
 		//nolint:bodyclose // The test closes the streaming body after decoding it.
-		resp, err := http.Post(httpSrv.URL+"/api/v1/cli/rebuild-fts", "application/json", nil)
+		resp, err := http.DefaultClient.Do(request)
 		if err != nil {
 			errCh <- err
 			return
@@ -2488,7 +3000,7 @@ func TestHandleCLIRebuildFTSFlushesProgressThroughMiddleware(t *testing.T) {
 	case resp = <-respCh:
 	case err := <-errCh:
 		require.NoError(err, "post rebuild-fts")
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(5 * time.Second):
 		require.FailNow("rebuild-fts response did not flush before completion")
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -2511,7 +3023,7 @@ func TestHandleCLIRebuildFTSFlushesProgressThroughMiddleware(t *testing.T) {
 	case event = <-decodeCh:
 	case err := <-decodeErrCh:
 		require.NoError(err, "decode first progress event")
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(5 * time.Second):
 		require.FailNow("rebuild-fts progress event was not flushed before completion")
 	}
 	assert.Equal("progress", event.Type, "event type")
@@ -2535,46 +3047,49 @@ func TestHandleCLIRebuildFTSFlushesProgressThroughMiddleware(t *testing.T) {
 }
 
 func TestHandleCLIRebuildFTSBypassesStandardRequestTimeoutWhileQueued(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
-	gate := NewSerialOperationGate()
-	releaseGate, ok := gate.BeginWork()
-	require.True(ok, "occupy operation gate")
-	defer releaseGate()
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
+		assert := assert.New(t)
+		gate := NewSerialOperationGate()
+		releaseGate, ok := gate.BeginWork()
+		require.True(ok, "occupy operation gate")
+		t.Cleanup(releaseGate)
 
-	st := &mockStore{
-		rebuildFTSFunc: func(progress func(done, total int64)) (int64, error) {
-			progress(1, 1)
-			return 1, nil
-		},
-	}
-	srv := NewServerWithOptions(ServerOptions{
-		Config:         &config.Config{Server: config.ServerConfig{APIPort: 8080}},
-		Store:          st,
-		Logger:         testLogger(),
-		OperationGate:  gate,
-		RequestTimeout: 5 * time.Millisecond,
+		st := &mockStore{
+			rebuildFTSFunc: func(progress func(done, total int64)) (int64, error) {
+				progress(1, 1)
+				return 1, nil
+			},
+		}
+		srv := NewServerWithOptions(ServerOptions{
+			Config:         &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+			Store:          st,
+			Logger:         testLogger(),
+			OperationGate:  gate,
+			RequestTimeout: 5 * time.Millisecond,
+		})
+		defer func() { require.NoError(srv.Shutdown(t.Context()), "shutdown"); synctest.Wait() }()
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/rebuild-fts", nil)
+		resp := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			srv.Router().ServeHTTP(resp, req)
+			close(done)
+		}()
+
+		synctest.Wait()
+		synctest.Sleep(6 * time.Millisecond)
+		releaseGate()
+		synctest.Wait()
+		<-done
+		assert.Equal(http.StatusOK, resp.Code, "status: %s", resp.Body.String())
 	})
-
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/cli/rebuild-fts", nil)
-	resp := httptest.NewRecorder()
-	done := make(chan struct{})
-	go func() {
-		srv.Router().ServeHTTP(resp, req)
-		close(done)
-	}()
-
-	time.Sleep(40 * time.Millisecond)
-	releaseGate()
-	select {
-	case <-done:
-	case <-time.After(500 * time.Millisecond):
-		require.FailNow("rebuild-fts request did not complete after gate release")
-	}
-	assert.Equal(http.StatusOK, resp.Code, "status: %s", resp.Body.String())
 }
 
 func TestHandleCLIAccountsReturnsSourceCounts(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -2587,7 +3102,7 @@ func TestHandleCLIAccountsReturnsSourceCounts(t *testing.T) {
 	src, err := st.GetOrCreateSource("gmail", "alice@example.com")
 	require.NoError(err, "GetOrCreateSource")
 	require.NoError(st.UpdateSourceDisplayName(src.ID, "Alice"), "UpdateSourceDisplayName")
-	convID, err := st.EnsureConversation(src.ID, "thread-1", "")
+	convID, err := st.EnsureConversation(t.Context(), src.ID, "thread-1", "")
 	require.NoError(err, "EnsureConversation")
 	_, err = st.UpsertMessage(&store.Message{
 		SourceID:        src.ID,
@@ -2598,7 +3113,7 @@ func TestHandleCLIAccountsReturnsSourceCounts(t *testing.T) {
 	})
 	require.NoError(err, "UpsertMessage")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/accounts", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/accounts", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -2624,6 +3139,7 @@ func TestHandleCLIAccountsReturnsSourceCounts(t *testing.T) {
 }
 
 func TestHandleCLIAccountsReturnsOAuthApp(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -2636,13 +3152,13 @@ func TestHandleCLIAccountsReturnsOAuthApp(t *testing.T) {
 	named, err := st.GetOrCreateSource("gmail", "acme@example.com")
 	require.NoError(err, "GetOrCreateSource named")
 	require.NoError(
-		st.UpdateSourceOAuthApp(named.ID, sql.NullString{String: "acme", Valid: true}),
+		st.UpdateSourceOAuthApp(t.Context(), named.ID, sql.NullString{String: "acme", Valid: true}),
 		"UpdateSourceOAuthApp",
 	)
 	_, err = st.GetOrCreateSource("gmail", "default@example.com")
 	require.NoError(err, "GetOrCreateSource default")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/accounts", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/accounts", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -2665,6 +3181,7 @@ func TestHandleCLIAccountsReturnsOAuthApp(t *testing.T) {
 }
 
 func TestHandleCLIUpdateAccountDisplayName(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -2677,7 +3194,8 @@ func TestHandleCLIUpdateAccountDisplayName(t *testing.T) {
 	src, err := st.GetOrCreateSource("gmail", "alice@example.com")
 	require.NoError(err, "GetOrCreateSource")
 
-	req := httptest.NewRequest(
+	req := httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodPost,
 		"/api/v1/cli/account",
 		strings.NewReader(`{"email":"alice@example.com","display_name":"Work"}`),
@@ -2703,7 +3221,44 @@ func TestHandleCLIUpdateAccountDisplayName(t *testing.T) {
 	assert.Equal("Work", updated.DisplayName.String, "stored display name")
 }
 
+func TestHandleCLIUpdateAccountTargetsExactSourceID(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+
+	st := testutil.NewTestStore(t)
+	srv := NewServerWithOptions(ServerOptions{
+		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+		Store:  st,
+		Logger: testLogger(),
+	})
+
+	first, err := st.GetOrCreateSource("gmail", "shared@example.test")
+	require.NoError(err)
+	second, err := st.GetOrCreateSource("imap", "shared@example.test")
+	require.NoError(err)
+
+	req := httptest.NewRequestWithContext(
+		t.Context(),
+		http.MethodPost,
+		"/api/v1/cli/account",
+		strings.NewReader(fmt.Sprintf(`{"source_id":%d,"display_name":"Primary"}`, first.ID)),
+	)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+	assert.Equal(http.StatusOK, w.Code, "body: %s", w.Body.String())
+
+	updated, err := st.GetSourceByID(first.ID)
+	require.NoError(err)
+	assert.Equal("Primary", updated.DisplayName.String)
+	untouched, err := st.GetSourceByID(second.ID)
+	require.NoError(err)
+	assert.False(untouched.DisplayName.Valid)
+}
+
 func TestHandleCLIUpdateAccountResolvesCurrentDisplayName(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -2717,7 +3272,8 @@ func TestHandleCLIUpdateAccountResolvesCurrentDisplayName(t *testing.T) {
 	require.NoError(err, "GetOrCreateSource")
 	require.NoError(st.UpdateSourceDisplayName(src.ID, "Personal"), "UpdateSourceDisplayName")
 
-	req := httptest.NewRequest(
+	req := httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodPost,
 		"/api/v1/cli/account",
 		strings.NewReader(`{"email":"Personal","display_name":"Work"}`),
@@ -2737,12 +3293,13 @@ func TestHandleCLIUpdateAccountResolvesCurrentDisplayName(t *testing.T) {
 	assert.Equal("alice@example.com", resp.Email, "email")
 	assert.Equal("Work", resp.DisplayName, "display name")
 
-	updated, err := st.GetSourceByIdentifier("alice@example.com")
+	updated, err := st.GetSourceByIdentifier(t.Context(), "alice@example.com")
 	require.NoError(err, "GetSourceByIdentifier")
 	assert.Equal("Work", updated.DisplayName.String, "stored display name")
 }
 
 func TestHandleCLIMessageResolvesSourceMessageID(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -2757,13 +3314,14 @@ func TestHandleCLIMessageResolvesSourceMessageID(t *testing.T) {
 
 	src, err := st.GetOrCreateSource("gmail", "alice@example.com")
 	require.NoError(err, "GetOrCreateSource")
-	convID, err := st.EnsureConversation(src.ID, "thread-1", "")
+	convID, err := st.EnsureConversation(t.Context(), src.ID, "thread-1", "")
 	require.NoError(err, "EnsureConversation")
 	_, err = st.PersistMessage(&store.MessagePersistData{
 		Message: &store.Message{
 			SourceID:        src.ID,
 			ConversationID:  convID,
 			SourceMessageID: "gmail-42",
+			RFC822MessageID: sql.NullString{String: "Case-ID@example.test", Valid: true},
 			MessageType:     "email",
 			Subject:         sql.NullString{String: "Hello", Valid: true},
 			SentAt:          sql.NullTime{Time: time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC), Valid: true},
@@ -2772,7 +3330,7 @@ func TestHandleCLIMessageResolvesSourceMessageID(t *testing.T) {
 	})
 	require.NoError(err, "PersistMessage")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/message?id=gmail-42", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/message?id=gmail-42", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -2782,17 +3340,71 @@ func TestHandleCLIMessageResolvesSourceMessageID(t *testing.T) {
 	var resp struct {
 		ID              int64  `json:"id"`
 		SourceMessageID string `json:"source_message_id"`
+		RFC822MessageID string `json:"rfc822_message_id"`
 		Subject         string `json:"subject"`
 		BodyText        string `json:"body_text"`
 	}
 	require.NoError(json.NewDecoder(w.Body).Decode(&resp), "decode response")
 	assert.Equal(int64(1), resp.ID, "ID")
 	assert.Equal("gmail-42", resp.SourceMessageID, "SourceMessageID")
+	assert.Equal("Case-ID@example.test", resp.RFC822MessageID)
 	assert.Equal("Hello", resp.Subject, "Subject")
 	assert.Equal("Body text", resp.BodyText, "BodyText")
 }
 
+func TestHandleCLIMessageInvalidUTF8SnippetReturnsCompleteJSON(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	if st.IsPostgreSQL() {
+		t.Skip("PostgreSQL rejects invalid UTF-8")
+	}
+	engine := query.NewEngine(st.DB(), st.IsPostgreSQL())
+	defer func() { _ = engine.Close() }()
+	srv := NewServerWithOptions(ServerOptions{
+		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+		Store:  st,
+		Engine: engine,
+		Logger: testLogger(),
+	})
+
+	src, err := st.GetOrCreateSource("gmail", "alice@example.com")
+	require.NoError(err)
+	convID, err := st.EnsureConversation(t.Context(), src.ID, "thread-utf8", "")
+	require.NoError(err)
+	_, err = st.PersistMessage(&store.MessagePersistData{
+		Message: &store.Message{
+			SourceID: src.ID, ConversationID: convID, SourceMessageID: "gmail-utf8",
+			MessageType: "email",
+			Subject:     sql.NullString{String: "Lunch", Valid: true},
+			SentAt:      sql.NullTime{Time: time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC), Valid: true},
+		},
+		BodyText: sql.NullString{String: "Body text", Valid: true},
+	})
+	require.NoError(err)
+	// "Calendar: lunch " followed by the first two bytes of a four-byte emoji.
+	_, err = st.DB().ExecContext(
+		t.Context(),
+		`UPDATE messages SET snippet = CAST(X'43616c656e6461723a206c756e636820f09f' AS TEXT) WHERE source_message_id = ?`,
+		"gmail-utf8")
+	require.NoError(err)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/message?id=gmail-utf8", nil)
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+
+	assert.Equal(http.StatusOK, w.Code)
+	var resp struct {
+		Snippet  string `json:"snippet"`
+		BodyText string `json:"body_text"`
+	}
+	require.NoError(json.Unmarshal(w.Body.Bytes(), &resp), "body: %q", w.Body.String())
+	assert.Equal("Calendar: lunch ��", resp.Snippet)
+	assert.Equal("Body text", resp.BodyText)
+}
+
 func TestHandleCLIMessageRawResolvesSourceMessageID(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -2807,7 +3419,7 @@ func TestHandleCLIMessageRawResolvesSourceMessageID(t *testing.T) {
 
 	src, err := st.GetOrCreateSource("gmail", "alice@example.com")
 	require.NoError(err, "GetOrCreateSource")
-	convID, err := st.EnsureConversation(src.ID, "thread-raw", "")
+	convID, err := st.EnsureConversation(t.Context(), src.ID, "thread-raw", "")
 	require.NoError(err, "EnsureConversation")
 	raw := []byte("From: alice@example.com\r\nSubject: Raw\r\n\r\nBody")
 	_, err = st.PersistMessage(&store.MessagePersistData{
@@ -2823,7 +3435,7 @@ func TestHandleCLIMessageRawResolvesSourceMessageID(t *testing.T) {
 	})
 	require.NoError(err, "PersistMessage")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/message/raw?id=gmail-raw", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/message/raw?id=gmail-raw", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -2835,6 +3447,7 @@ func TestHandleCLIMessageRawResolvesSourceMessageID(t *testing.T) {
 }
 
 func TestHandleCLIMessageRawMissingMessageUsesStableErrorCode(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -2847,7 +3460,7 @@ func TestHandleCLIMessageRawMissingMessageUsesStableErrorCode(t *testing.T) {
 		Logger: testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/message/raw?id=missing", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/message/raw?id=missing", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -2859,6 +3472,7 @@ func TestHandleCLIMessageRawMissingMessageUsesStableErrorCode(t *testing.T) {
 }
 
 func TestHandleCLIMessageRawMissingRawUsesStableErrorCode(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -2873,7 +3487,7 @@ func TestHandleCLIMessageRawMissingRawUsesStableErrorCode(t *testing.T) {
 
 	src, err := st.GetOrCreateSource("gmail", "alice@example.com")
 	require.NoError(err, "GetOrCreateSource")
-	convID, err := st.EnsureConversation(src.ID, "thread-no-raw", "")
+	convID, err := st.EnsureConversation(t.Context(), src.ID, "thread-no-raw", "")
 	require.NoError(err, "EnsureConversation")
 	_, err = st.PersistMessage(&store.MessagePersistData{
 		Message: &store.Message{
@@ -2887,7 +3501,7 @@ func TestHandleCLIMessageRawMissingRawUsesStableErrorCode(t *testing.T) {
 	})
 	require.NoError(err, "PersistMessage")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/message/raw?id=gmail-no-raw", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/message/raw?id=gmail-no-raw", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -2899,6 +3513,7 @@ func TestHandleCLIMessageRawMissingRawUsesStableErrorCode(t *testing.T) {
 }
 
 func TestHandleCLIAttachmentReturnsContentAddressedBytes(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	dataDir := t.TempDir()
@@ -2915,7 +3530,7 @@ func TestHandleCLIAttachmentReturnsContentAddressedBytes(t *testing.T) {
 		Logger: testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/attachment?content_hash="+contentHash, nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/attachment?content_hash="+contentHash, nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -2927,24 +3542,21 @@ func TestHandleCLIAttachmentReturnsContentAddressedBytes(t *testing.T) {
 }
 
 // buildTestPack seals content into a single-blob pack under
-// attachmentsDir/packs/ and returns the resulting store index entry. Not a
-// Test-prefixed function, so testify-helper-check does not require a local
-// assert/require helper here — and critically, keeping "require" unshadowed
-// in the caller lets each t.Run subtest below declare its own
-// require.New(t)/assert.New(t) bound to the subtest's own *testing.T.
+// attachmentsDir/packs/ and returns the resulting store index entry.
 func buildTestPack(t *testing.T, attachmentsDir string, content []byte) store.PackIndexEntry {
 	t.Helper()
+	require := require.New(t)
 	staging := t.TempDir()
 	w, err := pack.NewWriter(staging, pack.WriterOptions{})
-	require.NoError(t, err, "NewWriter")
+	require.NoError(err, "NewWriter")
 	_, err = w.Append(content)
-	require.NoError(t, err, "Append")
+	require.NoError(err, "Append")
 	packID := w.ID()
 	final := filepath.Join(attachmentsDir, "packs", packID[:2], packID+packstore.PackExt)
-	require.NoError(t, os.MkdirAll(filepath.Dir(final), 0o700), "create pack dir")
+	require.NoError(os.MkdirAll(filepath.Dir(final), 0o700), "create pack dir")
 	sealed, err := w.Seal(final)
-	require.NoError(t, err, "Seal")
-	require.Len(t, sealed, 1, "sealed entries")
+	require.NoError(err, "Seal")
+	require.Len(sealed, 1, "sealed entries")
 
 	return store.PackIndexEntry{
 		BlobHash:  sealed[0].ID.String(),
@@ -2963,6 +3575,7 @@ func buildTestPack(t *testing.T, attachmentsDir string, content []byte) store.Pa
 // BlobStore-configured server (the nil-BlobStore path is exercised
 // separately by TestHandleCLIAttachmentReturnsContentAddressedBytes).
 func TestCLIAttachmentServesPackedBlob(t *testing.T) {
+	t.Parallel()
 	must := require.New(t)
 	dataDir := t.TempDir()
 	attachmentsDir := filepath.Join(dataDir, "attachments")
@@ -2973,16 +3586,16 @@ func TestCLIAttachmentServesPackedBlob(t *testing.T) {
 	st := testutil.NewTestStore(t)
 	src, err := st.GetOrCreateSource("gmail", "alice@example.com")
 	must.NoError(err, "GetOrCreateSource")
-	convID, err := st.EnsureConversation(src.ID, "packed-thread", "Packed Thread")
+	convID, err := st.EnsureConversation(t.Context(), src.ID, "packed-thread", "Packed Thread")
 	must.NoError(err, "EnsureConversation")
 	msgID, err := st.UpsertMessage(&store.Message{
 		ConversationID: convID, SourceID: src.ID,
 		SourceMessageID: "packed-message", MessageType: "email",
 	})
 	must.NoError(err, "UpsertMessage")
-	must.NoError(st.UpsertAttachment(msgID, "packed.bin", "application/octet-stream",
+	must.NoError(st.UpsertAttachment(t.Context(), msgID, "packed.bin", "application/octet-stream",
 		entry.BlobHash[:2]+"/"+entry.BlobHash, entry.BlobHash, len(content)), "UpsertAttachment packed")
-	must.NoError(st.RecordPackedBlobs(store.PackRecord{
+	must.NoError(st.RecordPackedBlobs(t.Context(), store.PackRecord{
 		PackID:      entry.PackID,
 		EntryCount:  1,
 		StoredBytes: entry.StoredLen,
@@ -3006,7 +3619,7 @@ func TestCLIAttachmentServesPackedBlob(t *testing.T) {
 
 	t.Run("packed blob returns 200 with body", func(t *testing.T) {
 		assert := assert.New(t)
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/attachment?content_hash="+entry.BlobHash, nil)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/attachment?content_hash="+entry.BlobHash, nil)
 		w := httptest.NewRecorder()
 
 		srv.Router().ServeHTTP(w, req)
@@ -3019,7 +3632,7 @@ func TestCLIAttachmentServesPackedBlob(t *testing.T) {
 
 	t.Run("public content endpoint serves packed blob", func(t *testing.T) {
 		assert := assert.New(t)
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/attachments/"+entry.BlobHash+"/content", nil)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/attachments/"+entry.BlobHash+"/content", nil)
 		w := httptest.NewRecorder()
 
 		srv.Router().ServeHTTP(w, req)
@@ -3036,12 +3649,12 @@ func TestCLIAttachmentServesPackedBlob(t *testing.T) {
 		hash := "5bc8e75b9fa9867b99fe7498fcb611a46ab49326ff94a96b2a6f68a723f46d91"
 		legacyContent := []byte("legacy namespaced attachment")
 		storagePath := filepath.Join("synctech-sms", hash[:2], hash)
-		require.NoError(st.UpsertAttachment(msgID, "legacy.bin", "application/octet-stream",
+		require.NoError(st.UpsertAttachment(t.Context(), msgID, "legacy.bin", "application/octet-stream",
 			storagePath, hash, len(legacyContent)), "UpsertAttachment legacy")
 		require.NoError(os.MkdirAll(filepath.Join(attachmentsDir, filepath.Dir(storagePath)), 0o700), "create legacy dir")
 		require.NoError(os.WriteFile(filepath.Join(attachmentsDir, storagePath), legacyContent, 0o600), "write legacy attachment")
 
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/attachments/"+hash+"/content", nil)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/attachments/"+hash+"/content", nil)
 		w := httptest.NewRecorder()
 		srv.Router().ServeHTTP(w, req)
 
@@ -3056,19 +3669,19 @@ func TestCLIAttachmentServesPackedBlob(t *testing.T) {
 		availableContent := []byte("available duplicate attachment")
 		availablePath := filepath.Join("synctech-sms", hash[:2], hash)
 
-		require.NoError(st.UpsertAttachment(msgID, "missing.bin", "application/x-missing",
+		require.NoError(st.UpsertAttachment(t.Context(), msgID, "missing.bin", "application/x-missing",
 			filepath.Join("missing", hash), hash, len(availableContent)), "UpsertAttachment missing duplicate")
 		availableMsgID, err := st.UpsertMessage(&store.Message{
 			ConversationID: convID, SourceID: src.ID,
 			SourceMessageID: "available-duplicate-message", MessageType: "email",
 		})
 		require.NoError(err, "UpsertMessage available duplicate")
-		require.NoError(st.UpsertAttachment(availableMsgID, "available.bin", "text/plain",
+		require.NoError(st.UpsertAttachment(t.Context(), availableMsgID, "available.bin", "text/plain",
 			availablePath, hash, len(availableContent)), "UpsertAttachment available duplicate")
 		require.NoError(os.MkdirAll(filepath.Join(attachmentsDir, filepath.Dir(availablePath)), 0o700), "create available duplicate dir")
 		require.NoError(os.WriteFile(filepath.Join(attachmentsDir, availablePath), availableContent, 0o600), "write available duplicate")
 
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/attachments/"+hash+"/content", nil)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/attachments/"+hash+"/content", nil)
 		w := httptest.NewRecorder()
 		srv.Router().ServeHTTP(w, req)
 
@@ -3081,7 +3694,7 @@ func TestCLIAttachmentServesPackedBlob(t *testing.T) {
 	t.Run("unknown hash returns 404", func(t *testing.T) {
 		assert := assert.New(t)
 		unknownHash := "bf0803740e367e2f5e45f0813f62b9c4c09a44e8a649a39970295a9322859048"
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/attachment?content_hash="+unknownHash, nil)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/attachment?content_hash="+unknownHash, nil)
 		w := httptest.NewRecorder()
 
 		srv.Router().ServeHTTP(w, req)
@@ -3094,13 +3707,13 @@ func TestCLIAttachmentServesPackedBlob(t *testing.T) {
 		assert := assert.New(t)
 		looseHash := "220a1f4bfb5bd7d3fc13a5b9475afc62f88b94bbd7177ea4581e8049288a6bd2"
 		looseContent := []byte("loose fallback bytes")
-		require.NoError(st.UpsertAttachment(msgID, "loose.bin", "application/octet-stream",
+		require.NoError(st.UpsertAttachment(t.Context(), msgID, "loose.bin", "application/octet-stream",
 			looseHash[:2]+"/"+looseHash, looseHash, len(looseContent)), "UpsertAttachment loose")
 		looseDir := filepath.Join(attachmentsDir, looseHash[:2])
 		require.NoError(os.MkdirAll(looseDir, 0o755), "create loose dir")
 		require.NoError(os.WriteFile(filepath.Join(looseDir, looseHash), looseContent, 0o600), "write loose attachment")
 
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/cli/attachment?content_hash="+looseHash, nil)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/attachment?content_hash="+looseHash, nil)
 		w := httptest.NewRecorder()
 
 		srv.Router().ServeHTTP(w, req)
@@ -3112,11 +3725,12 @@ func TestCLIAttachmentServesPackedBlob(t *testing.T) {
 }
 
 func TestHandleListMessages(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, _ := newTestServerWithMockStore(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -3142,29 +3756,12 @@ func TestHandleListMessages(t *testing.T) {
 	assert.NoError(err, "sent_at %q is not RFC3339", sentAt)
 }
 
-func TestHandleListMessagesPagination(t *testing.T) {
-	assert := assert.New(t)
-	srv, _ := newTestServerWithMockStore(t)
-
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages?page=1&page_size=10", nil)
-	w := httptest.NewRecorder()
-
-	srv.Router().ServeHTTP(w, req)
-
-	assert.Equal(http.StatusOK, w.Code, "status")
-
-	var resp map[string]any
-	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp), "failed to decode response")
-
-	assert.InDelta(float64(1), resp["page"], 1e-9, "page")
-	assert.InDelta(float64(10), resp["page_size"], 1e-9, "page_size")
-}
-
 // TestPageSizeClamping verifies that /messages and /search clamp an
 // over-max page_size to the max (100) rather than collapsing it to the
 // default (20), while absent/too-small values fall back to the default and
 // non-numeric values are rejected with 400.
 func TestPageSizeClamping(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name         string
 		query        string
@@ -3202,7 +3799,7 @@ func TestPageSizeClamping(t *testing.T) {
 					if tc.query != "" {
 						reqURL += sep + tc.query
 					}
-					req := httptest.NewRequest(http.MethodGet, reqURL, nil)
+					req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, reqURL, nil)
 					w := httptest.NewRecorder()
 					srv.Router().ServeHTTP(w, req)
 
@@ -3222,6 +3819,7 @@ func TestPageSizeClamping(t *testing.T) {
 }
 
 func TestHandleSourceStatus(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -3269,7 +3867,7 @@ func TestHandleSourceStatus(t *testing.T) {
 	_, err = st.GetOrCreateSource("imap", "imaps://mail.example.com/alice")
 	require.NoError(err, "GetOrCreateSource imap")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/sources/status?source_type=gmail", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status?source_type=gmail", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -3309,11 +3907,150 @@ func TestHandleSourceStatus(t *testing.T) {
 	assert.Equal("ingest_error", got.LastSuccessfulSync.ItemErrors[0].ErrorKind, "LastSuccessfulSync.ItemErrors[0].ErrorKind")
 	assert.Equal("parse MIME: malformed header", got.LastSuccessfulSync.ItemErrors[0].ErrorMessage, "LastSuccessfulSync.ItemErrors[0].ErrorMessage")
 	assert.NotEmpty(got.LastSuccessfulSync.ItemErrors[0].CreatedAt, "LastSuccessfulSync.ItemErrors[0].CreatedAt")
-	require.NotNil(got.LastSuccessfulSync.CursorAfter, "LastSuccessfulSync.CursorAfter")
-	assert.Equal("history-2", *got.LastSuccessfulSync.CursorAfter, "LastSuccessfulSync.CursorAfter")
+}
+
+func TestHandleSourceStatusSummarizesUnresolvedMail(t *testing.T) {
+	for _, tc := range []struct {
+		sourceType, syncType string
+		want                 bool
+	}{
+		{"mbox", "import-mbox", true},
+		{"hey", "import-mbox", true},
+		{"maildir", "import-maildir", true},
+		{"yahoo", "import-mbox", true},
+		{"pst", "import-pst", true},
+		{"gmail", "full", true},
+		{"", "full", true},
+		{"discord", "full", false},
+	} {
+		t.Run(tc.sourceType, func(t *testing.T) {
+			st := testutil.NewTestStore(t)
+			srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, nil, testLogger())
+			source, err := st.GetOrCreateSource(tc.sourceType, "me@example.com")
+			require.NoError(t, err)
+			run, err := st.StartSync(source.ID, tc.syncType)
+			require.NoError(t, err)
+			require.NoError(t, st.RecordSyncRunItemContext(t.Context(), store.SyncRunItem{SyncRunID: run, SourceMessageID: "m1", Phase: "fetch", Status: store.SyncRunItemStatusError, ErrorKind: "fetch_error"}))
+			require.NoError(t, st.CompleteSync(run, ""))
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status", nil))
+			require.Equal(t, http.StatusOK, w.Code)
+			var resp SourceStatusResponse
+			require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+			require.Len(t, resp.Sources, 1)
+			if !tc.want {
+				assert.Nil(t, resp.Sources[0].Unresolved)
+				return
+			}
+			assert.Equal(t, &UnresolvedSummary{Total: 1, Groups: []UnresolvedGroup{{Cause: "download", Count: 1, Examples: []string{}}}, AttachmentsDir: srv.cfg.AttachmentsDir(), FromSyncs: true}, resp.Sources[0].Unresolved)
+		})
+	}
+}
+
+func TestHandleSourceStatusUsesLastErrorFreeRun(t *testing.T) {
+	for _, sourceType := range []string{"discord", "slack"} {
+		t.Run(sourceType, func(t *testing.T) {
+			st := testutil.NewTestStore(t)
+			srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, nil, testLogger())
+			source, err := st.GetOrCreateSource(sourceType, "workspace")
+			require.NoError(t, err)
+			good, err := st.StartSync(source.ID, "incremental")
+			require.NoError(t, err)
+			require.NoError(t, st.CompleteSync(good, "good"))
+			partial, err := st.StartSync(source.ID, "incremental")
+			require.NoError(t, err)
+			require.NoError(t, st.UpdateSyncCheckpointContext(t.Context(), partial, &store.Checkpoint{ErrorsCount: 1}))
+			require.NoError(t, st.CompleteSync(partial, "partial"))
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status?source_type="+sourceType, nil))
+			require.Equal(t, http.StatusOK, w.Code)
+			var resp SourceStatusResponse
+			require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+			require.Len(t, resp.Sources, 1)
+			require.NotNil(t, resp.Sources[0].LastSuccessfulSync)
+			want := good
+			if sourceType == "slack" {
+				want = partial
+			}
+			assert.Equal(t, want, resp.Sources[0].LastSuccessfulSync.ID)
+			assert.Equal(t, partial, resp.Sources[0].LatestSync.ID)
+		})
+	}
+}
+
+func TestHandleSourceStatusDoesNotRecoverUnownedRun(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	dbPath := filepath.Join(t.TempDir(), "status-read-only.db")
+	first, err := store.OpenForTest(t.Context(), dbPath)
+	require.NoError(err)
+	require.NoError(first.InitSchema())
+	source, err := first.GetOrCreateSource("gmail", "unowned@example.com")
+	require.NoError(err)
+	runID, err := first.StartSync(source.ID, "full")
+	require.NoError(err)
+	require.NoError(first.Close())
+
+	second, err := store.OpenForTest(t.Context(), dbPath)
+	require.NoError(err)
+	t.Cleanup(func() { _ = second.Close() })
+	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, second, newMockScheduler(), testLogger())
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status", nil))
+	require.Equal(http.StatusOK, w.Code)
+
+	var status string
+	require.NoError(second.DB().QueryRowContext(t.Context(), `SELECT status FROM sync_runs WHERE id = ?`, runID).Scan(&status))
+	assert.Equal(store.SyncStatusRunning, status)
+}
+
+func TestHandleSourceStatusStopsWaitingForDatabaseAfterCancellation(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	st := testutil.NewTestStore(t)
+	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, newMockScheduler(), testLogger())
+	db := st.DB()
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(t.Context())
+	require.NoError(err)
+	t.Cleanup(func() { _ = conn.Close() })
+	initialWaits := db.Stats().WaitCount
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status", nil).WithContext(ctx))
+	}()
+
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for db.Stats().WaitCount == initialWaits {
+		select {
+		case <-deadline.C:
+			_ = conn.Close()
+			require.FailNow("status request did not wait for the held database connection")
+		case <-poll.C:
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+		require.Empty(w.Body.String())
+	case <-time.After(2 * time.Second):
+		_ = conn.Close()
+		<-done
+		require.FailNow("cancelled status request remained blocked on the database connection")
+	}
 }
 
 func TestHandleSourceStatusExposesServerAuthorizedSyncCapability(t *testing.T) {
+	t.Parallel()
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -3327,7 +4064,7 @@ func TestHandleSourceStatusExposesServerAuthorizedSyncCapability(t *testing.T) {
 	requirements.NoError(err)
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, sched, testLogger())
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/sources/status", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -3345,6 +4082,7 @@ func TestHandleSourceStatusExposesServerAuthorizedSyncCapability(t *testing.T) {
 }
 
 func TestHandleSourceStatusDisablesSyncWhileSchedulerReportsAccountRunning(t *testing.T) {
+	t.Parallel()
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -3357,7 +4095,7 @@ func TestHandleSourceStatusDisablesSyncWhileSchedulerReportsAccountRunning(t *te
 	requirements.NoError(err)
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, sched, testLogger())
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/sources/status", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -3370,6 +4108,7 @@ func TestHandleSourceStatusDisablesSyncWhileSchedulerReportsAccountRunning(t *te
 }
 
 func TestHandleSourceStatusNoSyncRuns(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -3378,7 +4117,7 @@ func TestHandleSourceStatusNoSyncRuns(t *testing.T) {
 	source, err := st.GetOrCreateSource("gmail", "empty@example.com")
 	require.NoError(err, "GetOrCreateSource")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/sources/status", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -3395,50 +4134,112 @@ func TestHandleSourceStatusNoSyncRuns(t *testing.T) {
 	assert.Equal("scheduler_unavailable", resp.Sources[0].SyncUnavailableReason)
 }
 
-// TestHandleSourceStatusGenericJobScheduled is a regression test for a MEDIUM
-// finding: sourceStatus only consulted the account scheduler, so non-account
-// sources (synctech-sms, gcal, granola, circleback, beeper) always reported
-// scheduled=false / sync_not_configured even when a generic scheduler job
-// governed them. A granola source whose matching generic job is idle and
-// scheduled must report Scheduled=true, surface the job's schedule/next-run,
-// and set CanSync=true.
-func TestHandleSourceStatusGenericJobScheduled(t *testing.T) {
+// A webhook run records one change between polling syncs, so it must not hide
+// a failing polling sync behind a recent success.
+func TestHandleSourceStatusLeavesOutWebhookRuns(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
-	sched := newMockScheduler()
-	sched.jobStatuses = []JobStatus{{
-		Name:     "granola:acct-1",
-		Schedule: "0 */6 * * *",
-		NextRun:  time.Date(2026, 7, 20, 0, 0, 0, 0, time.UTC),
-	}}
-	source, err := st.GetOrCreateSource(granola.SourceType, "acct-1")
-	require.NoError(err, "GetOrCreateSource granola")
-	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, sched, testLogger())
+	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, nil, testLogger())
+	ctx := t.Context()
+	run := func(sourceID int64, syncType string, complete bool) int64 {
+		t.Helper()
+		id, err := st.StartSyncContext(ctx, sourceID, syncType)
+		require.NoError(err)
+		if complete {
+			require.NoError(st.CompleteSyncContext(ctx, id, ""))
+		} else {
+			require.NoError(st.FailSyncContext(ctx, id, "synthetic Graph failure"))
+		}
+		return id
+	}
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/sources/status", nil)
+	succeeded, err := st.GetOrCreateSource(meta.SourceType, "app:1:page:2")
+	require.NoError(err)
+	succeededRun := run(succeeded.ID, "incremental", true)
+	succeededFailedRun := run(succeeded.ID, "incremental", false)
+	run(succeeded.ID, meta.WebhookSyncType, true)
+	run(succeeded.ID, meta.WebhookSyncType, true)
+
+	neverSucceeded, err := st.GetOrCreateSource(meta.SourceType, "app:1:page:3")
+	require.NoError(err)
+	neverSucceededRun := run(neverSucceeded.ID, "full", false)
+	run(neverSucceeded.ID, meta.WebhookSyncType, true)
+
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/sources/status?source_type="+meta.SourceType, nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
-
-	require.Equal(http.StatusOK, w.Code, w.Body.String())
+	require.Equal(http.StatusOK, w.Code, "status")
 	var resp SourceStatusResponse
 	require.NoError(json.NewDecoder(w.Body).Decode(&resp), "decode response")
-	require.Len(resp.Sources, 1, "sources")
+	byID := map[int64]SourceStatus{}
+	for _, s := range resp.Sources {
+		byID[s.ID] = s
+	}
+	require.Len(byID, 2, "sources")
 
-	got := resp.Sources[0]
-	assert.Equal(source.ID, got.ID, "ID")
-	assert.True(got.Scheduled, "Scheduled")
-	assert.Equal("0 */6 * * *", got.Schedule, "Schedule")
-	require.NotNil(got.NextSyncAt, "NextSyncAt")
-	assert.Equal("2026-07-20T00:00:00Z", *got.NextSyncAt, "NextSyncAt")
-	assert.True(got.CanSync, "idle scheduled generic-job source can sync")
-	assert.Empty(got.SyncUnavailableReason, "SyncUnavailableReason")
+	got := byID[succeeded.ID]
+	require.NotNil(got.LatestSync, "LatestSync")
+	assert.Equal(succeededFailedRun, got.LatestSync.ID, "LatestSync.ID")
+	assert.Equal(store.SyncStatusFailed, got.LatestSync.Status, "LatestSync.Status")
+	require.NotNil(got.LastSuccessfulSync, "LastSuccessfulSync")
+	assert.Equal(succeededRun, got.LastSuccessfulSync.ID, "LastSuccessfulSync.ID")
+
+	got = byID[neverSucceeded.ID]
+	require.NotNil(got.LatestSync, "LatestSync")
+	assert.Equal(neverSucceededRun, got.LatestSync.ID, "LatestSync.ID")
+	assert.Nil(got.LastSuccessfulSync, "LastSuccessfulSync")
+}
+
+// Sources backed by a scheduler job report its schedule and next run,
+// and allow syncing while the job is idle.
+func TestHandleSourceStatusMappedJobScheduled(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ sourceType, identifier, job string }{
+		{"granola", "acct-1", "granola:acct-1"},
+		{"whatsapp", "+15550000000", "whatsapp:+15550000000"},
+	} {
+		t.Run(tc.sourceType, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+			st := testutil.NewTestStore(t)
+			sched := newMockScheduler()
+			sched.jobStatuses = []JobStatus{{
+				Name:     tc.job,
+				Schedule: "0 */6 * * *",
+				NextRun:  time.Date(2026, 7, 20, 0, 0, 0, 0, time.UTC),
+			}}
+			source, err := st.GetOrCreateSource(tc.sourceType, tc.identifier)
+			require.NoError(err, "GetOrCreateSource %s", tc.sourceType)
+			srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, sched, testLogger())
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status", nil)
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, req)
+
+			require.Equal(http.StatusOK, w.Code, w.Body.String())
+			var resp SourceStatusResponse
+			require.NoError(json.NewDecoder(w.Body).Decode(&resp), "decode response")
+			require.Len(resp.Sources, 1, "sources")
+
+			got := resp.Sources[0]
+			assert.Equal(source.ID, got.ID, "ID")
+			assert.True(got.Scheduled, "Scheduled")
+			assert.Equal("0 */6 * * *", got.Schedule, "Schedule")
+			require.NotNil(got.NextSyncAt, "NextSyncAt")
+			assert.Equal("2026-07-20T00:00:00Z", *got.NextSyncAt, "NextSyncAt")
+			assert.True(got.CanSync, "idle scheduled generic-job source can sync")
+			assert.Empty(got.SyncUnavailableReason, "SyncUnavailableReason")
+		})
+	}
 }
 
 // TestHandleSourceStatusGenericJobRunning covers the running branch of the
 // same generic-job path: a running matching job must report
 // sync_already_running and CanSync=false, exactly like a running account job.
 func TestHandleSourceStatusGenericJobRunning(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -3453,7 +4254,7 @@ func TestHandleSourceStatusGenericJobRunning(t *testing.T) {
 	require.NoError(err, "GetOrCreateSource synctech-sms")
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, sched, testLogger())
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/sources/status", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -3473,27 +4274,36 @@ func TestHandleSourceStatusGenericJobRunning(t *testing.T) {
 // generic-job-type source (no matching job registered) still reports
 // sync_not_configured, rather than falling through to some other reason.
 func TestHandleSourceStatusGenericJobUnscheduled(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
-	st := testutil.NewTestStore(t)
-	sched := newMockScheduler() // no jobStatuses configured
-	_, err := st.GetOrCreateSource(circleback.SourceType, "acct-2")
-	require.NoError(err, "GetOrCreateSource circleback")
-	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, sched, testLogger())
+	t.Parallel()
+	for _, tc := range []struct{ sourceType, identifier string }{
+		{circleback.SourceType, "acct-2"},
+		{"whatsapp", "+15550000000"},
+	} {
+		t.Run(tc.sourceType, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+			st := testutil.NewTestStore(t)
+			sched := newMockScheduler()
+			_, err := st.GetOrCreateSource(tc.sourceType, tc.identifier)
+			require.NoError(err)
+			srv := NewServer(config.NewDefaultConfig(), st, sched, testLogger())
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/sources/status", nil)
-	w := httptest.NewRecorder()
-	srv.Router().ServeHTTP(w, req)
-
-	require.Equal(http.StatusOK, w.Code, w.Body.String())
-	var resp SourceStatusResponse
-	require.NoError(json.NewDecoder(w.Body).Decode(&resp), "decode response")
-	require.Len(resp.Sources, 1, "sources")
-
-	got := resp.Sources[0]
-	assert.False(got.Scheduled, "Scheduled")
-	assert.False(got.CanSync, "CanSync")
-	assert.Equal("sync_not_configured", got.SyncUnavailableReason)
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status", nil))
+			require.Equal(http.StatusOK, w.Code, w.Body.String())
+			var resp SourceStatusResponse
+			require.NoError(json.NewDecoder(w.Body).Decode(&resp))
+			require.Len(resp.Sources, 1)
+			status := resp.Sources[0]
+			assert.False(status.Scheduled)
+			assert.False(status.CanSync)
+			assert.Equal("sync_not_configured", status.SyncUnavailableReason)
+			if tc.sourceType == "whatsapp" {
+				response := servePOSTTestRequest(t.Context(), srv, "/api/v1/sync/"+tc.identifier+"?source_type="+tc.sourceType)
+				assert.Equal(http.StatusNotFound, response.Code)
+			}
+		})
+	}
 }
 
 // TestHandleSourceStatusBeeperSharesSingleJob covers the beeper N:1 fan-in:
@@ -3501,6 +4311,7 @@ func TestHandleSourceStatusGenericJobUnscheduled(t *testing.T) {
 // singleton "beeper" scheduler job, so two beeper sources must both surface
 // that one job's scheduled/running state.
 func TestHandleSourceStatusBeeperSharesSingleJob(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	st := testutil.NewTestStore(t)
@@ -3515,7 +4326,7 @@ func TestHandleSourceStatusBeeperSharesSingleJob(t *testing.T) {
 	require.NoError(err, "GetOrCreateSource beeper account 2")
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, sched, testLogger())
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/sources/status?source_type=beeper", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status?source_type=beeper", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -3531,6 +4342,97 @@ func TestHandleSourceStatusBeeperSharesSingleJob(t *testing.T) {
 	}
 }
 
+func TestMailScheduleLabelStatusAndTrigger(t *testing.T) {
+	for _, alias := range []bool{false, true} {
+		t.Run(fmt.Sprintf("alias=%t", alias), func(t *testing.T) {
+			st := testutil.NewTestStore(t)
+			mail, err := st.GetOrCreateSourceContext(t.Context(), "gmail", "person@example.test")
+			require.NoError(t, err)
+			label := "Work"
+			if alias {
+				_, err = st.UpdateSourceSettingsContext(t.Context(), mail.ID, store.SourceSettingsUpdate{Alias: &label})
+			} else {
+				err = st.UpdateSourceDisplayNameContext(t.Context(), mail.ID, label)
+				teams, createErr := st.GetOrCreateSourceContext(t.Context(), "teams", "team@example.test")
+				require.NoError(t, createErr)
+				require.NoError(t, st.UpdateSourceDisplayNameContext(t.Context(), teams.ID, label))
+			}
+			require.NoError(t, err)
+			sched := newMockScheduler()
+			sched.scheduled[label] = true
+			sched.statuses = []AccountStatus{{Email: label, Schedule: "0 2 * * *"}}
+			var triggered string
+			sched.triggerFn = func(email string, _ bool) error { triggered = email; return nil }
+			srv := NewServer(config.NewDefaultConfig(), st, sched, testLogger())
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status?source_type=gmail", nil))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var response SourceStatusResponse
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+			require.Len(t, response.Sources, 1)
+			assert.True(t, response.Sources[0].CanSync)
+			assert.Equal(t, "0 2 * * *", response.Sources[0].Schedule)
+			w = servePOSTTestRequest(t.Context(), srv, "/api/v1/sync/person@example.test?source_type=gmail")
+			require.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+			assert.Equal(t, label, triggered)
+			triggered = ""
+			w = servePOSTTestRequest(t.Context(), srv, "/api/v1/sync/person@example.test")
+			require.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+			assert.Equal(t, label, triggered)
+			if !alias {
+				triggered = ""
+				w = servePOSTTestRequest(t.Context(), srv, "/api/v1/sync/team@example.test?source_type=teams")
+				require.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+				assert.Equal(t, label, triggered)
+			}
+		})
+	}
+}
+
+type countingScheduleStoreBackend interface {
+	MessageStore
+	SourceStatusStore
+	scheduleSourceResolver
+}
+
+type countingScheduleStore struct {
+	countingScheduleStoreBackend
+
+	lookups int
+}
+
+func (s *countingScheduleStore) GetSourcesByIdentifierOrDisplayNameContext(ctx context.Context, label string) ([]*store.Source, error) {
+	s.lookups++
+	return s.countingScheduleStoreBackend.GetSourcesByIdentifierOrDisplayNameContext(ctx, label)
+}
+
+func TestMailScheduleLabelSelectsOnlyFirstSourceOfType(t *testing.T) {
+	st := testutil.NewTestStore(t)
+	first, err := st.GetOrCreateSourceContext(t.Context(), "gmail", "first@example.test")
+	require.NoError(t, err)
+	second, err := st.GetOrCreateSourceContext(t.Context(), "gmail", "second@example.test")
+	require.NoError(t, err)
+	require.NoError(t, st.UpdateSourceDisplayNameContext(t.Context(), first.ID, "Work"))
+	require.NoError(t, st.UpdateSourceDisplayNameContext(t.Context(), second.ID, "Work"))
+	sched := newMockScheduler()
+	sched.scheduled["Work"] = true
+	sched.statuses = []AccountStatus{{Email: "Work", Schedule: "0 2 * * *"}}
+	countingStore := &countingScheduleStore{countingScheduleStoreBackend: st}
+	srv := NewServer(config.NewDefaultConfig(), countingStore, sched, testLogger())
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status?source_type=gmail", nil))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, 1, countingStore.lookups)
+	var response SourceStatusResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	require.Len(t, response.Sources, 2)
+	for _, source := range response.Sources {
+		assert.Equal(t, source.ID == first.ID, source.CanSync)
+	}
+	w = servePOSTTestRequest(t.Context(), srv, "/api/v1/sync/second@example.test?source_type=gmail")
+	assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+}
+
 // TestHandleTriggerSyncGenericSource is a regression test for a MEDIUM finding:
 // sourceStatus reports CanSync=true for generic (non-account) sources, but the
 // trigger endpoint only recognized account jobs, so "Sync Now" for a granola /
@@ -3538,29 +4440,68 @@ func TestHandleSourceStatusBeeperSharesSingleJob(t *testing.T) {
 // passes source_type explicitly, so the handler resolves the generic job name
 // authoritatively (no store scan) and starts it asynchronously via StartJob.
 func TestHandleTriggerSyncGenericSource(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	sched := newMockScheduler()
 	sched.scheduledJobs = map[string]bool{"granola:acct-1": true}
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, nil, sched, testLogger())
 
-	resp := servePOSTTestRequest(srv, "/api/v1/sync/acct-1?source_type=granola")
+	resp := servePOSTTestRequest(t.Context(), srv, "/api/v1/sync/acct-1?source_type=granola")
 
 	require.Equal(http.StatusAccepted, resp.Code, resp.Body.String())
 	assert.Equal([]string{"granola:acct-1"}, sched.startedJobs, "started generic job")
 	assert.Empty(sched.triggeredJobs, "TriggerJob must not be used for the async trigger path")
 }
 
+// TestHandleTriggerSyncGenericDisposition proves the 202 body reports what the
+// trigger did, and never says "started" when the job was already running.
+func TestHandleTriggerSyncGenericDisposition(t *testing.T) {
+	t.Parallel()
+	sched := newMockScheduler()
+	sched.scheduledJobs = map[string]bool{"granola:acct-1": true}
+	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, nil, sched, testLogger())
+	for _, disp := range []scheduler.JobDisposition{scheduler.JobStarted, scheduler.JobPending, scheduler.JobCoalesced} {
+		t.Run(string(disp), func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+			sched.startJobFn = func(_ string, _ bool) (scheduler.JobDisposition, error) {
+				return disp, nil
+			}
+
+			resp, request := httptest.NewRecorder(), httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://localhost:8080/api/v1/sync/acct-1?source_type=granola", nil)
+			request.Header.Set("Origin", "http://localhost:8080")
+			srv.Router().ServeHTTP(resp, request)
+
+			require.Equal(http.StatusAccepted, resp.Code, resp.Body.String())
+			var body TriggerSyncResponse
+			require.NoError(json.Unmarshal(resp.Body.Bytes(), &body))
+			assert.Equal(string(disp), body.Disposition)
+			assert.Equal("accepted", body.Status)
+			if disp == scheduler.JobStarted {
+				assert.Contains(body.Message, "started")
+			} else {
+				assert.NotContains(body.Message, "started")
+			}
+			if disp == scheduler.JobCoalesced {
+				assert.Contains(body.Message, "no additional run")
+				assert.NotContains(body.Message, "running", "a queued initial run is not running yet")
+			}
+		})
+	}
+}
+
 // TestHandleTriggerSyncBeeperSource confirms a beeper source (one of many under
 // the singleton "beeper" job) starts that shared job.
 func TestHandleTriggerSyncBeeperSource(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	sched := newMockScheduler()
 	sched.scheduledJobs = map[string]bool{BeeperJobName: true}
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, nil, sched, testLogger())
 
-	resp := servePOSTTestRequest(srv, "/api/v1/sync/beeper-account-1?source_type=beeper")
+	resp := servePOSTTestRequest(t.Context(), srv, "/api/v1/sync/beeper-account-1?source_type=beeper")
 
 	require.Equal(http.StatusAccepted, resp.Code, resp.Body.String())
 	assert.Equal([]string{BeeperJobName}, sched.startedJobs, "started beeper job")
@@ -3569,12 +4510,13 @@ func TestHandleTriggerSyncBeeperSource(t *testing.T) {
 // TestHandleTriggerSyncGenericSourceNotScheduled confirms a generic source
 // whose job is not scheduled still returns 404 and starts nothing.
 func TestHandleTriggerSyncGenericSourceNotScheduled(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	sched := newMockScheduler() // no scheduledJobs
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, nil, sched, testLogger())
 
-	resp := servePOSTTestRequest(srv, "/api/v1/sync/acct-2?source_type=circleback")
+	resp := servePOSTTestRequest(t.Context(), srv, "/api/v1/sync/acct-2?source_type=circleback")
 
 	require.Equal(http.StatusNotFound, resp.Code, resp.Body.String())
 	assert.Empty(sched.startedJobs, "no job started")
@@ -3586,6 +4528,7 @@ func TestHandleTriggerSyncGenericSourceNotScheduled(t *testing.T) {
 // still trigger the GRANOLA job via source_type dispatch, never the account
 // scheduler's TriggerSync for that email.
 func TestHandleTriggerSyncGenericIdentifierCollidesWithScheduledAccount(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	const collidingIdentifier = "shared@example.com"
@@ -3594,7 +4537,7 @@ func TestHandleTriggerSyncGenericIdentifierCollidesWithScheduledAccount(t *testi
 	sched.scheduledJobs = map[string]bool{"granola:" + collidingIdentifier: true}
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, nil, sched, testLogger())
 
-	resp := servePOSTTestRequest(srv, "/api/v1/sync/"+collidingIdentifier+"?source_type=granola")
+	resp := servePOSTTestRequest(t.Context(), srv, "/api/v1/sync/"+collidingIdentifier+"?source_type=granola")
 
 	require.Equal(http.StatusAccepted, resp.Code, resp.Body.String())
 	assert.Equal([]string{"granola:" + collidingIdentifier}, sched.startedJobs, "started the granola job")
@@ -3606,6 +4549,7 @@ func TestHandleTriggerSyncGenericIdentifierCollidesWithScheduledAccount(t *testi
 // granola source whose identifier equals a scheduled account email must
 // report the generic job's state, not the account scheduler's.
 func TestHandleSourceStatusGenericIdentifierCollidesWithScheduledAccount(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	const collidingIdentifier = "shared@example.com"
@@ -3626,7 +4570,7 @@ func TestHandleSourceStatusGenericIdentifierCollidesWithScheduledAccount(t *test
 	require.NoError(err, "GetOrCreateSource granola")
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, sched, testLogger())
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/sources/status?source_type=granola", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status?source_type=granola", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -3641,6 +4585,7 @@ func TestHandleSourceStatusGenericIdentifierCollidesWithScheduledAccount(t *test
 }
 
 func TestMeetingImportIdentifierCollisionDoesNotEnableAccountSync(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	const collidingIdentifier = "shared@example.com"
@@ -3661,7 +4606,8 @@ func TestMeetingImportIdentifierCollisionDoesNotEnableAccountSync(t *testing.T) 
 		testLogger(),
 	)
 
-	statusReq := httptest.NewRequest(
+	statusReq := httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodGet,
 		"/api/v1/sources/status?source_type="+meetingimport.SourceType,
 		nil,
@@ -3678,6 +4624,7 @@ func TestMeetingImportIdentifierCollisionDoesNotEnableAccountSync(t *testing.T) 
 	assert.Equal("source_not_schedulable", status.Sources[0].SyncUnavailableReason)
 
 	triggerResp := servePOSTTestRequest(
+		t.Context(),
 		srv,
 		"/api/v1/sync/"+collidingIdentifier+"?source_type="+meetingimport.SourceType,
 	)
@@ -3688,6 +4635,7 @@ func TestMeetingImportIdentifierCollisionDoesNotEnableAccountSync(t *testing.T) 
 }
 
 func TestAccountScheduledSourceTypesSupportStatusAndTrigger(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		sourceType string
@@ -3709,7 +4657,7 @@ func TestAccountScheduledSourceTypesSupportStatusAndTrigger(t *testing.T) {
 				Schedule: "0 */6 * * *",
 			}}
 			var triggeredIdentifier string
-			sched.triggerFn = func(identifier string) error {
+			sched.triggerFn = func(identifier string, _ bool) error {
 				triggeredIdentifier = identifier
 				return nil
 			}
@@ -3723,7 +4671,8 @@ func TestAccountScheduledSourceTypesSupportStatusAndTrigger(t *testing.T) {
 				testLogger(),
 			)
 
-			statusReq := httptest.NewRequest(
+			statusReq := httptest.NewRequestWithContext(
+				t.Context(),
 				http.MethodGet,
 				"/api/v1/sources/status?source_type="+tc.sourceType,
 				nil,
@@ -3742,6 +4691,7 @@ func TestAccountScheduledSourceTypesSupportStatusAndTrigger(t *testing.T) {
 			assert.Empty(status.Sources[0].SyncUnavailableReason, "SyncUnavailableReason")
 
 			triggerResp := servePOSTTestRequest(
+				t.Context(),
 				srv,
 				"/api/v1/sync/"+tc.identifier+"?source_type="+tc.sourceType,
 			)
@@ -3757,6 +4707,7 @@ func TestAccountScheduledSourceTypesSupportStatusAndTrigger(t *testing.T) {
 // account-scheduler type (gmail), which must report ok=false since it's
 // governed by the account scheduler, not a generic job.
 func TestSchedulerJobNameForSource(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 
 	cases := []struct {
@@ -3770,8 +4721,16 @@ func TestSchedulerJobNameForSource(t *testing.T) {
 		{"gcal", gcal.SourceType, "alice@example.com/primary", "gcal:alice@example.com", true},
 		{"gcal no calendar id", gcal.SourceType, "alice@example.com", "", false},
 		{"granola", granola.SourceType, "acct-1", "granola:acct-1", true},
+		{"omi", "omi", "omi-work", "omi:omi-work", true},
 		{"circleback", circleback.SourceType, "acct-2", "circleback:acct-2", true},
+		{"notion meetings", notionmeetings.SourceType, "acct-3", "notion-meetings:acct-3", true},
+		{"muesli", muesli.SourceType, "mac", "muesli:mac", true},
+		{"bland", bland.SourceType, "work", "bland:work", true},
+		{"plaud", "plaud", "work", "plaud:work", true},
+		{"pocket", "pocket", "personal", "pocket:personal", true},
+		{"twenty", "twenty", "work", "twenty:work", true},
 		{"beeper", "beeper", "beeper-account-1", "beeper", true},
+		{"matrix", "matrix", "@archive:example.org", "matrix", true},
 		{"slack", "slack", "T01:U01", "slack", true},
 		{"account scheduler type", "gmail", "alice@example.com", "", false},
 	}
@@ -3785,10 +4744,14 @@ func TestSchedulerJobNameForSource(t *testing.T) {
 }
 
 func TestHandleGetMessage(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
-	srv, _ := newTestServerWithMockStore(t)
+	srv, mock := newTestServerWithMockStore(t)
+	mock.messages[0].RelatedMessageID = new(int64(43))
+	mock.messages[0].ConversationTitle = "Team chat"
+	mock.messages[0].HiddenTextPresent = true
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages/1", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/1", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -3799,14 +4762,18 @@ func TestHandleGetMessage(t *testing.T) {
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp), "failed to decode response")
 
 	assert.Equal(int64(1), resp.ID, "id")
+	assert.Equal(new(int64(43)), resp.RelatedMessageID)
 	assert.Equal("Test Subject", resp.Subject, "subject")
+	assert.Equal("Team chat", resp.ConversationTitle, "conversation title")
 	assert.Equal("This is the full message body text.", resp.Body, "body")
+	assert.True(resp.HiddenTextPresent)
 }
 
 func TestHandleGetMessageNotFound(t *testing.T) {
+	t.Parallel()
 	srv, _ := newTestServerWithMockStore(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages/99999", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/99999", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -3815,9 +4782,10 @@ func TestHandleGetMessageNotFound(t *testing.T) {
 }
 
 func TestHandleGetMessageInvalidID(t *testing.T) {
+	t.Parallel()
 	srv, _ := newTestServerWithMockStore(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages/invalid", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/invalid", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -3825,27 +4793,31 @@ func TestHandleGetMessageInvalidID(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code, "status")
 }
 
-func TestHandleGetMessage_EngineBodyHTML(t *testing.T) {
+func TestHandleGetMessage_EngineBodyHTMLAndRelatedID(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	engine := &querytest.MockEngine{
 		Messages: map[int64]*query.MessageDetail{
 			42: {
-				ID:              42,
-				SourceMessageID: "source-42",
-				Subject:         "HTML Email",
-				From:            []query.Address{{Email: "sender@example.com", Name: "Sender"}},
-				To:              []query.Address{{Email: "rcpt@example.com"}},
-				SentAt:          time.Date(2024, 6, 1, 12, 0, 0, 0, time.UTC),
-				Labels:          []string{"INBOX"},
-				BodyText:        "plain fallback",
-				BodyHTML:        "<p>Hello</p>",
+				ID:                42,
+				RelatedMessageID:  new(int64(43)),
+				SourceMessageID:   "source-42",
+				Subject:           "HTML Email",
+				IsFromMe:          true,
+				From:              []query.Address{{Email: "sender@example.com", Name: "Sender"}},
+				To:                []query.Address{{Email: "rcpt@example.com"}},
+				SentAt:            time.Date(2024, 6, 1, 12, 0, 0, 0, time.UTC),
+				Labels:            []string{"INBOX"},
+				BodyText:          "plain fallback",
+				BodyHTML:          "<p>Hello</p>",
+				HiddenTextPresent: true,
 			},
 		},
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages/42", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/42", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -3855,9 +4827,12 @@ func TestHandleGetMessage_EngineBodyHTML(t *testing.T) {
 	require.NoError(json.NewDecoder(w.Body).Decode(&resp), "failed to decode")
 	assert.Equal("plain fallback", resp["body"], "body")
 	assert.Equal("<p>Hello</p>", resp["body_html"], "body_html")
+	assert.Equal(true, resp["hidden_text_present"])
 	assert.Equal("source-42", resp["source_message_id"], "source_message_id")
 	assert.Equal("HTML Email", resp["subject"], "subject")
 	assert.Equal("Sender <sender@example.com>", resp["from"], "from")
+	assert.Equal(true, resp["is_from_me"], "is_from_me")
+	assert.InDelta(43, resp["related_message_id"], 0)
 	assert.NotContains(resp, "deleted_at", "deleted_at should be omitted for live message")
 }
 
@@ -3865,6 +4840,7 @@ func TestHandleGetMessage_EngineBodyHTML(t *testing.T) {
 // deleted_at in the response when the underlying message has a
 // deleted_from_source_at timestamp.
 func TestHandleGetMessage_EngineDeletedAt(t *testing.T) {
+	t.Parallel()
 	deletedAt := time.Date(2024, 7, 1, 9, 30, 0, 0, time.UTC)
 	engine := &querytest.MockEngine{
 		Messages: map[int64]*query.MessageDetail{
@@ -3880,7 +4856,7 @@ func TestHandleGetMessage_EngineDeletedAt(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages/42", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/42", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -3893,9 +4869,10 @@ func TestHandleGetMessage_EngineDeletedAt(t *testing.T) {
 }
 
 func TestHandleSearchMissingQuery(t *testing.T) {
+	t.Parallel()
 	srv, _ := newTestServerWithMockStore(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -3904,9 +4881,10 @@ func TestHandleSearchMissingQuery(t *testing.T) {
 }
 
 func TestHandleSearch(t *testing.T) {
+	t.Parallel()
 	srv, _ := newTestServerWithMockStore(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=Test", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=Test", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -3919,7 +4897,42 @@ func TestHandleSearch(t *testing.T) {
 	assert.Equal(t, "Test", resp.Query, "query")
 }
 
+// TestHandleSearchListIDUsesStructuredStoreQuery catches list-only HTTP
+// searches being routed through the raw full-text path instead of the Store
+// predicate that owns List-Id matching.
+func TestHandleSearchListIDUsesStructuredStoreQuery(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	st := testutil.NewTestStore(t)
+	source, err := st.GetOrCreateSource("gmail", "list-search@example.test")
+	require.NoError(err, "create source")
+	conversationID, err := st.EnsureConversation(t.Context(), source.ID, "list-search-thread", "List search")
+	require.NoError(err, "create conversation")
+	messageID, err := st.UpsertMessage(&store.Message{
+		SourceID:        source.ID,
+		SourceMessageID: "list-search-message",
+		ConversationID:  conversationID,
+		MessageType:     store.MessageTypeEmail,
+		ListID:          sql.NullString{String: "<alerts.example.test>", Valid: true},
+	})
+	require.NoError(err, "create list message")
+
+	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, nil, testLogger())
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"/api/v1/search?q="+url.QueryEscape("list:alerts.example.test"), nil)
+	response := httptest.NewRecorder()
+	srv.Router().ServeHTTP(response, request)
+
+	require.Equal(http.StatusOK, response.Code, "status: %s", response.Body.String())
+	var body SearchResult
+	require.NoError(json.NewDecoder(response.Body).Decode(&body), "decode response")
+	require.Equal(int64(1), body.Total, "total")
+	require.Len(body.Messages, 1, "messages")
+	assert.Equal(t, messageID, body.Messages[0].ID, "List-Id result")
+}
+
 func TestHandleSearchInvalidOperatorValueReturns400(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		query     string
@@ -3935,7 +4948,7 @@ func TestHandleSearchInvalidOperatorValueReturns400(t *testing.T) {
 			assert := assert.New(t)
 			srv, st := newTestServerWithMockStore(t)
 
-			req := httptest.NewRequest(http.MethodGet,
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 				"/api/v1/search?q="+url.QueryEscape(tc.query), nil)
 			w := httptest.NewRecorder()
 			srv.Router().ServeHTTP(w, req)
@@ -3953,6 +4966,7 @@ func TestHandleSearchInvalidOperatorValueReturns400(t *testing.T) {
 }
 
 func TestHandleSearchPlainTextAccountScopeUsesStructuredSearch(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, st := newTestServerWithMockStore(t)
@@ -3962,7 +4976,7 @@ func TestHandleSearchPlainTextAccountScopeUsesStructuredSearch(t *testing.T) {
 		},
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=lunch&account=alice@example.com", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=lunch&account=alice@example.com", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -3975,12 +4989,13 @@ func TestHandleSearchPlainTextAccountScopeUsesStructuredSearch(t *testing.T) {
 }
 
 func TestHandleSearchAccountLookupErrorReturnsInternal(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, st := newTestServerWithMockStore(t)
 	st.sourcesByLookupErr = errors.New("source index unavailable")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=lunch&account=alice@example.com", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=lunch&account=alice@example.com", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -3993,28 +5008,60 @@ func TestHandleSearchAccountLookupErrorReturnsInternal(t *testing.T) {
 	assert.Equal("Failed to resolve CLI scope", resp.Message, "error message")
 }
 
-func TestHandleTriggerSync(t *testing.T) {
+func TestHandleTriggerSyncManualAttributionAcrossAuthModes(t *testing.T) {
+	t.Parallel()
+	assert, require := assert.New(t), require.New(t)
 	cfg := &config.Config{
-		Server: config.ServerConfig{APIPort: 8080},
+		Server: config.ServerConfig{APIPort: 8080, APIKey: testSessionAPIKey},
 		Accounts: []config.AccountSchedule{
-			{Email: "test@gmail.com", Schedule: "0 2 * * *", Enabled: true},
+			{Email: "test@example.com", Schedule: "0 2 * * *", Enabled: true},
 		},
 	}
 
 	sched := newMockScheduler()
-	sched.scheduled["test@gmail.com"] = true
+	sched.scheduled["test@example.com"] = true
+	sched.scheduledJobs = map[string]bool{"granola:test@example.com": true}
+	var reserved bool
+	sched.triggerFn = func(email string, manual bool) error {
+		assert.Equal("test@example.com", email)
+		reserved = manual
+		return nil
+	}
+	sched.startJobFn = func(name string, manual bool) (scheduler.JobDisposition, error) {
+		assert.Equal("granola:test@example.com", name)
+		reserved = manual
+		return scheduler.JobStarted, nil
+	}
 
 	srv := NewServer(cfg, nil, sched, testLogger())
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/sync/test@gmail.com", nil)
-	w := httptest.NewRecorder()
-
-	srv.Router().ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusAccepted, w.Code, "status (body: %s)", w.Body.String())
+	browser := loginSavedViewSession(t, srv)
+	for _, test := range []struct {
+		mode    AuthMode
+		headers http.Header
+	}{
+		{AuthModeSession, browser.mutationHeaders()},
+		{AuthModeAPIKey, http.Header{"X-Api-Key": {testSessionAPIKey}}},
+		{AuthModeLoopback, http.Header{}},
+	} {
+		if test.mode == AuthModeLoopback {
+			cfg.Server.APIKey = ""
+		}
+		for _, sourceType := range []string{"gmail", "granola"} {
+			reserved = test.mode == AuthModeAPIKey
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://localhost:8080/api/v1/sync/test@example.com?source_type="+sourceType, nil)
+			req.Header = test.headers
+			req.Header.Set("Origin", "http://localhost:8080")
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, req)
+			require.Equal(http.StatusAccepted, w.Code, w.Body.String())
+			assert.Equal(test.mode != AuthModeAPIKey, reserved, "%s/%s", test.mode, sourceType)
+		}
+	}
 }
 
 func TestHandleTriggerSyncNotFound(t *testing.T) {
+	t.Parallel()
 	cfg := &config.Config{
 		Server: config.ServerConfig{APIPort: 8080},
 	}
@@ -4022,7 +5069,7 @@ func TestHandleTriggerSyncNotFound(t *testing.T) {
 	sched := newMockScheduler()
 	srv := NewServer(cfg, nil, sched, testLogger())
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/sync/unknown@gmail.com", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/sync/unknown@gmail.com", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -4031,19 +5078,20 @@ func TestHandleTriggerSyncNotFound(t *testing.T) {
 }
 
 func TestHandleTriggerSyncConflict(t *testing.T) {
+	t.Parallel()
 	cfg := &config.Config{
 		Server: config.ServerConfig{APIPort: 8080},
 	}
 
 	sched := newMockScheduler()
 	sched.scheduled["test@gmail.com"] = true
-	sched.triggerFn = func(email string) error {
+	sched.triggerFn = func(email string, _ bool) error {
 		return errors.New("sync already running for test@gmail.com")
 	}
 
 	srv := NewServer(cfg, nil, sched, testLogger())
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/sync/test@gmail.com", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/sync/test@gmail.com", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -4052,10 +5100,11 @@ func TestHandleTriggerSyncConflict(t *testing.T) {
 }
 
 func TestErrorResponseShape(t *testing.T) {
+	t.Parallel()
 	srv, _ := newTestServerWithMockStore(t)
 
 	// Test with invalid ID to get a 400 error
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages/invalid", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/invalid", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -4068,6 +5117,7 @@ func TestErrorResponseShape(t *testing.T) {
 }
 
 func TestMessageSummaryNilSlices(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	store := &mockStore{
@@ -4088,7 +5138,7 @@ func TestMessageSummaryNilSlices(t *testing.T) {
 	sched := newMockScheduler()
 	srv := NewServer(cfg, store, sched, testLogger())
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -4113,19 +5163,21 @@ func TestMessageSummaryNilSlices(t *testing.T) {
 }
 
 func TestQueryMessageSummaryPreservesSourceID(t *testing.T) {
+	t.Parallel()
 	summary := toMessageSummaryFromQuery(query.MessageSummary{ID: 1, SourceID: 42})
 
 	assert.Equal(t, int64(42), summary.SourceID)
 }
 
 func TestMessageSummaryCcBccInResponse(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, ms := newTestServerWithMockStore(t)
 	ms.messages[0].Cc = []string{"cc1@example.com", "cc2@example.com"}
 	ms.messages[0].Bcc = []string{"bcc@example.com"}
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -4158,11 +5210,12 @@ func TestMessageSummaryCcBccInResponse(t *testing.T) {
 }
 
 func TestMessageSummaryCcBccOmittedWhenEmpty(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, _ := newTestServerWithMockStore(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -4181,13 +5234,14 @@ func TestMessageSummaryCcBccOmittedWhenEmpty(t *testing.T) {
 }
 
 func TestGetMessageCcBccInResponse(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, ms := newTestServerWithMockStore(t)
 	ms.messages[0].Cc = []string{"cc@example.com"}
 	ms.messages[0].Bcc = []string{"bcc@example.com"}
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages/1", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/1", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -4203,6 +5257,7 @@ func TestGetMessageCcBccInResponse(t *testing.T) {
 }
 
 func TestGetMessageIncludesAttachmentID(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, ms := newTestServerWithMockStore(t)
@@ -4216,7 +5271,7 @@ func TestGetMessageIncludesAttachmentID(t *testing.T) {
 		URL:         "/api/v1/attachments/77",
 	}}
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages/1", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/1", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -4230,6 +5285,7 @@ func TestGetMessageIncludesAttachmentID(t *testing.T) {
 }
 
 func TestHandleUploadToken(t *testing.T) {
+	t.Parallel()
 	// Create temp directory for tokens
 	tmpDir := t.TempDir()
 
@@ -4247,7 +5303,7 @@ func TestHandleUploadToken(t *testing.T) {
 		"expiry": "2024-12-31T23:59:59Z"
 	}`
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/token/test@gmail.com", strings.NewReader(tokenJSON))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/auth/token/test@gmail.com", strings.NewReader(tokenJSON))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 
@@ -4262,6 +5318,7 @@ func TestHandleUploadToken(t *testing.T) {
 }
 
 func TestHandleUploadToken_PreservesClientID(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	tmpDir := t.TempDir()
 
@@ -4279,7 +5336,7 @@ func TestHandleUploadToken_PreservesClientID(t *testing.T) {
 		"client_id": "myapp.apps.googleusercontent.com"
 	}`
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/token/test@gmail.com", strings.NewReader(tokenJSON))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/auth/token/test@gmail.com", strings.NewReader(tokenJSON))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 
@@ -4300,6 +5357,7 @@ func TestHandleUploadToken_PreservesClientID(t *testing.T) {
 }
 
 func TestHandleUploadTokenInvalidJSON(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	tmpDir := t.TempDir()
@@ -4311,7 +5369,7 @@ func TestHandleUploadTokenInvalidJSON(t *testing.T) {
 	sched := newMockScheduler()
 	srv := NewServer(cfg, nil, sched, testLogger())
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/token/test@gmail.com", strings.NewReader("not valid json"))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/auth/token/test@gmail.com", strings.NewReader("not valid json"))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 
@@ -4325,6 +5383,7 @@ func TestHandleUploadTokenInvalidJSON(t *testing.T) {
 }
 
 func TestHandleUploadTokenMissingRefreshToken(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	tmpDir := t.TempDir()
@@ -4342,7 +5401,7 @@ func TestHandleUploadTokenMissingRefreshToken(t *testing.T) {
 		"token_type": "Bearer"
 	}`
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/token/test@gmail.com", strings.NewReader(tokenJSON))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/auth/token/test@gmail.com", strings.NewReader(tokenJSON))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 
@@ -4356,6 +5415,7 @@ func TestHandleUploadTokenMissingRefreshToken(t *testing.T) {
 }
 
 func TestHandleUploadTokenInvalidEmail(t *testing.T) {
+	t.Parallel()
 	cfg := &config.Config{
 		Server: config.ServerConfig{APIPort: 8080},
 	}
@@ -4375,7 +5435,7 @@ func TestHandleUploadTokenInvalidEmail(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/token/"+tc.email, strings.NewReader(tokenJSON))
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/auth/token/"+tc.email, strings.NewReader(tokenJSON))
 			req.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
 
@@ -4386,24 +5446,22 @@ func TestHandleUploadTokenInvalidEmail(t *testing.T) {
 	}
 }
 
-func TestHandleUploadTokenMissingEmail(t *testing.T) {
-	cfg := &config.Config{
-		Server: config.ServerConfig{APIPort: 8080},
-	}
-	sched := newMockScheduler()
-	srv := NewServer(cfg, nil, sched, testLogger())
-
-	// Request without email in path - should 404 since route doesn't match
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/token/", strings.NewReader("{}"))
-	w := httptest.NewRecorder()
-
-	srv.Router().ServeHTTP(w, req)
-
-	// Chi router will 404 on missing path parameter
-	assert.Contains(t, []int{http.StatusNotFound, http.StatusBadRequest}, w.Code, "status = %d, want 404 or 400", w.Code)
+func TestHandleAddAccountPreservesSavedMailClients(t *testing.T) {
+	srv, path := newSettingsTestServer(t, "")
+	snapshot, cfg, err := srv.readPersistedSettings()
+	require.NoError(t, err)
+	_, err = config.EditConfigFilePrivate(path, snapshot.ETag, []config.Edit{{Key: "oauth.client_secrets", Value: filepath.Join(cfg.TokensDir(), "google_client_secret.json")}, {Key: "microsoft.client_id", Value: "00000000-0000-0000-0000-000000000001"}})
+	require.NoError(t, err)
+	response := performSettingsRequest(t, srv, http.MethodPost, "/api/v1/accounts", []byte(`{"email":"reader@example.com"}`), "", "")
+	require.Equal(t, http.StatusCreated, response.Code, response.Body.String())
+	saved, err := config.Load(path, "")
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(cfg.TokensDir(), "google_client_secret.json"), saved.OAuth.ClientSecrets)
+	assert.Equal(t, "00000000-0000-0000-0000-000000000001", saved.Microsoft.ClientID)
 }
 
 func TestHandleAddAccount(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	tmpDir := t.TempDir()
@@ -4416,7 +5474,7 @@ func TestHandleAddAccount(t *testing.T) {
 	srv := NewServer(cfg, nil, sched, testLogger())
 
 	body := `{"email": "new@gmail.com", "schedule": "0 3 * * *"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/accounts", strings.NewReader(body))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/accounts", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 
@@ -4433,18 +5491,41 @@ func TestHandleAddAccount(t *testing.T) {
 	assert.Equal("new@gmail.com", sched.addedAccts[0], "scheduler.AddAccount account")
 }
 
+func TestHandleAddAccountReportsRefusedSave(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	tmpDir := t.TempDir()
+	require.NoError(os.WriteFile(filepath.Join(tmpDir, "config.toml"),
+		[]byte("[integrations.kata]\nendpoint = '://invalid'\n"), 0o600))
+	cfg := &config.Config{Server: config.ServerConfig{APIPort: 8080}, HomeDir: tmpDir}
+	srv := NewServer(cfg, nil, newMockScheduler(), testLogger())
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/accounts", strings.NewReader(`{"email": "new@gmail.com"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+
+	require.Equal(http.StatusInternalServerError, w.Code, w.Body.String())
+	require.Contains(w.Body.String(), "refusing to save config")
+	require.Contains(w.Body.String(), "[integrations.kata]")
+	require.Empty(cfg.Accounts)
+}
+
 func TestHandleAddAccountDuplicate(t *testing.T) {
+	t.Parallel()
 	cfg := &config.Config{
-		Server: config.ServerConfig{APIPort: 8080},
+		HomeDir: t.TempDir(),
+		Server:  config.ServerConfig{APIPort: 8080},
 		Accounts: []config.AccountSchedule{
-			{Email: "existing@gmail.com", Schedule: "0 2 * * *", Enabled: true},
+			{Email: "existing@example.test", Schedule: "0 2 * * *", Enabled: true},
 		},
 	}
+	require.NoError(t, os.WriteFile(filepath.Join(cfg.HomeDir, "config.toml"), []byte("[[accounts]]\nemail = \"existing@example.test\"\nschedule = \"0 2 * * *\"\nenabled = true\n"), 0600))
 	sched := newMockScheduler()
 	srv := NewServer(cfg, nil, sched, testLogger())
 
-	body := `{"email": "existing@gmail.com"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/accounts", strings.NewReader(body))
+	body := `{"email": "existing@example.test"}`
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/accounts", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 
@@ -4457,7 +5538,38 @@ func TestHandleAddAccountDuplicate(t *testing.T) {
 	assert.Equal(t, "exists", resp["status"], "status")
 }
 
+func TestHandleAddAccountSchedulesEntryWithoutSchedule(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	cfg := &config.Config{
+		Server:   config.ServerConfig{APIPort: 8080},
+		HomeDir:  tmpDir,
+		Accounts: []config.AccountSchedule{{Email: "filtered@example.com", GmailSkipSpamTrash: true}},
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "config.toml"), []byte("[[accounts]]\nemail = \"filtered@example.com\"\ngmail_skip_spam_trash = true\n"), 0600))
+	sched := newMockScheduler()
+	srv := NewServer(cfg, nil, sched, testLogger())
+
+	body := `{"email": "filtered@example.com", "schedule": "0 3 * * *"}`
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/accounts", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusCreated, w.Code, "status (body: %s)", w.Body.String())
+	assert.Equal(t, []string{"filtered@example.com"}, sched.addedAccts)
+	var saved struct {
+		Accounts []config.AccountSchedule `toml:"accounts"`
+	}
+	_, err := toml.DecodeFile(filepath.Join(tmpDir, "config.toml"), &saved)
+	require.NoError(t, err)
+	assert.Equal(t, []config.AccountSchedule{
+		{Email: "filtered@example.com", Schedule: "0 3 * * *", Enabled: true, GmailSkipSpamTrash: true},
+	}, saved.Accounts)
+}
+
 func TestHandleAddAccountInvalidCron(t *testing.T) {
+	t.Parallel()
 	cfg := &config.Config{
 		Server: config.ServerConfig{APIPort: 8080},
 	}
@@ -4465,7 +5577,7 @@ func TestHandleAddAccountInvalidCron(t *testing.T) {
 	srv := NewServer(cfg, nil, sched, testLogger())
 
 	body := `{"email": "new@gmail.com", "schedule": "not a cron"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/accounts", strings.NewReader(body))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/accounts", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 
@@ -4479,6 +5591,7 @@ func TestHandleAddAccountInvalidCron(t *testing.T) {
 }
 
 func TestHandleAddAccountInvalidEmail(t *testing.T) {
+	t.Parallel()
 	cfg := &config.Config{
 		Server: config.ServerConfig{APIPort: 8080},
 	}
@@ -4497,73 +5610,12 @@ func TestHandleAddAccountInvalidEmail(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, "/api/v1/accounts", strings.NewReader(tt.body))
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/accounts", strings.NewReader(tt.body))
 			req.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
 			srv.Router().ServeHTTP(w, req)
 
 			assert.Equal(t, tt.code, w.Code, "status")
-		})
-	}
-}
-
-func TestHandleAddAccountSaveFailure(t *testing.T) {
-	// Point HomeDir to a file (not a directory) so Save() fails
-	tmpFile := filepath.Join(t.TempDir(), "not-a-dir")
-	require.NoError(t, os.WriteFile(tmpFile, []byte("x"), 0600), "create blocker file")
-
-	cfg := &config.Config{
-		Server:  config.ServerConfig{APIPort: 8080},
-		HomeDir: tmpFile, // Save() will fail: can't mkdir inside a file
-	}
-	sched := newMockScheduler()
-	srv := NewServer(cfg, nil, sched, testLogger())
-
-	body := `{"email": "fail@gmail.com", "schedule": "0 2 * * *"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/accounts", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-
-	srv.Router().ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusInternalServerError, w.Code, "status")
-
-	// In-memory state should be rolled back
-	assert.Empty(t, cfg.Accounts, "cfg.Accounts has %d entries, want 0 (rollback failed)", len(cfg.Accounts))
-}
-
-func TestSanitizeTokenPath(t *testing.T) {
-	tokensDir := "/data/tokens"
-
-	tests := []struct {
-		name  string
-		email string
-	}{
-		{"normal email", "user@gmail.com"},
-		{"email with plus", "user+tag@gmail.com"},
-		{"email with dots", "first.last@gmail.com"},
-		{"path traversal attempt", "../../../etc/passwd"},
-		{"slash in email", "user/evil@gmail.com"},
-		{"backslash in email", "user\\evil@gmail.com"},
-		{"null byte", "user\x00evil@gmail.com"},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			result := sanitizeTokenPath(tokensDir, tc.email)
-
-			// Result must be within tokensDir (path traversal prevention)
-			cleanResult := filepath.Clean(result)
-			cleanTokensDir := filepath.Clean(tokensDir)
-			assert.True(t, strings.HasPrefix(cleanResult, cleanTokensDir+string(os.PathSeparator)),
-				"path %q escapes tokensDir %q", result, tokensDir)
-
-			// Result must end with .json
-			assert.True(t, strings.HasSuffix(result, ".json"), "path %q doesn't end with .json", result)
-
-			// Result must not contain path separators in the filename
-			base := filepath.Base(result)
-			assert.False(t, strings.ContainsAny(base, "/\\"), "filename %q contains path separators", base)
 		})
 	}
 }
@@ -4614,6 +5666,7 @@ func newTestServerWithEngine(t *testing.T, engine query.Engine) *Server {
 }
 
 func TestHandleAggregates(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	engine := &querytest.MockEngine{
@@ -4624,7 +5677,7 @@ func TestHandleAggregates(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/aggregates?view_type=senders", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/aggregates?view_type=senders", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -4639,7 +5692,45 @@ func TestHandleAggregates(t *testing.T) {
 	assert.Equal("alice@example.com", resp.Rows[0].Key, "first row key")
 }
 
+// TestHandleAggregatesListsView catches API parsing or response conversion
+// that rejects the Lists view or reports it as another aggregate dimension.
+func TestHandleAggregatesListsView(t *testing.T) {
+	t.Parallel()
+	srv := newTestServerWithEngine(t, &querytest.MockEngine{})
+	w := httptest.NewRecorder()
+
+	srv.Router().ServeHTTP(w,
+		httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/aggregates?view_type=lists", nil))
+
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	var resp AggregateResponse
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	assert.Equal(t, "lists", resp.ViewType)
+}
+
+func TestHandleAggregatesCacheUnavailable(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	engine := &querytest.MockEngine{
+		AggregateFunc: func(_ context.Context, viewType query.ViewType, _ query.AggregateOptions) ([]query.AggregateRow, error) {
+			assert.Equal(query.ViewSenders, viewType)
+			return nil, fmt.Errorf("aggregate: %w", query.ErrCacheUnavailable)
+		},
+	}
+	srv := newTestServerWithEngine(t, engine)
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w,
+		httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/aggregates?view_type=senders", nil))
+
+	assert.Equal(http.StatusServiceUnavailable, w.Code, "body: %s", w.Body.String())
+	var resp ErrorResponse
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	assert.Equal("analytical_cache_unavailable", resp.Error)
+	assert.Equal("The committed analytical cache is unavailable", resp.Message)
+}
+
 func TestHandleAggregatesNoEngine(t *testing.T) {
+	t.Parallel()
 	// Server without engine
 	cfg := &config.Config{
 		Server: config.ServerConfig{APIPort: 8080},
@@ -4653,7 +5744,7 @@ func TestHandleAggregatesNoEngine(t *testing.T) {
 		Logger:    testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/aggregates?view_type=senders", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/aggregates?view_type=senders", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -4662,18 +5753,26 @@ func TestHandleAggregatesNoEngine(t *testing.T) {
 }
 
 func TestHandleAggregatesInvalidViewType(t *testing.T) {
-	engine := &querytest.MockEngine{}
-	srv := newTestServerWithEngine(t, engine)
+	t.Parallel()
+	srv := newTestServerWithEngine(t, &querytest.MockEngine{})
+	for _, path := range []string{
+		"/api/v1/aggregates?view_type=invalid",
+		"/api/v1/aggregates/sub?view_type=invalid",
+		"/api/v1/search/fast?q=test&view_type=invalid",
+	} {
+		t.Run(path, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/aggregates?view_type=invalid", nil)
-	w := httptest.NewRecorder()
-
-	srv.Router().ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusBadRequest, w.Code, "status")
+			assert.Equal(t, http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+			assert.Contains(t, w.Body.String(), "lists",
+				"validation must advertise every supported aggregate view")
+		})
+	}
 }
 
 func TestHandleSubAggregates(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	engine := &querytest.MockEngine{
 		AggregateRows: []query.AggregateRow{
@@ -4683,7 +5782,7 @@ func TestHandleSubAggregates(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/aggregates/sub?view_type=labels&sender=alice@example.com", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/aggregates/sub?view_type=labels&sender=alice@example.com", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -4698,6 +5797,7 @@ func TestHandleSubAggregates(t *testing.T) {
 }
 
 func TestHandleFilteredMessages(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	var gotFilter query.MessageFilter
@@ -4718,7 +5818,7 @@ func TestHandleFilteredMessages(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages/filter?sender=alice@example.com&message_type=sms&limit=100", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/filter?sender=alice@example.com&message_type=sms&list_id=%3Cdev_1%40example.test%3E&limit=100", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -4732,24 +5832,29 @@ func TestHandleFilteredMessages(t *testing.T) {
 	require.True(ok, "expected messages array in response")
 	assert.Len(messages, 1, "messages count")
 	require.Equal("sms", gotFilter.MessageType, "message_type filter")
+	require.Equal("<dev_1@example.test>", gotFilter.ListID, "list_id filter")
 	msg, ok := messages[0].(map[string]any)
 	require.True(ok, "message row = %#v, want object", messages[0])
 	require.Equal("sms", msg["message_type"], "response message_type")
 }
 
 func TestHandleGmailIDsByFilterUsesQueryEngine(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	var gotFilter query.MessageFilter
 	engine := &querytest.MockEngine{
-		GetGmailIDsByFilterFunc: func(_ context.Context, filter query.MessageFilter) ([]string, error) {
+		GetDeletionTargetsByFilterFunc: func(_ context.Context, filter query.MessageFilter) ([]query.DeletionTarget, error) {
 			gotFilter = filter
-			return []string{"gm-1", "gm-2"}, nil
+			return []query.DeletionTarget{
+				{MessageID: 1, SourceID: 1, SourceType: "gmail", SourceIdentifier: "user@example.com", SourceMessageID: "gm-1"},
+				{MessageID: 2, SourceID: 1, SourceType: "gmail", SourceIdentifier: "user@example.com", SourceMessageID: "gm-2"},
+			}, nil
 		},
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages/gmail-ids?sender=alice@example.com&message_type=email", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/gmail-ids?sender=alice@example.com&message_type=email&list_id=%3Cdev_1%40example.test%3E", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -4757,6 +5862,7 @@ func TestHandleGmailIDsByFilterUsesQueryEngine(t *testing.T) {
 	require.Equal(http.StatusOK, w.Code, "status (body: %s)", w.Body.String())
 	assert.Equal("alice@example.com", gotFilter.Sender, "sender filter")
 	assert.Equal("email", gotFilter.MessageType, "message type filter")
+	assert.Equal("<dev_1@example.test>", gotFilter.ListID, "list_id filter")
 
 	var resp struct {
 		GmailIDs []string `json:"gmail_ids"`
@@ -4765,7 +5871,133 @@ func TestHandleGmailIDsByFilterUsesQueryEngine(t *testing.T) {
 	assert.Equal([]string{"gm-1", "gm-2"}, resp.GmailIDs, "gmail_ids")
 }
 
+func TestHandleGmailIDsByFilterResolvesSearchAndFilterTogether(t *testing.T) {
+	t.Parallel()
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	var calls int
+	engine := &querytest.MockEngine{
+		GetDeletionTargetsBySearchFunc: func(_ context.Context, parsed *search.Query, filter query.MessageFilter, mode query.DeletionSearchMode) ([]query.DeletionTarget, error) {
+			calls++
+			assertions.Equal([]string{"invoice"}, parsed.TextTerms)
+			assertions.Equal("alice@example.com", filter.Sender)
+			assertions.Equal(query.DeletionSearchDeep, mode)
+			return []query.DeletionTarget{{
+				MessageID: 1, SourceID: 1, SourceType: "gmail",
+				SourceIdentifier: "user@example.com", SourceMessageID: "gm-1",
+			}}, nil
+		},
+	}
+	srv := newTestServerWithEngine(t, engine)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/gmail-ids?sender=alice@example.com&q=invoice&search_mode=deep", nil)
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+
+	requirements.Equal(http.StatusOK, w.Code, "status (body: %s)", w.Body.String())
+	var resp GmailIDsResponse
+	requirements.NoError(json.NewDecoder(w.Body).Decode(&resp))
+	assertions.Equal(1, calls)
+	assertions.Equal([]string{"gm-1"}, resp.GmailIDs)
+	assertions.Equal("invoice", resp.SearchQuery)
+	assertions.Equal("deep", resp.SearchMode)
+}
+
+func TestHandleGmailIDsByFilterUsesBoundedSearchResolver(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	var calls int
+	engine := &querytest.MockEngine{
+		GetDeletionTargetsBySearchBoundedFunc: func(_ context.Context, _ *search.Query, _ query.MessageFilter, _ query.DeletionSearchMode, maxResults int) ([]query.DeletionTarget, int, error) {
+			calls++
+			assertions.Equal(query.MaxDeletionTargetSearchResults, maxResults)
+			return []query.DeletionTarget{{
+				MessageID: 1, SourceID: 7, SourceType: "gmail",
+				SourceIdentifier: "reader@example.test", SourceMessageID: "gmail-one",
+			}}, 2, nil
+		},
+	}
+	srv := newTestServerWithEngine(t, engine)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"/api/v1/messages/gmail-ids?sender=alice@example.test&q=bodyneedle&search_mode=fast&max_results=100001", nil)
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+
+	requirements.Equal(http.StatusOK, w.Code, "status (body: %s)", w.Body.String())
+	var resp GmailIDsResponse
+	requirements.NoError(json.NewDecoder(w.Body).Decode(&resp))
+	assertions.Equal(new(int64(2)), resp.MatchedCount)
+	assertions.Equal(1, calls)
+}
+
+func TestHandleGmailIDsByFilterRejectsInvalidMaxResults(t *testing.T) {
+	for _, tc := range []struct {
+		name, parameters string
+	}{
+		{"empty", "q=subject:newsletter&search_mode=fast&max_results="},
+		{"zero", "q=subject:newsletter&search_mode=fast&max_results=0"},
+		{"over limit", "q=subject:newsletter&search_mode=fast&max_results=100002"},
+		{"aggregate", "q=subject:newsletter&search_mode=aggregate&max_results=10"},
+		{"without query", "max_results=10"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := assert.New(t)
+			require := require.New(t)
+			calls := 0
+			engine := &querytest.MockEngine{
+				GetDeletionTargetsBySearchBoundedFunc: func(context.Context, *search.Query, query.MessageFilter, query.DeletionSearchMode, int) ([]query.DeletionTarget, int, error) {
+					calls++
+					return nil, 0, nil
+				},
+			}
+			srv := newTestServerWithEngine(t, engine)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/gmail-ids?"+tc.parameters, nil)
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, req)
+			require.Equal(http.StatusBadRequest, w.Code)
+			var resp struct {
+				Error string `json:"error"`
+			}
+			require.NoError(json.NewDecoder(w.Body).Decode(&resp))
+			assert.Equal("invalid_max_results", resp.Error)
+			assert.Zero(calls)
+		})
+	}
+}
+
+func TestHandleGmailIDsByFilterResolvesDisplayedAggregateSearch(t *testing.T) {
+	t.Parallel()
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	engine := &querytest.MockEngine{
+		GetDeletionTargetsByAggregateSearchFunc: func(
+			_ context.Context, raw string, filter query.MessageFilter, view query.ViewType, key string,
+		) ([]query.DeletionTarget, error) {
+			assertions.Equal("invoice", raw)
+			assertions.Equal("alice@example.com", filter.Sender)
+			assertions.Equal(query.ViewSenders, view)
+			assertions.Equal("alice@example.com", key)
+			return []query.DeletionTarget{{
+				MessageID: 1, SourceID: 1, SourceType: "gmail",
+				SourceIdentifier: "user@example.com", SourceMessageID: "gm-1",
+			}}, nil
+		},
+	}
+	srv := newTestServerWithEngine(t, engine)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"/api/v1/messages/gmail-ids?sender=alice@example.com&q=invoice&search_mode=aggregate&view_type=senders&aggregate_key=alice@example.com", nil)
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+
+	requirements.Equal(http.StatusOK, w.Code, "status (body: %s)", w.Body.String())
+	var resp GmailIDsResponse
+	requirements.NoError(json.NewDecoder(w.Body).Decode(&resp))
+	assertions.Equal([]string{"gm-1"}, resp.GmailIDs)
+	assertions.Equal("aggregate", resp.SearchMode)
+}
+
 func TestHandleGetAttachmentUsesQueryEngine(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	engine := &querytest.MockEngine{
@@ -4781,7 +6013,7 @@ func TestHandleGetAttachmentUsesQueryEngine(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/attachments/42", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/attachments/42", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -4798,37 +6030,36 @@ func TestHandleGetAttachmentUsesQueryEngine(t *testing.T) {
 }
 
 func TestHandleSearchByDomainsUsesQueryEngine(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	var gotDomains []string
 	var gotAfter, gotBefore *time.Time
 	var gotLimit, gotOffset int
 	engine := &querytest.MockEngine{
-		SearchByDomainsFunc: func(_ context.Context, domains []string, after, before *time.Time, limit, offset int) ([]query.MessageSummary, error) {
+		SearchByDomainsFunc: func(_ context.Context, domains []string, after, before *time.Time, limit, offset int, _ []int64) (query.DomainSearchResult, error) {
 			gotDomains = domains
 			gotAfter = after
 			gotBefore = before
 			gotLimit = limit
 			gotOffset = offset
-			return []query.MessageSummary{
-				{
-					ID:        1,
-					Subject:   "First",
-					FromEmail: "alice@example.com",
-					SentAt:    time.Date(2024, 1, 15, 10, 30, 0, 0, time.UTC),
+			return query.DomainSearchResult{
+				Messages: []query.MessageSummary{
+					{
+						ID:        1,
+						Subject:   "First",
+						FromEmail: "alice@example.com",
+						SentAt:    time.Date(2024, 1, 15, 10, 30, 0, 0, time.UTC),
+					},
 				},
-				{
-					ID:        2,
-					Subject:   "Second",
-					FromEmail: "bob@test.org",
-					SentAt:    time.Date(2024, 1, 16, 10, 30, 0, 0, time.UTC),
-				},
+				HasMore: true,
 			}, nil
 		},
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(
+	req := httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodGet,
 		"/api/v1/search/domains?domains=example.com,%20test.org&after=2024-01-01&before=2024-02-01&limit=1&offset=3",
 		nil,
@@ -4843,7 +6074,7 @@ func TestHandleSearchByDomainsUsesQueryEngine(t *testing.T) {
 	assert.Equal("2024-01-01", gotAfter.Format("2006-01-02"), "after")
 	require.NotNil(gotBefore, "before")
 	assert.Equal("2024-02-01", gotBefore.Format("2006-01-02"), "before")
-	assert.Equal(2, gotLimit, "fetch limit should probe one extra row")
+	assert.Equal(1, gotLimit, "the engine probes for more, so the handler asks for the page size")
 	assert.Equal(3, gotOffset, "offset")
 
 	var resp FilteredMessagesResponse
@@ -4857,6 +6088,7 @@ func TestHandleSearchByDomainsUsesQueryEngine(t *testing.T) {
 }
 
 func TestHandleFilteredMessagesIncludesDeletedAt(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	deletedAt := time.Date(2026, 3, 18, 15, 0, 0, 0, time.UTC)
 	engine := &querytest.MockEngine{
@@ -4872,7 +6104,7 @@ func TestHandleFilteredMessagesIncludesDeletedAt(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages/filter?limit=100", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/filter?limit=100", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -4893,6 +6125,7 @@ func TestHandleFilteredMessagesIncludesDeletedAt(t *testing.T) {
 }
 
 func TestHandleFilteredMessagesFormatsPhoneBackedSMSParticipants(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	engine := &querytest.MockEngine{
 		ListResults: []query.MessageSummary{
@@ -4910,7 +6143,7 @@ func TestHandleFilteredMessagesFormatsPhoneBackedSMSParticipants(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages/filter?message_type=sms&limit=1", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/filter?message_type=sms&limit=1", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -4928,6 +6161,7 @@ func TestHandleFilteredMessagesFormatsPhoneBackedSMSParticipants(t *testing.T) {
 }
 
 func TestHandleFilteredMessagesFallsBackToContactNameWhenAddressMissing(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	engine := &querytest.MockEngine{
 		ListResults: []query.MessageSummary{
@@ -4947,7 +6181,7 @@ func TestHandleFilteredMessagesFallsBackToContactNameWhenAddressMissing(t *testi
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages/filter?message_type=sms&limit=1", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/filter?message_type=sms&limit=1", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -4965,6 +6199,7 @@ func TestHandleFilteredMessagesFallsBackToContactNameWhenAddressMissing(t *testi
 }
 
 func TestHandleTotalStats(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	engine := &querytest.MockEngine{
 		Stats: &query.TotalStats{
@@ -4980,7 +6215,7 @@ func TestHandleTotalStats(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/stats/total", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/stats/total", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -4997,6 +6232,7 @@ func TestHandleTotalStats(t *testing.T) {
 }
 
 func TestHandleTotalStatsSearchScope(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name            string
 		target          string
@@ -5006,7 +6242,7 @@ func TestHandleTotalStatsSearchScope(t *testing.T) {
 	}{
 		{
 			name:            "search scope enabled",
-			target:          "/api/v1/stats/total?search_query=meeting&search_scope=true&source_ids=8&source_ids=7&source_ids=8",
+			target:          "/api/v1/stats/total?search_query=meeting&search_scope=true&source_ids=8&source_ids=7&source_ids=8&sender_name=Alice&recipient_name=Bob&domain=example.com&label=Work&message_type=email&conversation_id=42&empty_targets=labels",
 			wantSearchScope: true,
 			wantSourceIDs:   []int64{7, 8},
 			wantEchoScope:   true,
@@ -5031,7 +6267,7 @@ func TestHandleTotalStatsSearchScope(t *testing.T) {
 			}
 			srv := newTestServerWithEngine(t, engine)
 
-			req := httptest.NewRequest(http.MethodGet, tt.target, nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tt.target, nil)
 			w := httptest.NewRecorder()
 			srv.Router().ServeHTTP(w, req)
 
@@ -5039,6 +6275,19 @@ func TestHandleTotalStatsSearchScope(t *testing.T) {
 			assert.Equal("meeting", gotOpts.SearchQuery, "search query")
 			assert.Equal(tt.wantSearchScope, gotOpts.SearchScope, "search scope")
 			assert.Equal(tt.wantSourceIDs, gotOpts.SourceIDs, "source IDs")
+			if tt.wantSearchScope {
+				require.NotNil(gotOpts.Filter)
+				assert.Equal("Alice", gotOpts.Filter.SenderName)
+				assert.Equal("Bob", gotOpts.Filter.RecipientName)
+				assert.Equal("example.com", gotOpts.Filter.Domain)
+				assert.Equal("Work", gotOpts.Filter.Label)
+				assert.Equal("email", gotOpts.Filter.MessageType)
+				require.NotNil(gotOpts.Filter.ConversationID)
+				assert.Equal(int64(42), *gotOpts.Filter.ConversationID)
+				assert.True(gotOpts.Filter.MatchesEmpty(query.ViewLabels))
+			} else {
+				assert.Nil(gotOpts.Filter)
+			}
 
 			var response map[string]any
 			require.NoError(json.NewDecoder(w.Body).Decode(&response), "decode response")
@@ -5054,6 +6303,7 @@ func TestHandleTotalStatsSearchScope(t *testing.T) {
 }
 
 func TestHandleTotalStatsRejectsInvalidSearchQueryBeforeEngine(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -5065,7 +6315,7 @@ func TestHandleTotalStatsRejectsInvalidSearchQueryBeforeEngine(t *testing.T) {
 		},
 	}
 	srv := newTestServerWithEngine(t, engine)
-	w := doGet(srv, "/api/v1/stats/total?search_query="+url.QueryEscape("needle before:not-a-date"))
+	w := doGet(t.Context(), srv, "/api/v1/stats/total?search_query="+url.QueryEscape("needle before:not-a-date"))
 
 	require.Equal(http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
 	var resp ErrorResponse
@@ -5076,6 +6326,7 @@ func TestHandleTotalStatsRejectsInvalidSearchQueryBeforeEngine(t *testing.T) {
 }
 
 func TestHandleFastSearch(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	engine := &querytest.MockEngine{
 		SearchFastResults: []query.MessageSummary{
@@ -5093,7 +6344,7 @@ func TestHandleFastSearch(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search/fast?q=invoice", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search/fast?q=invoice", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -5107,7 +6358,30 @@ func TestHandleFastSearch(t *testing.T) {
 	assert.Len(resp.Messages, 1, "messages count")
 }
 
+func TestHandleFastSearchReportsCacheEncodingError(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	engine := &querytest.MockEngine{
+		SearchFastWithStatsFunc: func(context.Context, *search.Query, string, query.MessageFilter, query.ViewType, int, int) (*query.SearchFastResult, error) {
+			return nil, fmt.Errorf("materialize search matches: %s", `Invalid Input Error: Invalid string encoding found in Parquet file "x.parquet": value "a\xF0" is not valid UTF8!`)
+		},
+	}
+	srv := newTestServerWithEngine(t, engine)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search/fast?q=invoice", nil)
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+
+	assert.Equal(http.StatusInternalServerError, w.Code)
+	var got ErrorResponse
+	require.NoError(json.Unmarshal(w.Body.Bytes(), &got))
+	assert.Equal("cache_encoding_error", got.Error)
+	assert.NotContains(got.Message, "msgvault repair-encoding")
+	assert.Contains(got.Message, "msgvault build-cache --full-rebuild")
+}
+
 func TestHandleFastSearchForwardsSourceIDs(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -5120,20 +6394,22 @@ func TestHandleFastSearchForwardsSourceIDs(t *testing.T) {
 		},
 	}
 	srv := newTestServerWithEngine(t, engine)
-	w := doGet(srv, "/api/v1/search/fast?q=needle&source_ids=8&source_ids=7&source_ids=8")
+	w := doGet(t.Context(), srv, "/api/v1/search/fast?q=needle&source_ids=8&source_ids=7&source_ids=8&list_id=%3Cdev_1%40example.test%3E")
 
 	require.Equal(http.StatusOK, w.Code, "body: %s", w.Body.String())
 	assert.Equal([]int64{7, 8}, gotFilter.SourceIDs)
+	assert.Equal("<dev_1@example.test>", gotFilter.ListID)
 	var response map[string]any
 	require.NoError(json.NewDecoder(w.Body).Decode(&response))
 	assert.Equal([]any{float64(7), float64(8)}, response["applied_source_ids"])
 }
 
 func TestHandleFastSearchMissingQuery(t *testing.T) {
+	t.Parallel()
 	engine := &querytest.MockEngine{}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search/fast", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search/fast", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -5142,10 +6418,11 @@ func TestHandleFastSearchMissingQuery(t *testing.T) {
 }
 
 func TestHandleFastSearchInvalidViewType(t *testing.T) {
+	t.Parallel()
 	engine := &querytest.MockEngine{}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search/fast?q=test&view_type=invalid", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search/fast?q=test&view_type=invalid", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -5158,20 +6435,50 @@ func TestHandleFastSearchInvalidViewType(t *testing.T) {
 	assert.Equal(t, "invalid_view_type", errResp["error"], "error")
 }
 
-// TestSearchRejectsMessageTypeFilterParam guards against silently dropping
-// the message_type filter parameter. Fast/deep search support the parsed
-// message_type: operator, but parseMessageFilter's parameter form is still
-// list-search-only and must not be accepted as a no-op.
-func TestSearchRejectsMessageTypeFilterParam(t *testing.T) {
-	for _, path := range []string{
-		"/api/v1/search/fast?q=hello&message_type=sms",
-		"/api/v1/search/deep?q=hello&message_type=sms",
-	} {
-		t.Run(path, func(t *testing.T) {
-			engine := &querytest.MockEngine{}
-			srv := newTestServerWithEngine(t, engine)
+func TestFastSearchPreservesCompleteMessageFilter(t *testing.T) {
+	t.Parallel()
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	var gotFilter query.MessageFilter
+	engine := &querytest.MockEngine{
+		SearchFastWithStatsFunc: func(
+			_ context.Context, _ *search.Query, _ string, filter query.MessageFilter,
+			_ query.ViewType, _, _ int,
+		) (*query.SearchFastResult, error) {
+			gotFilter = filter
+			return &query.SearchFastResult{Stats: &query.TotalStats{}}, nil
+		},
+	}
+	srv := newTestServerWithEngine(t, engine)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"/api/v1/search/fast?q=hello&sender_name=Alice&recipient_name=Bob&message_type=email&empty_targets=labels", nil)
+	w := httptest.NewRecorder()
 
-			req := httptest.NewRequest(http.MethodGet, path, nil)
+	srv.Router().ServeHTTP(w, req)
+
+	requirements.Equal(http.StatusOK, w.Code, "status (body: %s)", w.Body.String())
+	assertions.Equal("Alice", gotFilter.SenderName)
+	assertions.Equal("Bob", gotFilter.RecipientName)
+	assertions.Equal("email", gotFilter.MessageType)
+	assertions.True(gotFilter.MatchesEmpty(query.ViewLabels))
+}
+
+func TestDeepBodySearchRejectsUnsupportedFilterParams(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		param string
+	}{
+		{name: "recipient", param: "recipient=alice%40example.com"},
+		{name: "label", param: "label=Work"},
+		{name: "domain wildcard", param: "domain=exa%25mple.com"},
+		{name: "list ID", param: "list_id=%3Cdev%40example.test%3E"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newTestServerWithEngine(t, &querytest.MockEngine{})
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+				"/api/v1/search/deep?q=hello&scope=body&"+tt.param, nil)
 			w := httptest.NewRecorder()
 
 			srv.Router().ServeHTTP(w, req)
@@ -5184,34 +6491,115 @@ func TestSearchRejectsMessageTypeFilterParam(t *testing.T) {
 	}
 }
 
+func TestDaemonAdapterListIDScopeReachesServerQueryEngine(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	db := dbtest.NewTestDB(t, "../store/schema.sql")
+	db.SeedStandardDataSet()
+	_, err := db.DB.ExecContext(t.Context(), `UPDATE messages SET list_id = CASE id
+		WHEN 1 THEN '<dev@example.test>'
+		WHEN 2 THEN '<other@example.test>'
+	END WHERE id IN (1, 2)`)
+	require.NoError(err, "seed list IDs")
+
+	srv := newTestServerWithEngine(t, query.NewSQLiteEngine(db.DB))
+	daemon := httptest.NewServer(srv.Router())
+	t.Cleanup(daemon.Close)
+	client, err := daemonclient.New(daemonclient.Config{
+		URL: daemon.URL, AllowInsecure: true, HTTPClient: daemon.Client(),
+	})
+	require.NoError(err, "create daemon client")
+
+	messages, err := daemonclient.NewEngineAdapter(client).ListMessages(t.Context(), query.MessageFilter{
+		ListID: "<DEV@EXAMPLE.TEST>",
+	})
+
+	require.NoError(err, "list remote messages")
+	require.Len(messages, 1, "exact list filter must exclude the decoy row")
+	assert.Equal(t, int64(1), messages[0].ID, "matching message")
+}
+
 func TestSearchParsedMessageTypeFilterReachesEngine(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
-		name string
-		path string
+		name      string
+		path      string
+		wantTypes [][]string
 	}{
-		{name: "fast", path: "/api/v1/search/fast?q=message_type:sms%20hello"},
-		{name: "deep", path: "/api/v1/search/deep?q=message_type:sms%20hello"},
+		{name: "fast", path: "/api/v1/search/fast?q=message_type:sms%20hello", wantTypes: [][]string{{"sms"}}},
+		{name: "deep", path: "/api/v1/search/deep?q=message_type:sms%20hello", wantTypes: [][]string{{"sms"}}},
+		{name: "fast OR", path: "/api/v1/search/fast?q=" + url.QueryEscape("message_type:sms hello | message_type:sms gamma"), wantTypes: [][]string{nil, {"sms"}, {"sms"}}},
+		{name: "deep OR", path: "/api/v1/search/deep?q=" + url.QueryEscape("message_type:sms hello | message_type:sms gamma"), wantTypes: [][]string{nil, {"sms"}, {"sms"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			engine := &querytest.MockEngine{
 				Stats: &query.TotalStats{},
 				SearchFastWithStatsFunc: func(_ context.Context, q *search.Query, _ string, _ query.MessageFilter, _ query.ViewType, _, _ int) (*query.SearchFastResult, error) {
-					assert.Equal(t, []string{"sms"}, q.MessageTypes, "fast MessageTypes")
+					require.NoError(t, q.Err())
+					gotTypes := [][]string{q.MessageTypes}
+					for _, parsed := range q.Alternatives {
+						gotTypes = append(gotTypes, parsed.MessageTypes)
+					}
+					assert.Equal(t, tc.wantTypes, gotTypes)
 					return &query.SearchFastResult{Stats: &query.TotalStats{}}, nil
 				},
 				SearchFunc: func(_ context.Context, q *search.Query, _, _ int) ([]query.MessageSummary, error) {
-					assert.Equal(t, []string{"sms"}, q.MessageTypes, "deep MessageTypes")
+					require.NoError(t, q.Err())
+					gotTypes := [][]string{q.MessageTypes}
+					for _, parsed := range q.Alternatives {
+						gotTypes = append(gotTypes, parsed.MessageTypes)
+					}
+					assert.Equal(t, tc.wantTypes, gotTypes)
 					return nil, nil
 				},
 			}
 			srv := newTestServerWithEngine(t, engine)
 
-			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil)
 			w := httptest.NewRecorder()
 
 			srv.Router().ServeHTTP(w, req)
 
 			require.Equal(t, http.StatusOK, w.Code, "status (body: %s)", w.Body.String())
+		})
+	}
+}
+
+func TestSearchConversationIDFilterParamReachesEngine(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "fast", path: "/api/v1/search/fast?q=hello&conversation_id=42"},
+		{name: "deep", path: "/api/v1/search/deep?q=hello&conversation_id=42"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotConversationIDs []int64
+			engine := &querytest.MockEngine{
+				Stats: &query.TotalStats{},
+				SearchFastWithStatsFunc: func(_ context.Context, _ *search.Query, _ string, filter query.MessageFilter, _ query.ViewType, _, _ int) (*query.SearchFastResult, error) {
+					if filter.ConversationID != nil {
+						gotConversationIDs = []int64{*filter.ConversationID}
+					}
+					return &query.SearchFastResult{Stats: &query.TotalStats{}}, nil
+				},
+				SearchFunc: func(_ context.Context, q *search.Query, _, _ int) ([]query.MessageSummary, error) {
+					gotConversationIDs = append([]int64(nil), q.ConversationIDs...)
+					return nil, nil
+				},
+				SearchDeepFunc: func(_ context.Context, _ *search.Query, filter query.MessageFilter, _, _ int) ([]query.MessageSummary, error) {
+					if filter.ConversationID != nil {
+						gotConversationIDs = []int64{*filter.ConversationID}
+					}
+					return nil, nil
+				},
+			}
+			srv := newTestServerWithEngine(t, engine)
+			w := doGet(t.Context(), srv, tc.path)
+
+			require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+			assert.Equal(t, []int64{42}, gotConversationIDs, "conversation scope")
 		})
 	}
 }
@@ -5222,14 +6610,17 @@ func TestSearchParsedMessageTypeFilterReachesEngine(t *testing.T) {
 // widened query. Regression coverage for the fast/deep gap in the CLI/API
 // search validation.
 func TestFastDeepSearchRejectInvalidOperatorValue(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		path string
 	}{
 		{name: "fast_bad_date", path: "/api/v1/search/fast?q=" + url.QueryEscape("before:not-a-date")},
 		{name: "fast_bad_size", path: "/api/v1/search/fast?q=" + url.QueryEscape("larger:5X")},
+		{name: "fast_parenthesized_list", path: "/api/v1/search/fast?q=" + url.QueryEscape("list:(alerts.example.test)")},
 		{name: "deep_bad_date", path: "/api/v1/search/deep?q=" + url.QueryEscape("before:not-a-date")},
 		{name: "deep_bad_size", path: "/api/v1/search/deep?q=" + url.QueryEscape("larger:5X")},
+		{name: "deep_parenthesized_list", path: "/api/v1/search/deep?q=" + url.QueryEscape("list:(alerts.example.test)")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require := require.New(t)
@@ -5248,7 +6639,7 @@ func TestFastDeepSearchRejectInvalidOperatorValue(t *testing.T) {
 			}
 			srv := newTestServerWithEngine(t, engine)
 
-			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil)
 			w := httptest.NewRecorder()
 			srv.Router().ServeHTTP(w, req)
 
@@ -5266,6 +6657,7 @@ func TestFastDeepSearchRejectInvalidOperatorValue(t *testing.T) {
 // deadline/cancellation from the engine surfaces as a structured 503 rather
 // than a generic 500 on the fast and deep search endpoints.
 func TestFastDeepSearchContextErrorReturns503(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		path    string
@@ -5287,7 +6679,7 @@ func TestFastDeepSearchContextErrorReturns503(t *testing.T) {
 			}
 			srv := newTestServerWithEngine(t, engine)
 
-			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil)
 			w := httptest.NewRecorder()
 			srv.Router().ServeHTTP(w, req)
 
@@ -5308,6 +6700,18 @@ type contextErrorTextEngine struct {
 	err error
 }
 
+func (e *contextErrorTextEngine) TextSnapshotRevision(context.Context, query.TextSnapshotScope) (string, error) {
+	return "", fmt.Errorf("acquire query slot: %w", e.err)
+}
+
+func (e *contextErrorTextEngine) ListConversationsSnapshot(context.Context, query.TextFilter) ([]query.ConversationRow, string, error) {
+	return nil, "", fmt.Errorf("acquire query slot: %w", e.err)
+}
+
+func (e *contextErrorTextEngine) ListConversationMessagesSnapshot(context.Context, int64, query.TextFilter) ([]query.MessageSummary, string, error) {
+	return nil, "", fmt.Errorf("acquire query slot: %w", e.err)
+}
+
 func (e *contextErrorTextEngine) ListConversations(context.Context, query.TextFilter) ([]query.ConversationRow, error) {
 	return nil, fmt.Errorf("acquire query slot: %w", e.err)
 }
@@ -5320,7 +6724,7 @@ func (e *contextErrorTextEngine) ListConversationMessages(context.Context, int64
 	return nil, fmt.Errorf("acquire query slot: %w", e.err)
 }
 
-func (e *contextErrorTextEngine) TextSearch(context.Context, string, int, int) ([]query.MessageSummary, error) {
+func (e *contextErrorTextEngine) TextSearch(context.Context, string, *int64, int, int) ([]query.MessageSummary, error) {
 	return nil, fmt.Errorf("acquire query slot: %w", e.err)
 }
 
@@ -5328,11 +6732,69 @@ func (e *contextErrorTextEngine) GetTextStats(context.Context, query.TextStatsOp
 	return nil, fmt.Errorf("acquire query slot: %w", e.err)
 }
 
+type textEngineWithoutSnapshot struct {
+	*querytest.MockEngine
+}
+
+func (*textEngineWithoutSnapshot) ListConversations(context.Context, query.TextFilter) ([]query.ConversationRow, error) {
+	return []query.ConversationRow{}, nil
+}
+
+func (*textEngineWithoutSnapshot) TextAggregate(context.Context, query.TextViewType, query.TextAggregateOptions) ([]query.AggregateRow, error) {
+	return nil, nil
+}
+
+func (*textEngineWithoutSnapshot) ListConversationMessages(context.Context, int64, query.TextFilter) ([]query.MessageSummary, error) {
+	return []query.MessageSummary{}, nil
+}
+
+func (*textEngineWithoutSnapshot) TextSearch(context.Context, string, *int64, int, int) ([]query.MessageSummary, error) {
+	return nil, nil
+}
+
+func (*textEngineWithoutSnapshot) GetTextStats(context.Context, query.TextStatsOptions) (*query.TotalStats, error) {
+	return &query.TotalStats{}, nil
+}
+
+func TestTextRevisionMissingCapabilityReturnsServiceUnavailable(t *testing.T) {
+	t.Parallel()
+	engine := &textEngineWithoutSnapshot{MockEngine: &querytest.MockEngine{}}
+	srv := newTestServerWithEngine(t, engine)
+	for _, path := range []string{
+		"/api/v1/text/conversations",
+		"/api/v1/text/conversations/1/messages",
+	} {
+		response := httptest.NewRecorder()
+		srv.Router().ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
+		require.Equal(t, http.StatusServiceUnavailable, response.Code, response.Body.String())
+		var body ErrorResponse
+		require.NoError(t, json.NewDecoder(response.Body).Decode(&body))
+		assert.Equal(t, "text_snapshot_unavailable", body.Error)
+	}
+}
+
+func TestTextSearchDoesNotPublishConversationSnapshotRevision(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	engine := &textEngineWithoutSnapshot{MockEngine: &querytest.MockEngine{}}
+	srv := newTestServerWithEngine(t, engine)
+	response := httptest.NewRecorder()
+	srv.Router().ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/text/search?q=hello", nil))
+
+	require.Equal(http.StatusOK, response.Code, response.Body.String())
+	var body map[string]json.RawMessage
+	require.NoError(json.NewDecoder(response.Body).Decode(&body))
+	assert.NotContains(body, "cache_revision")
+	assert.JSONEq(`[]`, string(body["messages"]))
+}
+
 // TestTextEndpointsContextErrorReturns503 verifies that a context
 // deadline/cancellation from the text engine (e.g. a request timing out
 // while waiting for a DuckDB query slot) surfaces as a structured 503
 // instead of a generic 500 on every text endpoint.
 func TestTextEndpointsContextErrorReturns503(t *testing.T) {
+	t.Parallel()
 	paths := []struct {
 		name string
 		path string
@@ -5359,7 +6821,7 @@ func TestTextEndpointsContextErrorReturns503(t *testing.T) {
 				engine := &contextErrorTextEngine{MockEngine: &querytest.MockEngine{}, err: tc.err}
 				srv := newTestServerWithEngine(t, engine)
 
-				req := httptest.NewRequest(http.MethodGet, p.path, nil)
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, p.path, nil)
 				w := httptest.NewRecorder()
 				srv.Router().ServeHTTP(w, req)
 
@@ -5376,13 +6838,14 @@ func TestTextEndpointsContextErrorReturns503(t *testing.T) {
 // honors aggregate sort values (count, name, attachment_size) instead of
 // rejecting them via the message-filter parser's message-sort validation.
 func TestSubAggregatesAcceptsAggregateSort(t *testing.T) {
+	t.Parallel()
 	for _, sortVal := range []string{"count", "name", "attachment_size", "size"} {
 		t.Run(sortVal, func(t *testing.T) {
 			require := require.New(t)
 			engine := &querytest.MockEngine{}
 			srv := newTestServerWithEngine(t, engine)
 
-			req := httptest.NewRequest(http.MethodGet,
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 				"/api/v1/aggregates/sub?view_type=labels&sender=alice@example.com&sort="+sortVal, nil)
 			w := httptest.NewRecorder()
 			srv.Router().ServeHTTP(w, req)
@@ -5393,6 +6856,7 @@ func TestSubAggregatesAcceptsAggregateSort(t *testing.T) {
 }
 
 func TestRemoteSearchParsedMessageTypeThroughAPI(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	engine := &querytest.MockEngine{
@@ -5431,7 +6895,7 @@ func TestRemoteSearchParsedMessageTypeThroughAPI(t *testing.T) {
 	})
 	require.NoError(err, "NewEngine")
 
-	results, err := remoteEngine.Search(context.Background(), &search.Query{
+	results, err := remoteEngine.Search(t.Context(), &search.Query{
 		TextTerms:    []string{"hello"},
 		MessageTypes: []string{"sms"},
 	}, 10, 0)
@@ -5439,7 +6903,7 @@ func TestRemoteSearchParsedMessageTypeThroughAPI(t *testing.T) {
 	require.Len(results, 1, "results")
 	assert.Equal("sms", results[0].MessageType, "MessageType")
 
-	fastResults, err := remoteEngine.SearchFast(context.Background(), &search.Query{
+	fastResults, err := remoteEngine.SearchFast(t.Context(), &search.Query{
 		TextTerms:    []string{"hello"},
 		MessageTypes: []string{"sms"},
 	}, query.MessageFilter{}, 10, 0)
@@ -5449,7 +6913,11 @@ func TestRemoteSearchParsedMessageTypeThroughAPI(t *testing.T) {
 }
 
 func TestHandleDeepSearch(t *testing.T) {
+	t.Parallel()
+	assertions := assert.New(t)
+	requirements := require.New(t)
 	engine := &querytest.MockEngine{
+		Stats: &query.TotalStats{MessageCount: 1, TotalSize: 250},
 		SearchResults: []query.MessageSummary{
 			{
 				ID:        1,
@@ -5461,17 +6929,74 @@ func TestHandleDeepSearch(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search/deep?q=agenda", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search/deep?q=agenda", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
 
-	assert.Equal(t, http.StatusOK, w.Code, "status (body: %s)", w.Body.String())
+	assertions.Equal(http.StatusOK, w.Code, "status (body: %s)", w.Body.String())
 
 	var resp map[string]any
-	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp), "failed to decode response")
+	requirements.NoError(json.NewDecoder(w.Body).Decode(&resp), "failed to decode response")
 
-	assert.Equal(t, "agenda", resp["query"], "query")
+	assertions.Equal("agenda", resp["query"], "query")
+	assertions.InDelta(1, resp["total_count"], 0, "total count")
+	requirements.NotNil(resp["stats"], "stats")
+}
+
+func TestHandleDeepSearchPreservesCompleteViewFilter(t *testing.T) {
+	t.Parallel()
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	var gotFilter query.MessageFilter
+	engine := &querytest.MockEngine{
+		SearchDeepFunc: func(
+			_ context.Context, _ *search.Query, filter query.MessageFilter, _, _ int,
+		) ([]query.MessageSummary, error) {
+			gotFilter = filter
+			return nil, nil
+		},
+	}
+	srv := newTestServerWithEngine(t, engine)
+	response := httptest.NewRecorder()
+	srv.Router().ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"/api/v1/search/deep?q=agenda&sender_name=Alice&recipient_name=Bob&message_type=email&empty_targets=labels", nil))
+
+	requirements.Equal(http.StatusOK, response.Code, response.Body.String())
+	assertions.Equal("Alice", gotFilter.SenderName)
+	assertions.Equal("Bob", gotFilter.RecipientName)
+	assertions.Equal("email", gotFilter.MessageType)
+	assertions.True(gotFilter.MatchesEmpty(query.ViewLabels))
+}
+
+func TestHandleDeepSearchPreservesHideDeletedCompatibility(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		query     string
+		wantScope search.DeletionScope
+	}{
+		{name: "omitted includes retained source deletions", query: "", wantScope: search.DeletionScopeAny},
+		{name: "false includes retained source deletions", query: "&hide_deleted=false", wantScope: search.DeletionScopeAny},
+		{name: "true keeps active only", query: "&hide_deleted=true", wantScope: search.DeletionScopeActive},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotScope search.DeletionScope
+			engine := &querytest.MockEngine{
+				SearchFunc: func(_ context.Context, q *search.Query, _, _ int) ([]query.MessageSummary, error) {
+					gotScope = q.DeletionScope
+					return nil, nil
+				},
+			}
+			srv := newTestServerWithEngine(t, engine)
+			resp := httptest.NewRecorder()
+			srv.Router().ServeHTTP(resp, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+				"/api/v1/search/deep?q=agenda"+tt.query, nil))
+			require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+			assert.Equal(t, tt.wantScope, gotScope)
+		})
+	}
 }
 
 type bodySearchTestEngine struct {
@@ -5482,11 +7007,16 @@ type bodySearchTestEngine struct {
 
 func (e *bodySearchTestEngine) SearchMessageBodies(
 	ctx context.Context, q *search.Query, limit, offset int,
-) ([]query.MessageSummary, error) {
-	return e.searchMessageBodiesFunc(ctx, q, limit, offset)
+) (*query.SearchFastResult, error) {
+	messages, err := e.searchMessageBodiesFunc(ctx, q, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	return &query.SearchFastResult{Messages: messages}, nil
 }
 
 func TestHandleDeepSearchBodyScope(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	var genericCalled, bodyCalled bool
@@ -5512,7 +7042,7 @@ func TestHandleDeepSearchBodyScope(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet,
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 		"/api/v1/search/deep?q=bodyneedle&scope=body&limit=10&offset=3", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
@@ -5542,7 +7072,26 @@ func TestHandleDeepSearchBodyScope(t *testing.T) {
 	assert.Equal(true, bodyContext["context_snippets_truncated"])
 }
 
+func TestHandleDeepSearchBodyScopeEmptyPageHasUnknownTotal(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+
+	srv := newTestServerWithEngine(t, &querytest.MockEngine{})
+	response := httptest.NewRecorder()
+	srv.Router().ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"/api/v1/search/deep?q=bodyneedle&scope=body&limit=10&offset=20", nil))
+
+	require.Equal(http.StatusOK, response.Code, response.Body.String())
+	var body DeepSearchResponse
+	require.NoError(json.NewDecoder(response.Body).Decode(&body))
+	assert.Empty(body.Messages)
+	assert.False(body.HasMore)
+	assert.Equal(int64(-1), body.TotalCount)
+}
+
 func TestHandleDeepSearchScopeValidation(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name       string
 		path       string
@@ -5583,7 +7132,7 @@ func TestHandleDeepSearchScopeValidation(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := newTestServerWithEngine(t, tc.engine)
-			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil)
 			w := httptest.NewRecorder()
 			srv.Router().ServeHTTP(w, req)
 			assert.Equal(t, tc.wantStatus, w.Code, "status (body: %s)", w.Body.String())
@@ -5592,6 +7141,7 @@ func TestHandleDeepSearchScopeValidation(t *testing.T) {
 }
 
 func TestHandleDeepSearchBodyReadinessErrorIsActionable(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	engine := &bodySearchTestEngine{
@@ -5601,7 +7151,7 @@ func TestHandleDeepSearchBodyReadinessErrorIsActionable(t *testing.T) {
 		},
 	}
 	srv := newTestServerWithEngine(t, engine)
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search/deep?q=needle&scope=body", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search/deep?q=needle&scope=body", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -5614,6 +7164,7 @@ func TestHandleDeepSearchBodyReadinessErrorIsActionable(t *testing.T) {
 }
 
 func TestHandleDeepSearchOmittedScopeUsesGenericSearch(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	var genericCalled bool
@@ -5630,7 +7181,7 @@ func TestHandleDeepSearchOmittedScopeUsesGenericSearch(t *testing.T) {
 		},
 	}
 	srv := newTestServerWithEngine(t, engine)
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search/deep?q=needle", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search/deep?q=needle", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -5642,10 +7193,11 @@ func TestHandleDeepSearchOmittedScopeUsesGenericSearch(t *testing.T) {
 }
 
 func TestHandleDeepSearchMissingQuery(t *testing.T) {
+	t.Parallel()
 	engine := &querytest.MockEngine{}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search/deep", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search/deep", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -5665,7 +7217,22 @@ func (m *mockSQLQueryEngine) QuerySQL(_ context.Context, _ string) (*query.Query
 	return m.queryResult, m.queryErr
 }
 
+func TestArchiveQueryRequiresRestrictedRunner(t *testing.T) {
+	t.Parallel()
+	srv := NewServerWithOptions(ServerOptions{
+		Config: &config.Config{},
+		Engine: &mockSQLQueryEngine{queryResult: &query.QueryResult{RowCount: 1}},
+		Logger: testLogger(),
+	})
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/query/archive", strings.NewReader(`{"sql":"SELECT 1"}`))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	srv.Router().ServeHTTP(response, request)
+	assert.Equal(t, http.StatusServiceUnavailable, response.Code, response.Body.String())
+}
+
 func TestHandleQuery(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	engine := &mockSQLQueryEngine{
@@ -5686,7 +7253,7 @@ func TestHandleQuery(t *testing.T) {
 	})
 
 	body := `{"sql": "SELECT from_email FROM v_senders LIMIT 1"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/query", strings.NewReader(body))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/query", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 
@@ -5703,6 +7270,7 @@ func TestHandleQuery(t *testing.T) {
 }
 
 func TestHandleQueryUsesConfiguredRunnerWhenEngineDoesNotSupportSQL(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -5714,18 +7282,18 @@ func TestHandleQueryUsesConfiguredRunnerWhenEngineDoesNotSupportSQL(t *testing.T
 		Config: cfg,
 		Engine: &querytest.MockEngine{},
 		Logger: testLogger(),
-		SQLQueryRunner: func(_ context.Context, sql string) (*query.QueryResult, error) {
+		SQLQueryRunner: func(_ context.Context, sql string, _ bool) (*query.QueryResult, *CacheBuildAccepted, error) {
 			gotSQL = sql
 			return &query.QueryResult{
 				Columns:  []string{"subject"},
 				Rows:     [][]any{{"Hello"}},
 				RowCount: 1,
-			}, nil
+			}, nil, nil
 		},
 	})
 
 	body := `{"sql": "SELECT subject FROM messages LIMIT 1"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/query", strings.NewReader(body))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/query", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 
@@ -5740,13 +7308,74 @@ func TestHandleQueryUsesConfiguredRunnerWhenEngineDoesNotSupportSQL(t *testing.T
 	assert.Equal(1, result.RowCount, "row_count")
 }
 
+func TestHandleQueryAcceptsFreshBuildAndReportsStatus(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	var gotFresh bool
+	srv := NewServerWithOptions(ServerOptions{
+		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+		Engine: &querytest.MockEngine{}, Logger: testLogger(),
+		SQLQueryRunner: func(_ context.Context, sql string, fresh bool) (*query.QueryResult, *CacheBuildAccepted, error) {
+			gotFresh = fresh
+			return nil, &CacheBuildAccepted{Status: CacheBuildQueued, JobID: "synthetic-job"}, nil
+		},
+		CacheBuildStatusReader: func(id string) (CacheBuildStatus, bool) {
+			if id != "synthetic-job" {
+				return CacheBuildStatus{}, false
+			}
+			return CacheBuildStatus{JobID: id, Status: CacheBuildRunning}, true
+		},
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/query?fresh=true", strings.NewReader(`{"sql":"SELECT 1","fresh":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+	require.Equal(http.StatusAccepted, w.Code, w.Body.String())
+	assert.True(gotFresh)
+	var accepted CacheBuildAccepted
+	require.NoError(json.NewDecoder(w.Body).Decode(&accepted))
+	assert.Equal("synthetic-job", accepted.JobID)
+
+	statusReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cache-builds/synthetic-job", nil)
+	statusW := httptest.NewRecorder()
+	srv.Router().ServeHTTP(statusW, statusReq)
+	require.Equal(http.StatusOK, statusW.Code, statusW.Body.String())
+	var status CacheBuildStatus
+	require.NoError(json.NewDecoder(statusW.Body).Decode(&status))
+	assert.Equal(CacheBuildRunning, status.Status)
+
+	conflict := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/query?fresh=false", strings.NewReader(`{"sql":"SELECT 1","fresh":true}`))
+	conflict.Header.Set("Content-Type", "application/json")
+	conflictW := httptest.NewRecorder()
+	srv.Router().ServeHTTP(conflictW, conflict)
+	assert.Equal(http.StatusBadRequest, conflictW.Code)
+}
+
+func TestParseCLISyncRequestCacheOverrides(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+		"/api/v1/cli/sync?build-cache=true&no-build-cache=false", nil)
+	parsed, apiErr := parseCLISyncRequest(request, false)
+	require.Nil(apiErr)
+	assert.True(parsed.BuildCache)
+	assert.False(parsed.NoBuildCache)
+
+	conflict := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+		"/api/v1/cli/sync-full?build-cache=true&no-build-cache=true", nil)
+	_, apiErr = parseCLISyncRequest(conflict, true)
+	require.NotNil(apiErr)
+	assert.Equal(http.StatusBadRequest, apiErr.status)
+}
+
 func TestHandleSearch_FTSModeUnchanged(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, _ := newTestServerWithMockStore(t)
 
 	// mode=fts (or unset) should still return the legacy SearchResult shape.
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=Test&mode=fts", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=Test&mode=fts", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -5761,11 +7390,12 @@ func TestHandleSearch_FTSModeUnchanged(t *testing.T) {
 }
 
 func TestHandleSearch_HybridModeNotConfigured(t *testing.T) {
+	t.Parallel()
 	// newTestServerWithMockStore does not inject a HybridEngine, so
 	// the server must return 503 for any vector/hybrid query.
 	srv, _ := newTestServerWithMockStore(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=test&mode=hybrid", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=test&mode=hybrid", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -5803,6 +7433,7 @@ func newHybridServerForErrorTest(t *testing.T, backend vector.Backend) *Server {
 // 503 with error code "index_building". The engine returns this when
 // no active generation exists yet but a build is in progress.
 func TestHandleSearch_HybridErrIndexBuilding(t *testing.T) {
+	t.Parallel()
 	building := &vector.Generation{
 		ID: 1, Model: "nomic-embed", Dimension: 768,
 		Fingerprint: "nomic-embed:768", State: vector.GenerationBuilding,
@@ -5810,7 +7441,7 @@ func TestHandleSearch_HybridErrIndexBuilding(t *testing.T) {
 	backend := &fakeVectorBackend{building: building}
 	srv := newHybridServerForErrorTest(t, backend)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=anything&mode=hybrid", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=anything&mode=hybrid", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -5825,10 +7456,11 @@ func TestHandleSearch_HybridErrIndexBuilding(t *testing.T) {
 // 503 with error code "vector_not_enabled". The engine returns this
 // when no generation exists at all (no active, no building).
 func TestHandleSearch_HybridErrNotEnabled(t *testing.T) {
+	t.Parallel()
 	backend := &fakeVectorBackend{} // no active, no building
 	srv := newHybridServerForErrorTest(t, backend)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=anything&mode=hybrid", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=anything&mode=hybrid", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -5876,33 +7508,37 @@ func (blockingEmbedder) Embed(ctx context.Context, _ []string) ([][]float32, err
 // call. If http.TimeoutHandler-style preemption is introduced, this test will
 // fail because the response would be a bare 504 instead of the structured 503.
 func TestHandleSearch_HybridEmbeddingTimeoutReturnsStructuredError(t *testing.T) {
-	backend := &fakeVectorBackend{
-		active: &vector.Generation{
-			ID: 1, Model: "fake", Dimension: 4,
-			Fingerprint: "fake:4", State: vector.GenerationActive,
-		},
-	}
-	engine := hybrid.NewEngine(backend, nil, blockingEmbedder{}, hybrid.Config{
-		ExpectedFingerprint: "fake:4", RRFK: 60, KPerSignal: 10,
-	})
-	srv := NewServerWithOptions(ServerOptions{
-		Config:         &config.Config{Server: config.ServerConfig{APIPort: 8080}},
-		Store:          &mockStore{},
-		HybridEngine:   engine,
-		Backend:        backend,
-		Logger:         testLogger(),
-		RequestTimeout: 100 * time.Millisecond,
-	})
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		backend := &fakeVectorBackend{
+			active: &vector.Generation{
+				ID: 1, Model: "fake", Dimension: 4,
+				Fingerprint: "fake:4", State: vector.GenerationActive,
+			},
+		}
+		engine := hybrid.NewEngine(backend, nil, blockingEmbedder{}, hybrid.Config{
+			ExpectedFingerprint: "fake:4", RRFK: 60, KPerSignal: 10,
+		})
+		srv := NewServerWithOptions(ServerOptions{
+			Config:         &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+			Store:          &mockStore{},
+			HybridEngine:   engine,
+			Backend:        backend,
+			Logger:         testLogger(),
+			RequestTimeout: 100 * time.Millisecond,
+		})
+		defer func() { require.NoError(t, srv.Shutdown(t.Context())) }()
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=meeting&mode=hybrid", nil)
-	w := httptest.NewRecorder()
-	srv.Router().ServeHTTP(w, req)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=meeting&mode=hybrid", nil)
+		w := httptest.NewRecorder()
+		srv.Router().ServeHTTP(w, req)
 
-	require.Equal(t, http.StatusServiceUnavailable, w.Code, "status (body: %s)", w.Body.String())
-	var errResp ErrorResponse
-	require.NoError(t, json.NewDecoder(w.Body).Decode(&errResp), "decode")
-	assert.Equal(t, "embedding_timeout", errResp.Error,
-		"error (timeout handling may have preempted with a bare 504)")
+		require.Equal(t, http.StatusServiceUnavailable, w.Code, "status (body: %s)", w.Body.String())
+		var errResp ErrorResponse
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&errResp), "decode")
+		assert.Equal(t, "embedding_timeout", errResp.Error,
+			"error (timeout handling may have preempted with a bare 504)")
+	})
 }
 
 // TestHandleSearch_HybridFilterOnlyReturnsBadRequest regression-guards
@@ -5912,6 +7548,7 @@ func TestHandleSearch_HybridEmbeddingTimeoutReturnsStructuredError(t *testing.T)
 // handler must reject this with 400 missing_free_text rather than
 // passing an empty string into the embedder.
 func TestHandleSearch_HybridFilterOnlyReturnsBadRequest(t *testing.T) {
+	t.Parallel()
 	// Construct a real engine so the handler progresses past the
 	// "vector_not_enabled" check before evaluating freeText.
 	backend := &fakeVectorBackend{
@@ -5931,7 +7568,7 @@ func TestHandleSearch_HybridFilterOnlyReturnsBadRequest(t *testing.T) {
 		Logger:       testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet,
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 		"/api/v1/search?q=from:alice@example.com&mode=vector", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
@@ -5943,6 +7580,7 @@ func TestHandleSearch_HybridFilterOnlyReturnsBadRequest(t *testing.T) {
 }
 
 func TestEmbeddingBodyText_HTMLOnlyUsesEmbeddingCorpus(t *testing.T) {
+	t.Parallel()
 	msg := &APIMessage{
 		Body:     "<p>semantic <strong>needle</strong></p>",
 		BodyHTML: "<p>semantic <strong>needle</strong></p>",
@@ -5952,6 +7590,7 @@ func TestEmbeddingBodyText_HTMLOnlyUsesEmbeddingCorpus(t *testing.T) {
 }
 
 func TestHandleSearch_VectorMessageTypeParamReachesFilter(t *testing.T) {
+	t.Parallel()
 	store := &mockStore{
 		messages: []APIMessage{{
 			ID:          42,
@@ -5978,7 +7617,7 @@ func TestHandleSearch_VectorMessageTypeParamReachesFilter(t *testing.T) {
 		Logger:       testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet,
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 		"/api/v1/search?q=lunch&mode=vector&message_type=sms", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
@@ -5988,6 +7627,7 @@ func TestHandleSearch_VectorMessageTypeParamReachesFilter(t *testing.T) {
 }
 
 func TestHandleSearch_VectorAccountParamReachesFilter(t *testing.T) {
+	t.Parallel()
 	store := &mockStore{
 		messages: []APIMessage{{ID: 42, Subject: "Lunch"}},
 		sourcesByLookup: map[string][]*store.Source{
@@ -6014,7 +7654,7 @@ func TestHandleSearch_VectorAccountParamReachesFilter(t *testing.T) {
 		Logger:       testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet,
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 		"/api/v1/search?q=lunch&mode=vector&account=alice@example.com", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
@@ -6023,19 +7663,9 @@ func TestHandleSearch_VectorAccountParamReachesFilter(t *testing.T) {
 	assert.Equal(t, []int64{77}, backend.searchFilter.SourceIDs, "SourceIDs")
 }
 
-func TestHandleSearch_VectorCollectionParamReachesFilter(t *testing.T) {
-	store := &mockStore{
-		messages: []APIMessage{{ID: 42, Subject: "Lunch"}},
-		collections: map[string]*store.CollectionWithSources{
-			"Important": {
-				Collection: store.Collection{
-					ID:   3,
-					Name: "Important",
-				},
-				SourceIDs: []int64{77, 88},
-			},
-		},
-	}
+func TestHandleSearch_VectorSourceIDParamReachesFilterExactly(t *testing.T) {
+	t.Parallel()
+	store := &mockStore{messages: []APIMessage{{ID: 42, Subject: "Lunch", SourceID: 77}}}
 	backend := &fakeVectorBackend{
 		active: &vector.Generation{
 			ID: 1, Model: "fake", Dimension: 4,
@@ -6054,13 +7684,161 @@ func TestHandleSearch_VectorCollectionParamReachesFilter(t *testing.T) {
 		Logger:       testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet,
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"/api/v1/search?q=lunch&mode=vector&source_id=77", nil)
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, "status (body: %s)", w.Body.String())
+	assert.Equal(t, []int64{77}, backend.searchFilter.SourceIDs, "SourceIDs")
+}
+
+func TestHandleSearch_FTSRejectsStructuredSemanticFilters(t *testing.T) {
+	t.Parallel()
+	srv, _ := newTestServerWithMockStore(t)
+	filters := []string{
+		"sender=alice%40example.test",
+		"recipient=bob%40example.test",
+		"domain=example.test",
+		"label=work",
+		"list_id=%3Cdev%40example.test%3E",
+		"time_period=week",
+		"time_granularity=day",
+		"source_id=77",
+		"attachments_only=true",
+		"after=2026-01-01",
+		"before=2026-02-01",
+	}
+
+	for _, filter := range filters {
+		t.Run(strings.SplitN(filter, "=", 2)[0], func(t *testing.T) {
+			assert := assert.New(t)
+			require := require.New(t)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+				"/api/v1/search?q=lunch&mode=fts&"+filter, nil)
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, req)
+
+			require.Equal(http.StatusBadRequest, w.Code, "status (body: %s)", w.Body.String())
+			var errResp ErrorResponse
+			require.NoError(json.NewDecoder(w.Body).Decode(&errResp), "decode")
+			assert.Equal("unsupported_filter_mode", errResp.Error, "error")
+			assert.Contains(errResp.Message, strings.SplitN(filter, "=", 2)[0], "parameter name")
+			assert.Contains(errResp.Message, "mode=vector or mode=hybrid", "supported modes")
+		})
+	}
+}
+
+func TestHandleSearch_DefaultFTSRejectsStructuredSemanticFilter(t *testing.T) {
+	t.Parallel()
+	srv, _ := newTestServerWithMockStore(t)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"/api/v1/search?q=lunch&source_id=77", nil)
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusBadRequest, w.Code, "status (body: %s)", w.Body.String())
+	var errResp ErrorResponse
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&errResp), "decode")
+	assert.Equal(t, "unsupported_filter_mode", errResp.Error, "error")
+}
+
+func TestHandleSearch_FTSAppliesConversationIDParam(t *testing.T) {
+	t.Parallel()
+	srv, st := newTestServerWithMockStore(t)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"/api/v1/search?q=lunch&mode=fts&conversation_id=42", nil)
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, "status (body: %s)", w.Body.String())
+	require.NotNil(t, st.searchMessagesQueryLast, "structured query")
+	assert.Equal(t, []int64{42}, st.searchMessagesQueryLast.ConversationIDs)
+}
+
+func TestHandleSearch_VectorRejectsInvalidTimePeriod(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	srv, _ := newTestServerWithMockStore(t)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"/api/v1/search?q=lunch&mode=vector&time_period=this-week", nil)
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+
+	require.Equal(http.StatusBadRequest, w.Code, "status (body: %s)", w.Body.String())
+	var errResp ErrorResponse
+	require.NoError(json.NewDecoder(w.Body).Decode(&errResp), "decode")
+	assert.Equal("invalid_time_period", errResp.Error, "error")
+	assert.Contains(errResp.Message, "YYYY, YYYY-MM, or YYYY-MM-DD", "accepted formats")
+}
+
+type searchCollectionLookupStore struct {
+	*mockStore
+
+	fullLookups int
+}
+
+func (s *searchCollectionLookupStore) GetCollectionByName(name string) (*store.CollectionWithSources, error) {
+	s.fullLookups++
+	return s.mockStore.GetCollectionByName(name)
+}
+
+func TestHandleSearch_VectorCollectionParamReachesFilter(t *testing.T) {
+	t.Parallel()
+	assertions := assert.New(t)
+	st := &searchCollectionLookupStore{mockStore: &mockStore{
+		messages:        []APIMessage{{ID: 42, Subject: "Lunch"}},
+		sourcesByLookup: map[string][]*store.Source{"account": {{ID: 99, Identifier: "account"}}},
+		collections: map[string]*store.CollectionWithSources{
+			"Important": {
+				Collection: store.Collection{
+					ID:   3,
+					Name: "Important",
+				},
+				SourceIDs: []int64{77, 88},
+			},
+		},
+	}}
+	backend := &fakeVectorBackend{
+		active: &vector.Generation{
+			ID: 1, Model: "fake", Dimension: 4,
+			Fingerprint: "fake:4", State: vector.GenerationActive,
+		},
+		searchHits: []vector.Hit{{MessageID: 42, Score: 0.9, Rank: 1}},
+	}
+	engine := hybrid.NewEngine(backend, nil, realEmbedder{dim: 4}, hybrid.Config{
+		ExpectedFingerprint: "fake:4", RRFK: 60, KPerSignal: 10,
+	})
+	srv := NewServerWithOptions(ServerOptions{
+		Config:       &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+		Store:        st,
+		HybridEngine: engine,
+		Backend:      backend,
+		Logger:       testLogger(),
+	})
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 		"/api/v1/search?q=lunch&mode=vector&collection=Important", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
 	require.Equal(t, http.StatusOK, w.Code, "status (body: %s)", w.Body.String())
 	assert.Equal(t, []int64{77, 88}, backend.searchFilter.SourceIDs, "SourceIDs")
+	assertions.Zero(st.fullLookups)
+	for _, tc := range []struct {
+		name    string
+		status  int
+		message string
+	}{
+		{"account", http.StatusBadRequest, "is an account, not a collection"},
+		{"missing", http.StatusBadRequest, "no collection named"},
+	} {
+		rec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=lunch&mode=vector&collection="+tc.name, nil))
+		assertions.Equal(tc.status, rec.Code)
+		assertions.Contains(rec.Body.String(), tc.message)
+	}
 }
 
 // TestHandleSearch_HybridResponseItemShape regression-guards the
@@ -6070,6 +7848,7 @@ func TestHandleSearch_VectorCollectionParamReachesFilter(t *testing.T) {
 // Catches regressions where the embedded type or omitempty rules
 // drift away from MessageSummary.
 func TestHandleSearch_HybridResponseItemShape(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	deletedAt := time.Date(2024, 1, 20, 0, 0, 0, 0, time.UTC)
@@ -6109,7 +7888,7 @@ func TestHandleSearch_HybridResponseItemShape(t *testing.T) {
 		Logger:       testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=quarterly&mode=vector", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=quarterly&mode=vector", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -6146,9 +7925,12 @@ func TestHandleSearch_HybridResponseItemShape(t *testing.T) {
 	assert.Equal("Alice", fromName, "from_name")
 	hasA, _ := got["has_attachments"].(bool)
 	assert.True(hasA, "has_attachments")
+	assert.NotContains(got, "attachment_count")
+	assert.NotContains(got, "attachment_names")
 }
 
 func TestHandleSearch_VectorExplainAcceptsBooleanQueryValue(t *testing.T) {
+	t.Parallel()
 	require := require.
 		New(t)
 
@@ -6179,7 +7961,7 @@ func TestHandleSearch_VectorExplainAcceptsBooleanQueryValue(t *testing.T) {
 		Logger:       testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=quarterly&mode=vector&explain=true", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=quarterly&mode=vector&explain=true", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 	require.Equal(http.StatusOK, w.Code, "status (body: %s)", w.Body.String())
@@ -6200,6 +7982,7 @@ func TestHandleSearch_VectorExplainAcceptsBooleanQueryValue(t *testing.T) {
 // roughly 7 queries per hit). Hybrid search must instead make a
 // single GetMessagesSummariesByIDs call carrying every hit's id.
 func TestHandleSearch_HybridUsesBulkHydration(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	store := &mockStore{
@@ -6231,7 +8014,7 @@ func TestHandleSearch_HybridUsesBulkHydration(t *testing.T) {
 		Logger:       testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=test&mode=vector", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=test&mode=vector", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -6245,6 +8028,7 @@ func TestHandleSearch_HybridUsesBulkHydration(t *testing.T) {
 }
 
 func TestHandleSearch_VectorMatchEnrichmentIsOptInAndPageAware(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	store := &mockStore{
@@ -6283,7 +8067,7 @@ func TestHandleSearch_VectorMatchEnrichmentIsOptInAndPageAware(t *testing.T) {
 		Logger:       testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet,
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 		"/api/v1/search?q=body&mode=vector&offset=1&page_size=2&include_matches=true&min_score=0.8", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
@@ -6314,6 +8098,7 @@ func TestHandleSearch_VectorMatchEnrichmentIsOptInAndPageAware(t *testing.T) {
 }
 
 func TestHandleSimilarSearchUsesVectorBackend(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	store := &mockStore{
@@ -6346,7 +8131,7 @@ func TestHandleSimilarSearchUsesVectorBackend(t *testing.T) {
 		Logger:    testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search/similar?message_id=1&limit=2&message_type=sms&has_attachment=true", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search/similar?message_id=1&limit=2&message_type=sms&has_attachment=true", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -6375,6 +8160,7 @@ func TestHandleSimilarSearchUsesVectorBackend(t *testing.T) {
 }
 
 func TestHandleSimilarSearchHasAttachmentFalseDoesNotFilter(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	store := &mockStore{
@@ -6405,7 +8191,7 @@ func TestHandleSimilarSearchHasAttachmentFalseDoesNotFilter(t *testing.T) {
 		Logger:    testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search/similar?message_id=1&has_attachment=false", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search/similar?message_id=1&has_attachment=false", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -6414,6 +8200,7 @@ func TestHandleSimilarSearchHasAttachmentFalseDoesNotFilter(t *testing.T) {
 }
 
 func TestHandleSimilarSearchRejectsInvalidHasAttachment(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	srv := NewServerWithOptions(ServerOptions{
@@ -6424,7 +8211,7 @@ func TestHandleSimilarSearchRejectsInvalidHasAttachment(t *testing.T) {
 		Logger:    testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search/similar?message_id=1&has_attachment=maybe", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search/similar?message_id=1&has_attachment=maybe", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -6438,6 +8225,7 @@ func TestHandleSimilarSearchRejectsInvalidHasAttachment(t *testing.T) {
 // TestHandleStats_ContextErrorReturns503 verifies a stats read that overran
 // its context budget surfaces as a structured 503, not a generic 500.
 func TestHandleStats_ContextErrorReturns503(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	store := &mockStore{statsErr: context.DeadlineExceeded}
@@ -6447,7 +8235,7 @@ func TestHandleStats_ContextErrorReturns503(t *testing.T) {
 		Logger: testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/stats", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -6461,6 +8249,7 @@ func TestHandleStats_ContextErrorReturns503(t *testing.T) {
 // canceled hydration on the hybrid path is surfaced as a structured 503
 // instead of a 200 with missing results.
 func TestHandleSearch_HybridHydrationContextErrorReturns503(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	store := &mockStore{
@@ -6487,7 +8276,7 @@ func TestHandleSearch_HybridHydrationContextErrorReturns503(t *testing.T) {
 		Logger:       testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=test&mode=vector", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=test&mode=vector", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -6500,6 +8289,7 @@ func TestHandleSearch_HybridHydrationContextErrorReturns503(t *testing.T) {
 // TestHandleSimilarSearch_HydrationContextErrorReturns503 verifies the similar
 // search path surfaces a canceled hydration as a structured 503.
 func TestHandleSimilarSearch_HydrationContextErrorReturns503(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	store := &mockStore{
@@ -6531,7 +8321,7 @@ func TestHandleSimilarSearch_HydrationContextErrorReturns503(t *testing.T) {
 		Logger:    testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search/similar?message_id=1&limit=2", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search/similar?message_id=1&limit=2", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -6548,6 +8338,8 @@ func TestHandleSimilarSearch_HydrationContextErrorReturns503(t *testing.T) {
 // silently drop the field for false values — clients that read
 // "pool not saturated" as a positive signal would break.
 func TestHandleSearch_HybridPoolSaturatedAlwaysEmitted(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
 	require := require.New(t)
 	store := &mockStore{}
 	backend := &fakeVectorBackend{
@@ -6569,7 +8361,7 @@ func TestHandleSearch_HybridPoolSaturatedAlwaysEmitted(t *testing.T) {
 		Logger:       testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=hello&mode=vector", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=hello&mode=vector", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -6578,7 +8370,52 @@ func TestHandleSearch_HybridPoolSaturatedAlwaysEmitted(t *testing.T) {
 	require.NoError(json.Unmarshal(w.Body.Bytes(), &raw), "decode raw")
 	val, exists := raw["pool_saturated"]
 	require.True(exists, "pool_saturated key missing from successful response; want present (raw=%s)", w.Body.String())
-	assert.Equal(t, "false", string(val), "pool_saturated")
+	assert.Equal("false", string(val), "pool_saturated")
+	var timings map[string]int64
+	require.NoError(json.Unmarshal(raw["timings"], &timings), "decode timings")
+	assert.Contains(timings, "query_embedding_ms")
+	assert.Contains(timings, "retrieval_ms")
+	assert.Contains(timings, "hydration_ms")
+}
+
+func TestHandleSearch_HybridRankingLimitReached(t *testing.T) {
+	t.Parallel()
+	srv, store := newTestServerWithMockStore(t)
+	backend := &fakeVectorBackend{active: &vector.Generation{
+		ID: 1, Model: "fake", Dimension: 4, Fingerprint: "fake:4", State: vector.GenerationActive,
+	}}
+	engine := hybrid.NewEngine(backend, nil, realEmbedder{dim: 4}, hybrid.Config{
+		ExpectedFingerprint: "fake:4", RRFK: 60, KPerSignal: 10,
+	})
+
+	store.messages = []APIMessage{{ID: 1}, {ID: 2}, {ID: 3}}
+	srv.SetVectorFeatures(engine, nil, backend, vector.Config{
+		Search: vector.SearchConfig{MaxPageSizeHybrid: new(2)},
+	})
+	for _, tc := range []struct {
+		name    string
+		hits    []vector.Hit
+		wantCap int
+	}{
+		{name: "complete", hits: []vector.Hit{{MessageID: 1}, {MessageID: 2}}, wantCap: 0},
+		{name: "overflow", hits: []vector.Hit{{MessageID: 1}, {MessageID: 2}, {MessageID: 3}}, wantCap: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert, require := assert.New(t), require.New(t)
+			backend.searchHits = tc.hits
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=hello&mode=vector&offset=1&page_size=1", nil)
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, req)
+			require.Equal(http.StatusOK, w.Code, w.Body.String())
+			var page hybridSearchResponse
+			require.NoError(json.Unmarshal(w.Body.Bytes(), &page))
+			assert.False(page.HasMore, "stop pagination at the configured cap")
+			require.Len(page.Results, 1)
+			assert.Equal(int64(2), page.Results[0].ID)
+			assert.Equal(3, backend.searchLimit, "probe beyond the returned page")
+			assert.Equal(tc.wantCap, page.RankingLimitReached)
+		})
+	}
 }
 
 // mapKeys returns the keys of a map[string]interface{} for use in
@@ -6593,9 +8430,10 @@ func mapKeys(m map[string]any) []string {
 }
 
 func TestHandleSearch_HybridModePaginationUnsupported(t *testing.T) {
+	t.Parallel()
 	srv, _ := newTestServerWithMockStore(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=test&mode=vector&page=2", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=test&mode=vector&page=2", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -6608,9 +8446,10 @@ func TestHandleSearch_HybridModePaginationUnsupported(t *testing.T) {
 }
 
 func TestHandleSearch_UnknownMode(t *testing.T) {
+	t.Parallel()
 	srv, _ := newTestServerWithMockStore(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=test&mode=bogus", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=test&mode=bogus", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -6623,6 +8462,7 @@ func TestHandleSearch_UnknownMode(t *testing.T) {
 }
 
 func TestHandleQuery_SQLiteEngine503(t *testing.T) {
+	t.Parallel()
 	engine := query.NewSQLiteEngine(nil)
 
 	cfg := &config.Config{
@@ -6635,7 +8475,7 @@ func TestHandleQuery_SQLiteEngine503(t *testing.T) {
 	})
 
 	body := `{"sql": "SELECT 1"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/query", strings.NewReader(body))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/query", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 
@@ -6649,35 +8489,41 @@ func TestHandleQuery_SQLiteEngine503(t *testing.T) {
 }
 
 func TestHandleQuery_DuckDBInitializing503(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-	cfg := &config.Config{
-		Server: config.ServerConfig{APIPort: 8080},
+	t.Parallel()
+	for _, mode := range []string{AnalyticsModeInitializing, AnalyticsModeSQLFallback} {
+		t.Run(mode, func(t *testing.T) {
+			assert := assert.New(t)
+			require := require.New(t)
+			cfg := &config.Config{
+				Server: config.ServerConfig{APIPort: 8080},
+			}
+			runnerCalled := false
+			srv := NewServerWithOptions(ServerOptions{
+				Config:                        cfg,
+				Engine:                        &querytest.MockEngine{},
+				AnalyticsMode:                 mode,
+				AnalyticsInitializationActive: true,
+				SQLQueryRunner: func(context.Context, string, bool) (*query.QueryResult, *CacheBuildAccepted, error) {
+					runnerCalled = true
+					return &query.QueryResult{}, nil, nil
+				},
+				Logger: testLogger(),
+			})
+
+			body := `{"sql": "SELECT 1"}`
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/query", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+
+			srv.Router().ServeHTTP(w, req)
+
+			assert.Equal(http.StatusServiceUnavailable, w.Code, "status (body: %s)", w.Body.String())
+			var errResp ErrorResponse
+			require.NoError(json.NewDecoder(w.Body).Decode(&errResp), "failed to decode error response")
+			assert.Equal("engine_unavailable", errResp.Error, "error")
+			assert.False(runnerCalled, "initializing DuckDB must not fall through to the SQLite query runner")
+		})
 	}
-	runnerCalled := false
-	srv := NewServerWithOptions(ServerOptions{
-		Config:        cfg,
-		Engine:        &querytest.MockEngine{},
-		AnalyticsMode: AnalyticsModeInitializing,
-		SQLQueryRunner: func(context.Context, string) (*query.QueryResult, error) {
-			runnerCalled = true
-			return &query.QueryResult{}, nil
-		},
-		Logger: testLogger(),
-	})
-
-	body := `{"sql": "SELECT 1"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/query", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-
-	srv.Router().ServeHTTP(w, req)
-
-	assert.Equal(http.StatusServiceUnavailable, w.Code, "status (body: %s)", w.Body.String())
-	var errResp ErrorResponse
-	require.NoError(json.NewDecoder(w.Body).Decode(&errResp), "failed to decode error response")
-	assert.Equal("engine_unavailable", errResp.Error, "error")
-	assert.False(runnerCalled, "initializing DuckDB must not fall through to the SQLite query runner")
 }
 
 // fakeVectorBackend is a test stub implementing vector.Backend. Tests
@@ -6695,6 +8541,7 @@ type fakeVectorBackend struct {
 	searchLimit   int
 	chunkHits     map[int64][]vector.ChunkHit
 	chunkScoreIDs []int64
+	rejected      int64
 }
 
 func (f *fakeVectorBackend) CreateGeneration(_ context.Context, _ string, _ int, _ string) (vector.GenerationID, error) {
@@ -6746,27 +8593,13 @@ func (f *fakeVectorBackend) ResetWatermarkBelow(_ context.Context, _ int64) erro
 func (f *fakeVectorBackend) EmbeddedMessageCount(_ context.Context, _ vector.GenerationID) (int64, error) {
 	return 0, errors.New("not implemented")
 }
+func (f *fakeVectorBackend) CountRejectedPersons(_ context.Context, _ vector.GenerationID) (int64, error) {
+	return f.rejected, nil
+}
 func (f *fakeVectorBackend) Close() error { return nil }
 
-func TestHandleStats_VectorDisabled(t *testing.T) {
-	srv, _ := newTestServerWithMockStore(t)
-	// newTestServerWithMockStore uses NewServer (no Backend), so backend == nil.
-
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
-	w := httptest.NewRecorder()
-
-	srv.Router().ServeHTTP(w, req)
-
-	require.Equal(t, http.StatusOK, w.Code, "status (body: %s)", w.Body.String())
-
-	// Parse raw JSON to verify "vector_search" is absent entirely.
-	var raw map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &raw), "decode")
-	assert.NotContains(t, raw, "vector_search",
-		"expected 'vector_search' to be absent from JSON when backend is nil")
-}
-
 func TestHandleStats_VectorEnabledWithActive(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	backend := &fakeVectorBackend{
@@ -6777,7 +8610,8 @@ func TestHandleStats_VectorEnabledWithActive(t *testing.T) {
 			Fingerprint: "nomic-embed:768",
 			State:       vector.GenerationActive,
 		},
-		stats: vector.Stats{EmbeddingCount: 100, PendingCount: 7, StorageBytes: 4096},
+		stats:    vector.Stats{EmbeddingCount: 100, PendingCount: 7, StorageBytes: 4096},
+		rejected: 3,
 	}
 
 	store := &mockStore{
@@ -6799,7 +8633,7 @@ func TestHandleStats_VectorEnabledWithActive(t *testing.T) {
 		Logger:    testLogger(),
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/stats", nil)
 	w := httptest.NewRecorder()
 
 	srv.Router().ServeHTTP(w, req)
@@ -6814,6 +8648,7 @@ func TestHandleStats_VectorEnabledWithActive(t *testing.T) {
 
 	assert.Equal(true, vs["enabled"], "enabled")
 	assert.InDelta(float64(7), vs["missing_embeddings_total"], 1e-9, "missing_embeddings_total")
+	assert.InDelta(float64(3), vs["person_coverage_rejected"], 1e-9, "person_coverage_rejected")
 
 	active, ok := vs["active_generation"].(map[string]any)
 	require.True(ok, "expected 'vector_search.active_generation' object, got %T", vs["active_generation"])
@@ -6876,6 +8711,7 @@ func (s *archiveRawMessageStore) GetArchivedMessageRaw(context.Context, int64) (
 }
 
 func TestHandleMessageInlineUsesArchiveAwareRawAuthority(t *testing.T) {
+	t.Parallel()
 	raw := rawMIMEWithInlineImage("retained@example", "image/png", []byte("retained"))
 	srv := NewServerWithOptions(ServerOptions{
 		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
@@ -6883,13 +8719,14 @@ func TestHandleMessageInlineUsesArchiveAwareRawAuthority(t *testing.T) {
 		Engine: &querytest.MockEngine{}, Logger: testLogger(),
 	})
 	response := httptest.NewRecorder()
-	srv.Router().ServeHTTP(response, httptest.NewRequest(http.MethodGet, inlineURL(7, "retained@example"), nil))
+	srv.Router().ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodGet, inlineURL(7, "retained@example"), nil))
 
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	assert.Equal(t, "retained", response.Body.String())
 }
 
 func TestHandleMessageInline_ImagePNG(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	imgData := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}
 	raw := rawMIMEWithInlineImage("logo@example", "image/png", imgData)
@@ -6899,7 +8736,7 @@ func TestHandleMessageInline_ImagePNG(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, inlineURL(1, "logo@example"), nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, inlineURL(1, "logo@example"), nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -6916,6 +8753,7 @@ func TestHandleMessageInline_ImagePNG(t *testing.T) {
 // Content-ID but Content-Disposition: attachment is not served via the inline
 // endpoint — only parts flagged IsInline by the MIME parser should be reachable.
 func TestHandleMessageInline_NonInlineSkipped(t *testing.T) {
+	t.Parallel()
 	imgData := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}
 	raw := rawMIMEWithImagePart("logo@example", "image/png", "attachment", imgData)
 
@@ -6924,7 +8762,7 @@ func TestHandleMessageInline_NonInlineSkipped(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, inlineURL(1, "logo@example"), nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, inlineURL(1, "logo@example"), nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -6932,6 +8770,7 @@ func TestHandleMessageInline_NonInlineSkipped(t *testing.T) {
 }
 
 func TestHandleMessageInline_RejectsXHTML(t *testing.T) {
+	t.Parallel()
 	raw := rawMIMEWithInlineImage("evil@nasty", "application/xhtml+xml", []byte("<script>alert(1)</script>"))
 
 	engine := &querytest.MockEngine{
@@ -6939,7 +8778,7 @@ func TestHandleMessageInline_RejectsXHTML(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, inlineURL(1, "evil@nasty"), nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, inlineURL(1, "evil@nasty"), nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -6947,6 +8786,7 @@ func TestHandleMessageInline_RejectsXHTML(t *testing.T) {
 }
 
 func TestHandleMessageInline_RejectsSVG(t *testing.T) {
+	t.Parallel()
 	raw := rawMIMEWithInlineImage("vuln@svg", "image/svg+xml", []byte("<svg onload='alert(1)'/>"))
 
 	engine := &querytest.MockEngine{
@@ -6954,7 +8794,7 @@ func TestHandleMessageInline_RejectsSVG(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, inlineURL(1, "vuln@svg"), nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, inlineURL(1, "vuln@svg"), nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -6962,6 +8802,7 @@ func TestHandleMessageInline_RejectsSVG(t *testing.T) {
 }
 
 func TestHandleMessageInline_CIDNotFound(t *testing.T) {
+	t.Parallel()
 	raw := rawMIMEWithInlineImage("logo@example", "image/png", []byte{0x89, 'P', 'N', 'G'})
 
 	engine := &querytest.MockEngine{
@@ -6969,7 +8810,7 @@ func TestHandleMessageInline_CIDNotFound(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, inlineURL(1, "nonexistent@cid"), nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, inlineURL(1, "nonexistent@cid"), nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -6977,9 +8818,10 @@ func TestHandleMessageInline_CIDNotFound(t *testing.T) {
 }
 
 func TestHandleMessageInline_NoEngine(t *testing.T) {
+	t.Parallel()
 	srv, _ := newTestServerWithMockStore(t)
 
-	req := httptest.NewRequest(http.MethodGet, inlineURL(1, "any@cid"), nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, inlineURL(1, "any@cid"), nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -6987,12 +8829,13 @@ func TestHandleMessageInline_NoEngine(t *testing.T) {
 }
 
 func TestHandleMessageInline_MessageNotFound(t *testing.T) {
+	t.Parallel()
 	engine := &querytest.MockEngine{
 		RawMessages: map[int64][]byte{},
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, inlineURL(999, "any@cid"), nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, inlineURL(999, "any@cid"), nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -7002,6 +8845,7 @@ func TestHandleMessageInline_MessageNotFound(t *testing.T) {
 // TestHandleMessageInline_CIDWithSlash verifies that Content-IDs containing
 // `/` round-trip correctly through the query parameter.
 func TestHandleMessageInline_CIDWithSlash(t *testing.T) {
+	t.Parallel()
 	cid := "path/with/slashes@example.com"
 	imgData := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}
 	raw := rawMIMEWithInlineImage(cid, "image/png", imgData)
@@ -7011,7 +8855,7 @@ func TestHandleMessageInline_CIDWithSlash(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, inlineURL(1, cid), nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, inlineURL(1, cid), nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -7022,12 +8866,13 @@ func TestHandleMessageInline_CIDWithSlash(t *testing.T) {
 // TestHandleMessageInline_MissingCID verifies that a request without the
 // `cid` query parameter returns 400.
 func TestHandleMessageInline_MissingCID(t *testing.T) {
+	t.Parallel()
 	engine := &querytest.MockEngine{
 		RawMessages: map[int64][]byte{1: rawMIMEWithInlineImage("logo@example", "image/png", []byte{0x89})},
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages/1/inline", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/1/inline", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -7038,6 +8883,7 @@ func TestHandleMessageInline_MissingCID(t *testing.T) {
 // can't fetch raw MIME (Postgres scaffold, remote engine) surface a stable
 // 501 instead of a generic 500.
 func TestHandleMessageInline_UnsupportedEngine(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		err  error
@@ -7054,7 +8900,7 @@ func TestHandleMessageInline_UnsupportedEngine(t *testing.T) {
 			}
 			srv := newTestServerWithEngine(t, engine)
 
-			req := httptest.NewRequest(http.MethodGet, inlineURL(1, "logo@example"), nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, inlineURL(1, "logo@example"), nil)
 			w := httptest.NewRecorder()
 			srv.Router().ServeHTTP(w, req)
 
@@ -7136,16 +8982,32 @@ const inlineTestMessageID int64 = 1
 
 func requestInline(t *testing.T, srv *Server, cid string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, inlineURL(inlineTestMessageID, cid), nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, inlineURL(inlineTestMessageID, cid), nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 	return w
+}
+
+func TestHandleMessageInline_LegacyCSVRecovery(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	raw := testemail.LegacyCSV(true, testemail.LegacyCSVOptions{
+		Body:      `<p>Example body<img src="cid:logo@example.org"></p>`,
+		InlinePNG: true,
+	})
+	engine := &querytest.MockEngine{RawMessages: map[int64][]byte{1: raw}}
+	srv := newTestServerWithEngine(t, engine)
+
+	w := requestInline(t, srv, "logo@example.org")
+	require.Equal(t, http.StatusOK, w.Code, "status (body: %s)", w.Body.String())
+	assert.Equal([]byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}, w.Body.Bytes())
 }
 
 // TestHandleMessageInline_ParseOnce verifies that fetching every distinct cid
 // of one message loads and parses the raw MIME exactly once while each cid still
 // returns its own bytes and content type.
 func TestHandleMessageInline_ParseOnce(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 	parts := inlineImageFixture(8)
@@ -7165,44 +9027,49 @@ func TestHandleMessageInline_ParseOnce(t *testing.T) {
 // concurrent first-fetches for the same message collapses to one parse via
 // singleflight, and every response is correct.
 func TestHandleMessageInline_ConcurrentSingleParse(t *testing.T) {
-	parts := inlineImageFixture(4)
-	engine := &countingRawEngine{raw: rawMIMEWithInlineImages(parts)}
-	// Block the first load until all goroutines are in flight so they contend
-	// on the same singleflight key rather than serializing behind a fast cache
-	// fill.
-	release := make(chan struct{})
-	var gate sync.Once
-	engine.GetMessageRawFunc = func(_ context.Context, _ int64) ([]byte, error) {
-		gate.Do(func() { <-release })
-		engine.loads.Add(1)
-		return append([]byte(nil), engine.raw...), nil
-	}
-	srv := newTestServerWithEngine(t, engine)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		parts := inlineImageFixture(4)
+		engine := &countingRawEngine{raw: rawMIMEWithInlineImages(parts)}
+		// Block the first load until all goroutines are in flight so they contend
+		// on the same singleflight key rather than serializing behind a fast cache
+		// fill.
+		release := make(chan struct{})
+		var gate sync.Once
+		engine.GetMessageRawFunc = func(_ context.Context, _ int64) ([]byte, error) {
+			gate.Do(func() { <-release })
+			engine.loads.Add(1)
+			return append([]byte(nil), engine.raw...), nil
+		}
+		srv := newTestServerWithEngine(t, engine)
+		defer func() { require.NoError(t, srv.Shutdown(t.Context()), "shutdown"); synctest.Wait() }()
 
-	const n = 16
-	var wg sync.WaitGroup
-	codes := make([]int, n)
-	for i := range n {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			codes[idx] = requestInline(t, srv, parts[idx%len(parts)].cid).Code
-		}(i)
-	}
-	// Give goroutines a moment to enter singleflight, then release the load.
-	time.Sleep(20 * time.Millisecond)
-	close(release)
-	wg.Wait()
+		const n = 16
+		var wg sync.WaitGroup
+		codes := make([]int, n)
+		for i := range n {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				codes[idx] = requestInline(t, srv, parts[idx%len(parts)].cid).Code
+			}(i)
+		}
+		// Wait until all request goroutines are blocked on the first load.
+		synctest.Wait()
+		close(release)
+		wg.Wait()
 
-	for i, code := range codes {
-		assert.Equal(t, http.StatusOK, code, "status for request %d", i)
-	}
-	assert.Equal(t, int64(1), engine.loads.Load(), "raw loads (parses) under concurrent fan-out")
+		for i, code := range codes {
+			assert.Equal(t, http.StatusOK, code, "status for request %d", i)
+		}
+		assert.Equal(t, int64(1), engine.loads.Load(), "raw loads (parses) under concurrent fan-out")
+	})
 }
 
 // TestHandleMessageInline_RawTooLarge verifies that a raw message over the size
 // cap is rejected before parsing with 413.
 func TestHandleMessageInline_RawTooLarge(t *testing.T) {
+	t.Parallel()
 	oversized := bytes.Repeat([]byte("x"), maxInlineRawBytes+1)
 	engine := &querytest.MockEngine{RawMessages: map[int64][]byte{1: oversized}}
 	srv := newTestServerWithEngine(t, engine)
@@ -7214,6 +9081,7 @@ func TestHandleMessageInline_RawTooLarge(t *testing.T) {
 // TestHandleMessageInline_TooManyParts verifies that a message carrying more
 // than the distinct-part cap is denied wholesale.
 func TestHandleMessageInline_TooManyParts(t *testing.T) {
+	t.Parallel()
 	parts := inlineImageFixture(maxInlinePartsPerMessage + 1)
 	engine := &querytest.MockEngine{RawMessages: map[int64][]byte{1: rawMIMEWithInlineImages(parts)}}
 	srv := newTestServerWithEngine(t, engine)
@@ -7225,6 +9093,7 @@ func TestHandleMessageInline_TooManyParts(t *testing.T) {
 // TestHandleMessageInline_TwoCIDsHappyPath verifies the ordinary small-message
 // case: both cids serve their own bytes.
 func TestHandleMessageInline_TwoCIDsHappyPath(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 	parts := []inlineImagePart{
@@ -7253,6 +9122,7 @@ func TestHandleMessageInline_TwoCIDsHappyPath(t *testing.T) {
 // falls through to the store path so engine-only errors don't break detail
 // responses for engines that don't implement GetMessage.
 func TestHandleGetMessage_EngineUnsupportedFallsBackToStore(t *testing.T) {
+	t.Parallel()
 	engine := &querytest.MockEngine{
 		GetMessageFunc: func(_ context.Context, _ int64) (*query.MessageDetail, error) {
 			return nil, query.ErrNotImplemented
@@ -7260,7 +9130,7 @@ func TestHandleGetMessage_EngineUnsupportedFallsBackToStore(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages/1", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/1", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -7298,6 +9168,7 @@ func seedAttachmentFile(t *testing.T, cfg *config.Config, hash string, content [
 }
 
 func TestHandleGetAttachmentContent(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	hash := strings.Repeat("a1", 32) // 64 hex chars
@@ -7311,7 +9182,7 @@ func TestHandleGetAttachmentContent(t *testing.T) {
 	srv, cfg := newAttachmentTestServer(t, engine)
 	seedAttachmentFile(t, cfg, hash, content)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/attachments/"+hash+"/content", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/attachments/"+hash+"/content", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -7323,7 +9194,48 @@ func TestHandleGetAttachmentContent(t *testing.T) {
 	assert.Equal(content, w.Body.Bytes(), "body")
 }
 
+func TestHandleGetAttachmentContent_HashlessAliasFallback(t *testing.T) {
+	for _, provider := range []string{"slack"} {
+		t.Run(provider, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+			f := storetest.New(t)
+			cfg := &config.Config{Data: config.DataConfig{DataDir: t.TempDir()}}
+			content := []byte("retained attachment bytes")
+			hash := fmt.Sprintf("%x", sha256.Sum256(content))
+			path := hash[:2] + "/" + hash
+			donor := f.CreateMessage("donor")
+			require.NoError(f.Store.UpsertAttachment(t.Context(), donor, "donor.bin", "application/octet-stream", path, hash, len(content)))
+			require.NoError(f.Store.UpsertAttachmentRecord(t.Context(), f.CreateMessage("alias"), store.AttachmentWrite{
+				SourceAttachmentID: provider + ":alias", Filename: "retained.pdf", MIMEType: "application/pdf",
+				StoragePath: path, Size: int64(len(content)),
+			}))
+			seedAttachmentFile(t, cfg, hash, content)
+			_, err := f.Store.DB().ExecContext(t.Context(), f.Store.Rebind(`DELETE FROM messages WHERE id=?`), donor)
+			require.NoError(err)
+			bs, err := attachmentstore.New(store.NewPackCatalog(f.Store), cfg.AttachmentsDir())
+			require.NoError(err)
+			t.Cleanup(func() { assert.NoError(bs.Close()) })
+			_, _, err = bs.OpenStream(t.Context(), hash)
+			require.ErrorIs(err, os.ErrNotExist)
+			srv := NewServerWithOptions(ServerOptions{
+				Config: cfg, Store: f.Store, BlobStore: bs,
+				Engine: query.NewEngine(f.Store.DB(), f.Store.IsPostgreSQL()), Logger: testLogger(),
+			})
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/attachments/"+hash+"/content", nil)
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, req)
+			require.Equal(http.StatusOK, w.Code, w.Body.String())
+			assert.Equal("application/pdf", w.Header().Get("Content-Type"))
+			assert.Equal(`attachment; filename="retained.pdf"`, w.Header().Get("Content-Disposition"))
+			assert.Equal(strconv.Itoa(len(content)), w.Header().Get("Content-Length"))
+			assert.Equal(content, w.Body.Bytes())
+		})
+	}
+}
+
 func TestHandleGetAttachmentContent_MissingMimeAndFilename(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	hash := strings.Repeat("bc", 32)
@@ -7337,7 +9249,7 @@ func TestHandleGetAttachmentContent_MissingMimeAndFilename(t *testing.T) {
 	srv, cfg := newAttachmentTestServer(t, engine)
 	seedAttachmentFile(t, cfg, hash, content)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/attachments/"+hash+"/content", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/attachments/"+hash+"/content", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -7347,10 +9259,11 @@ func TestHandleGetAttachmentContent_MissingMimeAndFilename(t *testing.T) {
 }
 
 func TestHandleGetAttachmentContent_InvalidHash(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	srv, _ := newAttachmentTestServer(t, &querytest.MockEngine{})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/attachments/not-a-valid-hash/content", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/attachments/not-a-valid-hash/content", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -7358,11 +9271,12 @@ func TestHandleGetAttachmentContent_InvalidHash(t *testing.T) {
 }
 
 func TestHandleGetAttachmentContent_UnknownHash(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	// Valid hash shape, but no metadata row for it.
 	srv, _ := newAttachmentTestServer(t, &querytest.MockEngine{})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/attachments/"+strings.Repeat("de", 32)+"/content", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/attachments/"+strings.Repeat("de", 32)+"/content", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -7370,6 +9284,7 @@ func TestHandleGetAttachmentContent_UnknownHash(t *testing.T) {
 }
 
 func TestHandleGetAttachmentContent_MetadataButFileMissing(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	hash := strings.Repeat("ef", 32)
 	engine := &querytest.MockEngine{
@@ -7379,7 +9294,7 @@ func TestHandleGetAttachmentContent_MetadataButFileMissing(t *testing.T) {
 	}
 	srv, _ := newAttachmentTestServer(t, engine) // note: no seedAttachmentFile
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/attachments/"+hash+"/content", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/attachments/"+hash+"/content", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -7387,6 +9302,7 @@ func TestHandleGetAttachmentContent_MetadataButFileMissing(t *testing.T) {
 }
 
 func TestResolveRecordedAttachmentPathRejectsUnsafePaths(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	attachmentsDir := t.TempDir()
 
@@ -7404,6 +9320,7 @@ func TestResolveRecordedAttachmentPathRejectsUnsafePaths(t *testing.T) {
 // detail response carries each attachment's content_hash, so a client can
 // discover the hash to pass to GET /api/v1/attachments/{hash}/content.
 func TestHandleGetMessage_ExposesAttachmentContentHash(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	hash := strings.Repeat("ab", 32)
@@ -7422,7 +9339,7 @@ func TestHandleGetMessage_ExposesAttachmentContentHash(t *testing.T) {
 	}
 	srv := newTestServerWithEngine(t, engine)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/messages/1", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages/1", nil)
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
 
@@ -7433,4 +9350,660 @@ func TestHandleGetMessage_ExposesAttachmentContentHash(t *testing.T) {
 	require.NoError(json.NewDecoder(w.Body).Decode(&resp), "decode")
 	require.Len(resp.Attachments, 1, "attachments")
 	assert.Equal(hash, resp.Attachments[0]["content_hash"], "content_hash")
+}
+
+// TestStatsReportsTextLaneSeparatelyFromMultimodal verifies a multimodal-only
+// daemon does not advertise text-vector capability: the shared status is
+// ready (the visual lane works), but vector_text_status is disabled so MCP
+// text-tool registration can consult the lane that actually backs it.
+func TestStatsReportsTextLaneSeparatelyFromMultimodal(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	srv := NewServerWithOptions(ServerOptions{
+		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+		Store:  &mockStore{},
+		Logger: testLogger(),
+	})
+	srv.SetVectorFeatures(nil, nil, nil, vector.Config{Multimodal: vector.MultimodalConfig{Enabled: true}})
+	srv.SetVisualSearch(&visual.SearchService{})
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/stats", nil)
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+	require.Equal(http.StatusOK, w.Code, w.Body.String())
+	var resp struct {
+		VectorStatus       string `json:"vector_status"`
+		VectorTextStatus   string `json:"vector_text_status"`
+		VectorVisualStatus string `json:"vector_visual_status"`
+	}
+	require.NoError(json.NewDecoder(w.Body).Decode(&resp))
+	assert.Equal("ready", resp.VectorStatus)
+	assert.Equal("disabled", resp.VectorTextStatus,
+		"a multimodal-only daemon must not advertise text-vector capability")
+	assert.Equal("ready", resp.VectorVisualStatus,
+		"the visual lane reports its own readiness for MCP capability probes")
+}
+
+func TestHandleAggregatesEchoesNormalizedSourceIDs(t *testing.T) {
+	t.Parallel()
+	srv := newTestServerWithEngine(t, &querytest.MockEngine{})
+	w := doGet(t.Context(), srv, "/api/v1/aggregates?view_type=senders&source_id=99&source_ids=8,7&source_ids=8")
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var response map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&response))
+	assert.Equal(t, []any{float64(7), float64(8)}, response["applied_source_ids"])
+}
+
+func TestHandleFilteredMessagesUsesSourceIDsAndEchoesThem(t *testing.T) {
+	t.Parallel()
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	var captured query.MessageFilter
+	engine := &querytest.MockEngine{
+		ListMessagesFunc: func(_ context.Context, filter query.MessageFilter) ([]query.MessageSummary, error) {
+			captured = filter
+			return []query.MessageSummary{}, nil
+		},
+	}
+	srv := newTestServerWithEngine(t, engine)
+	w := doGet(t.Context(), srv, "/api/v1/messages/filter?source_id=99&source_ids=8,7&source_ids=8")
+
+	requirements.Equal(http.StatusOK, w.Code, w.Body.String())
+	assertions.Equal([]int64{7, 8}, captured.SourceIDs)
+	requirements.NotNil(captured.SourceID)
+	assertions.Equal(int64(99), *captured.SourceID)
+	var response map[string]any
+	requirements.NoError(json.NewDecoder(w.Body).Decode(&response))
+	assertions.Equal([]any{float64(7), float64(8)}, response["applied_source_ids"])
+}
+
+func TestHandleDeepSearchRejectsSourceIDs(t *testing.T) {
+	t.Parallel()
+	called := false
+	engine := &querytest.MockEngine{
+		SearchFunc: func(_ context.Context, _ *search.Query, _, _ int) ([]query.MessageSummary, error) {
+			called = true
+			return nil, nil
+		},
+	}
+	srv := newTestServerWithEngine(t, engine)
+	w := doGet(t.Context(), srv, "/api/v1/search/deep?q=needle&source_ids=7,8")
+
+	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.False(t, called)
+}
+
+func TestHandleGmailIDsEchoesSourceIDs(t *testing.T) {
+	t.Parallel()
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	var captured query.MessageFilter
+	engine := &querytest.MockEngine{
+		GetDeletionTargetsByFilterFunc: func(_ context.Context, filter query.MessageFilter) ([]query.DeletionTarget, error) {
+			captured = filter
+			return []query.DeletionTarget{}, nil
+		},
+	}
+	srv := newTestServerWithEngine(t, engine)
+	w := doGet(t.Context(), srv, "/api/v1/messages/gmail-ids?source_ids=8,7")
+
+	requirements.Equal(http.StatusOK, w.Code, w.Body.String())
+	assertions.Equal([]int64{7, 8}, captured.SourceIDs)
+	var response map[string]any
+	requirements.NoError(json.NewDecoder(w.Body).Decode(&response))
+	assertions.Equal([]any{float64(7), float64(8)}, response["applied_source_ids"])
+}
+
+func TestDaemonTextSearchScopesBeforePagination(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	db := dbtest.NewTestDB(t, "../store/schema.sql")
+	_, err := db.DB.ExecContext(t.Context(), `
+		INSERT INTO sources (id, source_type, identifier) VALUES
+			(1, 'imessage', 'first@example.com'), (2, 'imessage', 'second@example.com');
+		INSERT INTO conversations (id, source_id, source_conversation_id, conversation_type) VALUES
+			(1, 1, 'chat-1', 'direct_chat'), (2, 2, 'chat-2', 'direct_chat');
+		INSERT INTO messages (id, conversation_id, source_id, source_message_id, message_type, sent_at, subject) VALUES
+			(1, 1, 1, 'message-1', 'imessage', '2026-01-01 10:00:00', 'hello first'),
+			(2, 2, 2, 'message-2', 'imessage', '2026-01-01 11:00:00', 'hello second');
+		CREATE VIRTUAL TABLE messages_fts USING fts5(subject, body);
+		INSERT INTO messages_fts (rowid, subject, body) VALUES
+			(1, 'hello first', ''), (2, 'hello second', '');
+	`)
+	require.NoError(err)
+
+	srv := newTestServerWithEngine(t, query.NewSQLiteEngine(db.DB))
+	daemon := httptest.NewServer(srv.Router())
+	t.Cleanup(daemon.Close)
+	engine, err := daemonclient.NewEngine(daemonclient.Config{
+		URL: daemon.URL, AllowInsecure: true, HTTPClient: daemon.Client(),
+	})
+	require.NoError(err)
+	t.Cleanup(func() { assert.NoError(t, engine.Close()) })
+
+	messages, err := engine.TextSearch(t.Context(), "hello", new(int64(1)), 1, 0)
+	require.NoError(err)
+	require.Len(messages, 1)
+	assert.Equal(t, int64(1), messages[0].ID)
+
+	messages, err = engine.TextSearch(t.Context(), "hello", nil, 1, 0)
+	require.NoError(err)
+	require.Len(messages, 1)
+	assert.Equal(t, int64(2), messages[0].ID)
+}
+
+func TestHandleSourceStatusDisablesSyncForQueuedJobs(t *testing.T) {
+	for _, sourceType := range []string{"gmail", "granola"} {
+		t.Run(sourceType, func(t *testing.T) {
+			assert := assert.New(t)
+			require := require.New(t)
+			st := testutil.NewTestStore(t)
+			sched := newMockScheduler()
+			identifier := "queued@example.com"
+			queuedAt := time.Date(2026, 10, 1, 15, 4, 0, 0, time.UTC)
+			_, err := st.GetOrCreateSource(sourceType, identifier)
+			require.NoError(err)
+			if sourceType == "gmail" {
+				sched.scheduled[identifier] = true
+				sched.statuses = []AccountStatus{{Email: identifier, Queued: true, QueuedAt: queuedAt}}
+			} else {
+				sched.jobStatuses = []JobStatus{{Name: "granola:" + identifier, Queued: true, QueuedAt: queuedAt}}
+			}
+			srv := NewServer(&config.Config{}, st, sched, testLogger())
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status", nil))
+			require.Equal(http.StatusOK, w.Code)
+			var response SourceStatusResponse
+			require.NoError(json.Unmarshal(w.Body.Bytes(), &response))
+			require.Len(response.Sources, 1)
+			assert.True(response.Sources[0].SchedulerQueued)
+			require.NotNil(response.Sources[0].SchedulerQueuedAt)
+			assert.Equal("2026-10-01T15:04:00Z", *response.Sources[0].SchedulerQueuedAt)
+			assert.False(response.Sources[0].CanSync)
+			assert.Equal("sync_already_running", response.Sources[0].SyncUnavailableReason)
+		})
+	}
+}
+
+// TestOperationGateStillGatesAccountSyncTrigger pins that only generic-source
+// triggers bypass the gate: an account sync trigger keeps its gate behaviour.
+func TestOperationGateStillGatesAccountSyncTrigger(t *testing.T) { //nolint:paralleltest // swaps the package-level operationGateWaitLimit
+	require := require.New(t)
+	gate := NewSerialOperationGate()
+	sched := newMockScheduler()
+	sched.scheduled["test@gmail.com"] = true
+	srv := NewServerWithOptions(ServerOptions{
+		Config:        &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+		Scheduler:     sched,
+		Logger:        testLogger(),
+		OperationGate: gate,
+	})
+	holderDone, ok := gate.BeginLabeledWorkContext(t.Context(), "holder")
+	require.True(ok)
+	defer holderDone()
+	orig := operationGateWaitLimit
+	operationGateWaitLimit = time.Millisecond
+	t.Cleanup(func() { operationGateWaitLimit = orig })
+
+	resp := servePOSTTestRequest(t.Context(), srv, "/api/v1/sync/test@gmail.com")
+
+	require.Equal(http.StatusServiceUnavailable, resp.Code, resp.Body.String())
+}
+
+func TestHandleSourceStatusPaused(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	st := testutil.NewTestStore(t)
+	src, err := st.GetOrCreateSource("omi", "synthetic-paused")
+	require.NoError(err)
+	complete, err := st.StartSync(src.ID, "omi")
+	require.NoError(err)
+	require.NoError(st.CompleteSync(complete, "synthetic-watermark"))
+	paused, err := st.StartSync(src.ID, "omi")
+	require.NoError(err)
+	require.NoError(st.PauseSyncWithCheckpoint(t.Context(), paused, &store.Checkpoint{PageToken: "synthetic-checkpoint", MessagesProcessed: 3, MessagesAdded: 2}))
+	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, newMockScheduler(), testLogger())
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status?source_type=omi", nil))
+	require.Equal(http.StatusOK, w.Code)
+	var response SourceStatusResponse
+	require.NoError(json.NewDecoder(w.Body).Decode(&response))
+	require.Len(response.Sources, 1)
+	got := response.Sources[0]
+	assert.Nil(got.ActiveSync)
+	require.NotNil(got.LatestSync)
+	assert.Equal(store.SyncStatusPaused, got.LatestSync.Status)
+	assert.Empty(got.LatestSync.ErrorMessage)
+	assert.Zero(got.LatestSync.ErrorsCount)
+	require.NotNil(got.LastSuccessfulSync)
+	assert.Equal(complete, got.LastSuccessfulSync.ID)
+	operationServer := newOperationTestServer(st, newOperationArchiveRealStore(st, operationTestArchiveUID))
+	history := doGet(t.Context(), operationServer, "/api/v1/operations/runs?state=paused&limit=25")
+	require.Equalf(http.StatusOK, history.Code, "%s", history.Body.String())
+	var runs OperationRunsResponse
+	require.NoError(json.Unmarshal(history.Body.Bytes(), &runs))
+	require.Len(runs.Runs, 1)
+	assert.Equal("paused", string(runs.Runs[0].State))
+}
+
+func TestCLISearchIncludeSnippetBoolean(t *testing.T) {
+	st := testutil.NewTestStore(t)
+	_, id, err := testutil.CreateIndexedSourceMessage(t.Context(), st, "archive@example.org", "message-1", "Plan", "needle context")
+	require.NoError(t, err)
+	require.NoError(t, st.UpsertAttachment(t.Context(), id, "plan.pdf", "application/pdf", "synthetic", "", 10))
+	srv := NewServerWithOptions(ServerOptions{Config: &config.Config{}, Store: st, Engine: query.NewEngine(st.DB(), st.IsPostgreSQL()), Logger: testLogger()})
+	// Cleanup runs after t.Context() is canceled.
+	t.Cleanup(func() { require.NoError(t, srv.Shutdown(context.WithoutCancel(t.Context()))) })
+	for _, tc := range []struct {
+		value  string
+		status int
+		names  bool
+	}{
+		{"true", http.StatusOK, true}, {"1", http.StatusOK, true},
+		{"false", http.StatusOK, false}, {"0", http.StatusOK, false},
+		{"invalid", http.StatusBadRequest, false}, {"", http.StatusBadRequest, false},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+			w := doGet(t.Context(), srv, "/api/v1/cli/search?q=needle&include_snippet="+tc.value)
+			require.Equal(tc.status, w.Code, w.Body.String())
+			if tc.status != http.StatusOK {
+				return
+			}
+			var response struct {
+				Results []struct {
+					AttachmentNames []string `json:"attachment_names"`
+				} `json:"results"`
+			}
+			require.NoError(json.Unmarshal(w.Body.Bytes(), &response))
+			require.Len(response.Results, 1)
+			if tc.names {
+				assert.Equal([]string{"plan.pdf"}, response.Results[0].AttachmentNames)
+			} else {
+				assert.Empty(response.Results[0].AttachmentNames)
+			}
+		})
+	}
+}
+
+func TestCLISearchHybridHintAvailability(t *testing.T) {
+	for _, tc := range []struct {
+		name, q, scope string
+		active, want   bool
+		offset         int
+		stale, scoped  bool
+	}{
+		{name: "usable generation", q: "intent", active: true, want: true},
+		{name: "account filter", q: "intent account:archive@example.org", active: true},
+		{name: "received filter", q: "intent received:archive@example.org", active: true},
+		{name: "no generation", q: "intent"},
+		{name: "filters only", q: "from:sender@example.com", active: true},
+		{name: "deleted scope", q: "intent", scope: "deleted", active: true},
+		{name: "later page", q: "intent", active: true, offset: 50},
+		{name: "stale generation", q: "intent", active: true, stale: true},
+		{name: "scoped index without matching type", q: "intent", active: true, scoped: true},
+		{name: "scoped index with matching type", q: "intent message_type:sms", active: true, scoped: true, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &fakeVectorBackend{}
+			vectorCfg := vector.Config{}
+			if tc.scoped {
+				vectorCfg.Embed.Scope.MessageTypes = []string{"sms"}
+			}
+			if tc.active {
+				fingerprint := vectorCfg.GenerationFingerprint()
+				if tc.stale {
+					fingerprint = "synthetic-stale-generation"
+				}
+				backend.active = &vector.Generation{ID: 1, State: vector.GenerationActive, Fingerprint: fingerprint}
+			}
+			engine := hybrid.NewEngine(backend, nil, stubEmbedder{}, hybrid.Config{})
+			srv := NewServerWithOptions(ServerOptions{Config: &config.Config{}, Store: &mockStore{}, Engine: &querytest.MockEngine{SearchFunc: func(context.Context, *search.Query, int, int) ([]query.MessageSummary, error) { return nil, nil }}, HybridEngine: engine, Backend: backend, VectorCfg: vectorCfg, Logger: testLogger()})
+			// Cleanup runs after t.Context() is canceled.
+			t.Cleanup(func() { require.NoError(t, srv.Shutdown(context.WithoutCancel(t.Context()))) })
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/search?q="+url.QueryEscape(tc.q)+"&deletion_scope="+tc.scope+"&offset="+strconv.Itoa(tc.offset), nil))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var out struct {
+				HybridAvailable bool `json:"hybrid_available"`
+			}
+			require.NoError(t, json.NewDecoder(w.Body).Decode(&out))
+			assert.Equal(t, tc.want, out.HybridAvailable)
+		})
+	}
+}
+
+func TestHybridSearchAttachmentMetadataJSON(t *testing.T) {
+	zero, three := 0, 3
+	for _, tc := range []struct {
+		name  string
+		count *int
+		names []string
+	}{
+		{name: "known empty", count: &zero, names: []string{}},
+		{name: "partial names", count: &three, names: []string{"plan.pdf", "budget.csv"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			writeJSON(w, http.StatusOK, hybridSearchItem{AttachmentCount: tc.count, AttachmentNames: tc.names})
+			var got map[string]any
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+			assert.InDelta(t, float64(*tc.count), got["attachment_count"], 0)
+			names := make([]any, len(tc.names))
+			for i, name := range tc.names {
+				names[i] = name
+			}
+			assert.Equal(t, names, got["attachment_names"])
+		})
+	}
+}
+
+func TestParseAggregateOptionsInvalidSearchValues(t *testing.T) {
+	t.Run("alpha | before:invalid", func(t *testing.T) {
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/aggregates?search_query="+url.QueryEscape("alpha | before:invalid"), nil)
+		_, err := parseAggregateOptions(request)
+		require.Error(t, err)
+	})
+	t.Run("alpha before:invalid", func(t *testing.T) {
+		text := "alpha before:invalid"
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/aggregates?search_query="+url.QueryEscape(text), nil)
+		opts, err := parseAggregateOptions(request)
+		require.NoError(t, err)
+		assert.Equal(t, text, opts.SearchQuery)
+	})
+}
+
+func TestHandleSearchPipeLiteralModes(t *testing.T) {
+	srv := newReviewSemanticServer(t)
+	response := doGet(t.Context(), srv, "/api/v1/search?q=alpha%20%7C%20gamma&mode=vector")
+	assert.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	called := false
+	srv = newTestServerWithEngine(t, &querytest.MockEngine{
+		SearchMessageBodiesFunc: func(_ context.Context, q *search.Query, _, _ int) ([]query.MessageSummary, error) {
+			called = true
+			assert.False(t, q.HasOR())
+			assert.Equal(t, []string{"alpha", "|", "gamma"}, q.TextTerms)
+			return nil, nil
+		},
+	})
+	response = doGet(t.Context(), srv, "/api/v1/search/deep?q=alpha%20%7C%20gamma&scope=body")
+	assert.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	assert.True(t, called)
+}
+
+func TestSearchLiteralORWarning(t *testing.T) {
+	srv, _ := newTestServerWithMockStore(t)
+	for _, tc := range []struct {
+		query string
+		warn  bool
+	}{
+		{"from:@a.example OR from:@b.example", true},
+		{`"OR"`, false},
+		{"or", false},
+		{"WORD", false},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q="+url.QueryEscape(tc.query), nil))
+			require.Equal(t, http.StatusOK, w.Code)
+			var result SearchResult
+			require.NoError(t, json.NewDecoder(w.Body).Decode(&result))
+			assert.Equal(t, tc.warn, len(result.Warnings) > 0)
+		})
+	}
+}
+
+func (*fakeVectorBackend) EmbeddingCheckpoints() vector.EmbeddingCheckpoints {
+	return vector.EmbeddingCheckpoints{}
+}
+
+func TestAppleSourceSchedulingAndTrigger(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		identifiers  []string
+		merged       bool
+		trigger      string
+		wantCode     int
+		wantSelected string
+	}{
+		{name: "first import", trigger: "local", wantCode: http.StatusAccepted},
+		{name: "local source", identifiers: []string{"local"}, trigger: "local", wantCode: http.StatusAccepted, wantSelected: "local"},
+		{name: "selected source accepts trigger", identifiers: []string{"older", "selected", "local"}, trigger: "selected", wantCode: http.StatusAccepted, wantSelected: "selected"},
+		{name: "unselected", identifiers: []string{"local", "selected"}, trigger: "local", wantCode: http.StatusBadRequest, wantSelected: "selected"},
+		{name: "merged newest", identifiers: []string{"local", "selected", "retired"}, merged: true, trigger: "retired", wantCode: http.StatusBadRequest, wantSelected: "selected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+			st := testutil.NewTestStore(t)
+			var sources []*store.Source
+			for _, id := range tc.identifiers {
+				src, err := st.GetOrCreateSource("apple_messages", id)
+				require.NoError(err)
+				sources = append(sources, src)
+			}
+			if tc.merged {
+				_, err := st.MergeSourcesContext(t.Context(), store.MergeSourcesRequest{FromSourceID: sources[2].ID, IntoSourceID: sources[1].ID})
+				require.NoError(err)
+			}
+			sources, err := st.ListSourcesContext(t.Context(), "apple_messages")
+			require.NoError(err)
+			sched := newMockScheduler()
+			sched.scheduledJobs = map[string]bool{"apple-messages": true}
+			sched.jobStatuses = []JobStatus{{Name: "apple-messages", Schedule: "0 */6 * * *", NextRun: time.Date(2026, 7, 20, 0, 0, 0, 0, time.UTC)}}
+			srv := NewServer(config.NewDefaultConfig(), st, sched, testLogger())
+			w := httptest.NewRecorder()
+			srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status", nil))
+			require.Equal(http.StatusOK, w.Code, w.Body.String())
+			var resp SourceStatusResponse
+			require.NoError(json.NewDecoder(w.Body).Decode(&resp))
+			require.Len(resp.Sources, len(sources))
+			var wantIDs, gotIDs []int64
+			for _, src := range sources {
+				wantIDs = append(wantIDs, src.ID)
+			}
+			for _, status := range resp.Sources {
+				gotIDs = append(gotIDs, status.ID)
+				assert.Equal(status.Identifier == tc.wantSelected, status.CanSync, status.Identifier)
+				if status.Identifier != tc.wantSelected {
+					assert.Equal("source_not_schedulable", status.SyncUnavailableReason)
+				}
+				if tc.name == "local source" {
+					assert.Equal(sources[0].ID, status.ID)
+					assert.True(status.Scheduled)
+					assert.Equal("0 */6 * * *", status.Schedule)
+					require.NotNil(status.NextSyncAt)
+					assert.Equal("2026-07-20T00:00:00Z", *status.NextSyncAt)
+					assert.Empty(status.SyncUnavailableReason)
+				}
+			}
+			assert.ElementsMatch(wantIDs, gotIDs)
+
+			response := servePOSTTestRequest(t.Context(), srv, "/api/v1/sync/"+tc.trigger+"?source_type=apple_messages")
+			assert.Equal(tc.wantCode, response.Code, response.Body.String())
+			if tc.wantCode == http.StatusAccepted {
+				assert.Equal([]string{"apple-messages"}, sched.startedJobs)
+			} else {
+				assert.Empty(sched.startedJobs)
+			}
+		})
+	}
+}
+
+func TestAppleSourceStatusReusesLoadedSources(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := newAgentReadGateStore(testutil.NewTestStore(t))
+	for _, identifier := range []string{"local", "selected"} {
+		_, err := st.Store.GetOrCreateSource("apple_messages", identifier)
+		require.NoError(err)
+	}
+	_, err := st.Store.GetOrCreateSource("whatsapp", "+15550000000")
+	require.NoError(err)
+	sched := newMockScheduler()
+	sched.scheduledJobs = map[string]bool{"apple-messages": true}
+	sched.jobStatuses = []JobStatus{{Name: "apple-messages", Schedule: "*/10 * * * *"}}
+	srv := NewServer(config.NewDefaultConfig(), st, sched, testLogger())
+	for _, query := range []string{"", "?source_type=apple_messages"} {
+		st.sourceLists.Store(0)
+		w := httptest.NewRecorder()
+		srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status"+query, nil))
+		require.Equal(http.StatusOK, w.Code)
+		assert.Equal(int32(1), st.sourceLists.Load())
+	}
+}
+
+func TestCLIAccountsIncludeIMAPAuthMethod(t *testing.T) {
+	st := testutil.NewTestStore(t)
+	for _, tc := range []struct{ kind, identifier, syncConfig string }{
+		{"imap", "imaps://user@example.com@outlook.office365.com:993", `{"host":"outlook.office365.com","username":"user@example.com","auth_method":"xoauth2"}`},
+		{"imap", "imaps://other@example.com@outlook.office365.com:993", `{"host":"outlook.office365.com","username":"other@example.com"}`},
+		{"gmail", "gmail@example.com", ""},
+	} {
+		src, err := st.GetOrCreateSource(tc.kind, tc.identifier)
+		require.NoError(t, err)
+		if tc.syncConfig != "" {
+			require.NoError(t, st.UpdateSourceSyncConfig(t.Context(), src.ID, tc.syncConfig))
+		}
+	}
+	srv := NewServerWithOptions(ServerOptions{Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}}, Store: st, Logger: testLogger()})
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/accounts", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	var resp struct {
+		Accounts []struct {
+			Identifier string  `json:"identifier"`
+			AuthMethod *string `json:"auth_method"`
+		} `json:"accounts"`
+	}
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	methods := map[string]*string{}
+	for _, account := range resp.Accounts {
+		methods[account.Identifier] = account.AuthMethod
+	}
+	require.Len(t, methods, 3)
+	require.NotNil(t, methods["imaps://user@example.com@outlook.office365.com:993"])
+	assert.Equal(t, "xoauth2", *methods["imaps://user@example.com@outlook.office365.com:993"])
+	require.NotNil(t, methods["imaps://other@example.com@outlook.office365.com:993"])
+	assert.Equal(t, "password", *methods["imaps://other@example.com@outlook.office365.com:993"])
+	assert.Nil(t, methods["gmail@example.com"])
+}
+
+func TestCLICollectionMembers(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	source, err := st.GetOrCreateSource("imap", "members@example.test")
+	require.NoError(err)
+	_, err = st.CreateCollection("work", "", []int64{source.ID})
+	require.NoError(err)
+	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, nil, testLogger())
+	for _, tc := range []struct {
+		query  string
+		status int
+		name   string
+		ids    []int64
+	}{
+		{"?name=work", http.StatusOK, "work", []int64{source.ID}},
+		{"?name=missing", http.StatusNotFound, "", nil},
+		{"", http.StatusBadRequest, "", nil},
+	} {
+		rec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/cli/collection/members"+tc.query, nil))
+		assert.Equal(tc.status, rec.Code)
+		if tc.status == http.StatusOK {
+			var got cliCollectionMembersResponse
+			require.NoError(json.NewDecoder(rec.Body).Decode(&got))
+			assert.Equal(tc.name, got.Name)
+			assert.Equal(tc.ids, got.SourceIDs)
+		}
+	}
+}
+
+func TestSemanticEmptyCollectionReadinessAndFilter(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	source, err := st.GetOrCreateSource("imap", "empty@example.test")
+	require.NoError(err)
+	_, err = st.CreateCollection("empty", "", []int64{source.ID})
+	require.NoError(err)
+	require.NoError(st.RemoveSourcesFromCollection("empty", []int64{source.ID}))
+	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, nil, testLogger())
+	rec := httptest.NewRecorder()
+	srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=fixture&mode=hybrid&collection=empty", nil))
+	assert.Equal(http.StatusServiceUnavailable, rec.Code)
+	assert.Contains(rec.Body.String(), "vector_not_enabled")
+	backend := &fakeVectorBackend{active: &vector.Generation{ID: 1, Fingerprint: "ready", State: vector.GenerationActive}}
+	engine := hybrid.NewEngine(backend, nil, realEmbedder{dim: 4}, hybrid.Config{ExpectedFingerprint: "ready"})
+	srv = NewServerWithOptions(ServerOptions{Config: &config.Config{}, Store: st, HybridEngine: engine, Backend: backend, Logger: testLogger()})
+	rec = httptest.NewRecorder()
+	srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=fixture&mode=vector&collection=empty", nil))
+	assert.Equal(http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal([]int64{-1}, backend.searchFilter.ConversationIDs)
+}
+
+func TestHandleSourceStatusIncludesPersistedDiscordSkips(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, newMockScheduler(), testLogger())
+
+	source, err := st.GetOrCreateSource("discord_package", "synthetic-discord-package")
+	require.NoError(err)
+	unresolvedRunID, err := st.StartSync(source.ID, "import-discord-package")
+	require.NoError(err)
+
+	for _, item := range []store.SyncRunItem{
+		{
+			SyncRunID:       unresolvedRunID,
+			SourceMessageID: "",
+			Phase:           "Messages/c200000000000000001/messages.json",
+			Status:          store.SyncRunItemStatusSkipped,
+			ErrorKind:       "missing_id",
+			ErrorMessage:    "record 1",
+		},
+		{
+			SyncRunID:       unresolvedRunID,
+			SourceMessageID: "message-2",
+			Phase:           "Messages/c200000000000000001/messages.json",
+			Status:          store.SyncRunItemStatusSkipped,
+			ErrorKind:       "empty_record",
+			ErrorMessage:    "record 2",
+		},
+	} {
+		require.NoError(st.RecordSyncRunItem(item))
+	}
+	require.NoError(st.CompleteSync(unresolvedRunID, ""))
+	latestRunID, err := st.StartSync(source.ID, "import-discord-package")
+	require.NoError(err)
+	require.NoError(st.CompleteSync(latestRunID, ""))
+
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sources/status?source_type=discord_package", nil)
+	response := httptest.NewRecorder()
+	srv.Router().ServeHTTP(response, request)
+
+	assert.Equal(http.StatusOK, response.Code)
+	var status SourceStatusResponse
+	require.NoError(json.NewDecoder(response.Body).Decode(&status))
+	require.Len(status.Sources, 1)
+	got := status.Sources[0]
+	require.NotNil(got.LatestSync)
+	require.NotNil(got.LastSuccessfulSync)
+	assert.Equal(latestRunID, got.LatestSync.ID)
+	assert.Zero(got.LatestSync.SkippedCount)
+	assert.Equal(latestRunID, got.LastSuccessfulSync.ID)
+	require.NotNil(got.Unresolved)
+	assert.Equal(int64(2), got.Unresolved.Total)
+	require.Len(got.Unresolved.Groups, 1)
+	assert.Equal("discord_skipped_rows", got.Unresolved.Groups[0].Cause)
+	assert.Equal(int64(2), got.Unresolved.Groups[0].Count)
+	assert.Equal([]string{
+		"Messages/c200000000000000001/messages.json · record 1: missing id",
+		"Messages/c200000000000000001/messages.json · record 2: empty record",
+	}, got.Unresolved.Groups[0].Examples)
 }

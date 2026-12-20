@@ -11,13 +11,13 @@ import (
 const participantIdentifierRevisionKey = "participant_identifier_revision"
 
 // ParticipantIdentifierRevision returns the current participant-identifier
-// revision (0 if never bumped). It increments whenever SetParticipantIdentifier
-// actually changes an identifier mapping. Identifiers bake into the identity
-// directory datasets (relationship_people search values and display labels,
-// the participant_identifiers Parquet export) but not into per-row activity
-// facts, so drift on this revision alone is repairable by the derived-dataset
-// refresh — unlike AccountIdentityRevision drift, it never demands a full
-// rebuild, and coinciding new messages stay incremental.
+// revision (0 if never bumped). It increments whenever an identifier row is
+// created, repointed, or given new service/scope classification. Identifiers
+// bake into the identity directory datasets (relationship_people search values
+// and display labels, the participant_identifiers Parquet export) but not into
+// per-row activity facts, so drift on this revision alone is repairable by the
+// derived-dataset refresh — unlike AccountIdentityRevision drift, it never
+// demands a full rebuild, and coinciding new messages stay incremental.
 func (s *Store) ParticipantIdentifierRevision() (int64, error) {
 	var value string
 	err := s.db.QueryRow(
@@ -36,11 +36,16 @@ func (s *Store) ParticipantIdentifierRevision() (int64, error) {
 	return revision, nil
 }
 
+// ParticipantIdentifierRevisionContext is the request-aware form of
+// ParticipantIdentifierRevision.
+func (s *Store) ParticipantIdentifierRevisionContext(ctx context.Context) (int64, error) {
+	return readArchiveMetadataRevisionContext(ctx, s.db, participantIdentifierRevisionKey, "participant identifier")
+}
+
 // bumpParticipantIdentifierRevision increments the participant-identifier
 // revision inside tx, seeding the row with 0 first if it does not exist yet,
 // following bumpAccountIdentityRevision's approach.
-func (s *Store) bumpParticipantIdentifierRevision(tx *loggedTx) error {
-	ctx := context.Background()
+func (s *Store) bumpParticipantIdentifierRevision(ctx context.Context, tx *loggedTx) error {
 	if _, err := tx.ExecContext(ctx, s.dialect.InsertOrIgnore(
 		`INSERT OR IGNORE INTO archive_metadata (key, value) VALUES (?, '0')`),
 		participantIdentifierRevisionKey); err != nil {
@@ -53,4 +58,17 @@ func (s *Store) bumpParticipantIdentifierRevision(tx *loggedTx) error {
 		return fmt.Errorf("bump participant identifier revision: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) bumpParticipantIdentifierRevisionIfChanged(
+	ctx context.Context, tx *loggedTx, result sql.Result,
+) error {
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check participant identifier change: %w", err)
+	}
+	if changed == 0 {
+		return nil
+	}
+	return s.bumpParticipantIdentifierRevision(ctx, tx)
 }

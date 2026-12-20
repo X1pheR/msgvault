@@ -7,7 +7,10 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"go.kenn.io/msgvault/internal/query"
+	"go.kenn.io/msgvault/internal/search"
 	"go.kenn.io/msgvault/internal/textutil"
+	"go.kenn.io/msgvault/internal/update"
+	"go.kenn.io/msgvault/internal/vector/embed"
 )
 
 type tuiStyles struct {
@@ -27,6 +30,7 @@ type tuiStyles struct {
 	modal             lipgloss.Style
 	modalTitle        lipgloss.Style
 	flash             lipgloss.Style
+	relationshipHeat  [5]lipgloss.Style
 }
 
 func newStyles(hasDarkBackground bool) tuiStyles {
@@ -39,7 +43,7 @@ func newStyles(hasDarkBackground bool) tuiStyles {
 	bgAlt := adaptiveColor("#f0f0f0", "#181818")
 	bgCursor := adaptiveColor("#e0e0e0", "#282828")
 
-	return tuiStyles{
+	result := tuiStyles{
 		// Title bar style - bold with visible background.
 		titleBar: lipgloss.NewStyle().
 			Bold(true).
@@ -102,6 +106,10 @@ func newStyles(hasDarkBackground bool) tuiStyles {
 			Italic(true).
 			Foreground(adaptiveColor("#996600", "#ffcc00")), // Amber for visibility
 	}
+	for i, hex := range [...]string{"#3d3d3d", "#6b4b16", "#9a6818", "#d18a18", "#ffb000"} {
+		result.relationshipHeat[i] = lipgloss.NewStyle().Foreground(lipgloss.Color(hex))
+	}
+	return result
 }
 
 var (
@@ -126,6 +134,8 @@ func viewTypeAbbrev(vt query.ViewType) string {
 		return "Domain"
 	case query.ViewLabels:
 		return "Label"
+	case query.ViewLists:
+		return "List ID"
 	case query.ViewTime:
 		return "Time"
 	default:
@@ -148,6 +158,8 @@ func viewTypePrefix(vt query.ViewType) string {
 		return "D"
 	case query.ViewLabels:
 		return "L"
+	case query.ViewLists:
+		return "LI"
 	case query.ViewTime:
 		return "T"
 	default:
@@ -169,17 +181,7 @@ func (m Model) buildTitleBar() string {
 	}
 
 	// Account indicator
-	var accountStr string
-	if m.accountFilter == nil {
-		accountStr = "All Accounts"
-	} else {
-		for _, acc := range m.accounts {
-			if acc.ID == *m.accountFilter {
-				accountStr = acc.Identifier
-				break
-			}
-		}
-	}
+	accountStr := m.scopeTitle()
 
 	// Filter indicators
 	if m.filters.attachmentsOnly {
@@ -192,7 +194,9 @@ func (m Model) buildTitleBar() string {
 	// Update notification (right-aligned on title bar)
 	var updateNotice string
 	if m.updateAvailable != "" {
-		if m.updateIsDevBuild {
+		if upgrade := update.UpgradeCommand(m.distribution); upgrade != "" {
+			updateNotice = fmt.Sprintf("update: %s — %s", m.updateAvailable, upgrade)
+		} else if m.updateIsDevBuild {
 			updateNotice = fmt.Sprintf("latest: %s — msgvault update --force", m.updateAvailable)
 		} else {
 			updateNotice = fmt.Sprintf("update: %s — msgvault update", m.updateAvailable)
@@ -227,7 +231,7 @@ func (m Model) buildBreadcrumb() string {
 		return breadcrumb
 	case levelDrillDown:
 		// Show drill context: "S: foo@example.com (by To)"
-		drillKey := m.drillFilterKey()
+		drillKey := textutil.SanitizeTerminal(m.drillFilterKey())
 		breadcrumb := fmt.Sprintf("%s: %s (by %s)", viewTypePrefix(m.drillViewType), truncateRunes(drillKey, 30), viewTypeAbbrev(m.viewType))
 		if m.viewType == query.ViewTime {
 			breadcrumb += " " + m.timeGranularity.String()
@@ -241,19 +245,21 @@ func (m Model) buildBreadcrumb() string {
 			return "All Messages"
 		}
 		if m.hasDrillFilter() {
-			drillKey := m.drillFilterKey()
-			if m.filterKey != "" && m.filterKey != drillKey {
-				return fmt.Sprintf("%s: %s > %s: %s", viewTypePrefix(m.drillViewType), truncateRunes(drillKey, 20), viewTypePrefix(m.viewType), truncateRunes(m.filterKey, 20))
+			rawDrillKey := m.drillFilterKey()
+			drillKey := textutil.SanitizeTerminal(rawDrillKey)
+			if m.filterKey != "" && m.filterKey != rawDrillKey {
+				filterKey := textutil.SanitizeTerminal(m.filterKey)
+				return fmt.Sprintf("%s: %s > %s: %s", viewTypePrefix(m.drillViewType), truncateRunes(drillKey, 20), viewTypePrefix(m.viewType), truncateRunes(filterKey, 20))
 			}
 			return fmt.Sprintf("%s: %s", viewTypePrefix(m.drillViewType), truncateRunes(drillKey, 40))
 		}
-		return fmt.Sprintf("%s: %s", viewTypePrefix(m.viewType), truncateRunes(m.filterKey, 40))
+		return fmt.Sprintf("%s: %s", viewTypePrefix(m.viewType), truncateRunes(textutil.SanitizeTerminal(m.filterKey), 40))
 	case levelMessageDetail:
 		subject := m.pendingDetailSubject
 		if m.messageDetail != nil {
 			subject = m.messageDetail.Subject
 		}
-		return "Message: " + truncateRunes(subject, 50)
+		return "Message: " + truncateRunes(textutil.SanitizeTerminal(subject), 50)
 	case levelThreadView:
 		if m.threadTruncated {
 			return fmt.Sprintf("Thread (showing %d of %d+ messages)", len(m.threadMessages), len(m.threadMessages))
@@ -266,6 +272,9 @@ func (m Model) buildBreadcrumb() string {
 
 // buildStatsString builds the stats summary string for the header.
 func (m Model) buildStatsString() string {
+	if m.searchQuery != "" && m.searchMode == searchModeSemantic {
+		return ""
+	}
 	if m.contextStats != nil && (m.level == levelMessageList || m.level == levelDrillDown || m.searchQuery != "") {
 		// Show "+" suffix when search has more results than loaded
 		msgsSuffix := ""
@@ -311,11 +320,15 @@ func (m Model) headerView() string {
 func (m Model) aggregateTableView() string {
 	if len(m.rows) == 0 && !m.loading && !m.inlineSearchActive && m.searchQuery == "" && m.err == nil {
 		var sb strings.Builder
-		sb.WriteString(m.styles.tableHeader.Render(padRight("   "+viewTypeAbbrev(m.viewType), m.width)))
+		sb.WriteString(m.styles.tableHeader.Render(padRight(listIndicatorBlank+viewTypeAbbrev(m.viewType), m.width)))
 		sb.WriteString("\n")
 		sb.WriteString(m.styles.separator.Render(strings.Repeat("\u2500", m.width)))
 		sb.WriteString("\n")
-		sb.WriteString(m.styles.normalRow.Render(padRight("   No data", m.width)))
+		emptyText := "   No data"
+		if m.accountsLoaded && len(m.accounts) == 0 {
+			emptyText = "   No mail yet. Run `msgvault setup` to see how to add a source."
+		}
+		sb.WriteString(m.styles.normalRow.Render(padRight(emptyText, m.width)))
 		sb.WriteString("\n")
 		// 1 "No data" + (pageSize-2) blanks = pageSize-1 data rows,
 		// then +1 info line = pageSize body rows total.
@@ -398,12 +411,12 @@ func (m Model) aggregateTableView() string {
 		} else if isChecked {
 			selIndicator = m.styles.selectedIndicator.Render(" ✓ ")
 		} else {
-			selIndicator = "   "
+			selIndicator = listIndicatorBlank
 		}
 
 		// Pad key to fixed width first, then highlight — so ANSI codes
 		// don't affect column alignment.
-		key := truncateRunes(row.Key, keyWidth)
+		key := truncateRunes(textutil.SanitizeTerminal(row.Key), keyWidth)
 		key = fmt.Sprintf("%-*s", keyWidth, key)
 		key = highlightTerms(key, m.searchQuery)
 
@@ -449,15 +462,22 @@ func (m Model) aggregateTableView() string {
 
 	// Info line - show inline search bar when active, search filter when searching, otherwise blank
 	var infoContent string
-	isLoading := m.loading || m.inlineSearchLoading || m.searchLoadingMore
 	if m.inlineSearchActive {
 		infoContent = "/" + m.searchInput.View()
+		if m.inlineSearchError != "" {
+			infoContent += "  " + m.inlineSearchError
+		}
 	} else if m.searchQuery != "" {
 		infoContent = fmt.Sprintf(" Search: %q", m.searchQuery)
 	} else if m.loading && m.analyticsNotice != "" {
 		infoContent = " " + m.analyticsNotice
 	}
-	sb.WriteString(m.renderInfoLine(infoContent, isLoading))
+	if !m.inlineSearchActive && m.searchMode != searchModeSemantic {
+		if warnings := search.LiteralORWarnings(m.searchQuery); len(warnings) > 0 {
+			infoContent = " " + warnings[0]
+		}
+	}
+	sb.WriteString(m.renderInfoLine(infoContent, m.isLoading()))
 
 	// Overlay modal if active
 	if m.modal != modalNone {
@@ -486,6 +506,9 @@ func (m Model) messageListView() string {
 
 	// Header row with sort indicators
 	msgSortIndicator := func(field query.MessageSortField) string {
+		if m.hasActiveSemanticSearch() {
+			return ""
+		}
 		if m.msgSortField == field {
 			if m.msgSortDirection == query.SortDesc {
 				return "↓"
@@ -546,7 +569,7 @@ func (m Model) messageListView() string {
 		} else if isChecked {
 			selIndicator = m.styles.selectedIndicator.Render(" ✓ ")
 		} else {
-			selIndicator = "   "
+			selIndicator = listIndicatorBlank
 		}
 
 		// Format date
@@ -630,13 +653,21 @@ func (m Model) messageListView() string {
 
 	// Info line - show inline search bar when active, search info when searching, otherwise blank
 	var infoContent string
-	isLoading := m.loading || m.inlineSearchLoading || m.searchLoadingMore
 	if m.inlineSearchActive {
 		modeTag := "[Fast]"
-		if m.searchMode == searchModeDeep {
+		switch m.searchMode {
+		case searchModeFast:
+		case searchModeDeep:
 			modeTag = "[Deep]"
+		case searchModeSemantic:
+			modeTag = "[Semantic: active messages only]"
 		}
 		infoContent = modeTag + "/" + m.searchInput.View()
+		if m.inlineSearchError != "" {
+			infoContent += "  " + m.inlineSearchError
+		}
+	} else if m.deletionLoading {
+		infoContent = " Resolving all deletion matches…"
 	} else if m.searchQuery != "" {
 		infoContent = fmt.Sprintf(" Search: %q", m.searchQuery)
 		if m.searchTotalCount > 0 {
@@ -646,11 +677,23 @@ func (m Model) messageListView() string {
 		} else if m.searchTotalCount == -1 {
 			infoContent += fmt.Sprintf(" (%d+ results, PgDn for more)", len(m.messages))
 		}
-		if m.searchMode == searchModeDeep {
+		switch m.searchMode {
+		case searchModeFast:
+		case searchModeDeep:
 			infoContent += " [Deep]"
+		case searchModeSemantic:
+			infoContent += " [Semantic: active messages only]"
 		}
 	}
-	sb.WriteString(m.renderInfoLine(infoContent, isLoading))
+	if !m.inlineSearchActive && m.searchMode != searchModeSemantic {
+		if warnings := search.LiteralORWarnings(m.searchQuery); len(warnings) > 0 {
+			infoContent = " " + warnings[0]
+			if m.searchTotalCount >= 0 {
+				infoContent += fmt.Sprintf(" (%d results)", m.searchTotalCount)
+			}
+		}
+	}
+	sb.WriteString(m.renderInfoLine(infoContent, m.isLoading()))
 
 	// Overlay modal if active
 	if m.modal != modalNone {
@@ -658,6 +701,10 @@ func (m Model) messageListView() string {
 	}
 
 	return sb.String()
+}
+
+func (m Model) isLoading() bool {
+	return m.loading || m.inlineSearchLoading || m.searchLoadingMore || m.deletionLoading
 }
 
 // buildDetailLines constructs the lines for message detail view.
@@ -677,6 +724,9 @@ func (m Model) buildDetailLines() []string {
 		"Date: "+msg.SentAt.Format("Mon, 02 Jan 2006 15:04:05 MST"),
 	)
 
+	if msg.RelatedMessageID != nil {
+		lines = append(lines, fmt.Sprintf("Related message: %d", *msg.RelatedMessageID))
+	}
 	// From
 	if len(msg.From) > 0 {
 		from := formatAddresses(msg.From)
@@ -703,7 +753,7 @@ func (m Model) buildDetailLines() []string {
 
 	// Labels
 	if len(msg.Labels) > 0 {
-		lines = append(lines, "Labels: "+strings.Join(msg.Labels, ", "))
+		lines = append(lines, "Labels: "+textutil.SanitizeTerminal(strings.Join(msg.Labels, ", ")))
 	}
 
 	// Attachments
@@ -713,7 +763,8 @@ func (m Model) buildDetailLines() []string {
 			fmt.Sprintf("Attachments (%d):", len(msg.Attachments)),
 		)
 		for _, att := range msg.Attachments {
-			lines = append(lines, fmt.Sprintf("  📎 %s (%s)", att.Filename, formatBytes(att.Size)))
+			filename := textutil.SanitizeTerminal(att.Filename)
+			lines = append(lines, fmt.Sprintf("  📎 %s (%s)", filename, formatBytes(att.Size)))
 		}
 	}
 
@@ -725,13 +776,11 @@ func (m Model) buildDetailLines() []string {
 	lines = append(lines, "", strings.Repeat("─", sepWidth), "")
 
 	// Body - wrap lines to fit width
-	body := msg.BodyText
+	body := embed.BodyTextForEmbedding(msg.BodyText, msg.BodyHTML)
 	if body == "" {
 		body = "(No text content)"
 	}
-	// Strip carriage returns (CRLF -> LF) to prevent display issues
-	body = strings.ReplaceAll(body, "\r\n", "\n")
-	body = strings.ReplaceAll(body, "\r", "")
+	body = textutil.SanitizeTerminalMultiline(body)
 	bodyLines := wrapText(body, m.width-2)
 	lines = append(lines, bodyLines...)
 
@@ -904,9 +953,9 @@ func (m Model) threadView() string {
 		if isCursor {
 			selIndicator = m.styles.cursorRow.Render("▶  ")
 		} else if i%2 == 0 {
-			selIndicator = m.styles.normalRow.Render("   ")
+			selIndicator = m.styles.normalRow.Render(listIndicatorBlank)
 		} else {
-			selIndicator = m.styles.altRow.Render("   ")
+			selIndicator = m.styles.altRow.Render(listIndicatorBlank)
 		}
 
 		// Format date
@@ -993,14 +1042,14 @@ func (m Model) footerView() string {
 		keys = []string{
 			"↑/k",
 			"↓/j",
-			"Enter",
+			helpLabelEnter,
 			"g group",
 			"s sort",
 			"A acct",
 			"a msgs",
 			"d del",
 		}
-		keys = append(keys, "? help")
+		keys = append(keys, helpLabelHelp)
 		if len(m.rows) > 0 {
 			// Use TotalUnique from aggregate rows for true total count
 			totalUnique := m.rows[0].TotalUnique
@@ -1016,15 +1065,15 @@ func (m Model) footerView() string {
 		keys = []string{
 			"↑/k",
 			"↓/j",
-			"Enter",
-			"Esc",
+			helpLabelEnter,
+			helpLabelEsc,
 			"g group",
 			"s sort",
 			"A acct",
 			"a msgs",
 			"d del",
 		}
-		keys = append(keys, "? help")
+		keys = append(keys, helpLabelHelp)
 		if len(m.rows) > 0 {
 			// Use TotalUnique from aggregate rows for true total count
 			totalUnique := m.rows[0].TotalUnique
@@ -1040,13 +1089,15 @@ func (m Model) footerView() string {
 		keys = []string{
 			"↑/k",
 			"↓/j",
-			"Enter",
-			"Esc",
+			helpLabelEnter,
+			helpLabelEsc,
 			"Space",
-			"s sort",
 			"d del",
 		}
-		keys = append(keys, "/ search", "? help")
+		if !m.hasActiveSemanticSearch() {
+			keys = append(keys, "s sort")
+		}
+		keys = append(keys, "/ search", helpLabelHelp)
 		if len(m.messages) > 0 {
 			// Show position / total - use contextStats for actual total when drilled down,
 			// or global stats for All Messages view
@@ -1071,14 +1122,19 @@ func (m Model) footerView() string {
 			"↑/↓ scroll",
 			"/ find",
 		}
+		if m.savingMessage {
+			keys = append(keys, "saving .eml")
+		} else {
+			keys = append(keys, "s save .eml")
+		}
 		if m.detailSearchQuery != "" {
 			keys = append(keys, "n/N next/prev")
 		}
 		// Show export option if message has attachments
 		if m.messageDetail != nil && len(m.messageDetail.Attachments) > 0 {
-			keys = append(keys, "e export")
+			keys = append(keys, "e attachments")
 		}
-		keys = append(keys, "Esc back", "q quit")
+		keys = append(keys, helpLabelBack, "q quit")
 		// Show message position (N/M) in the list - reuse total from parent view
 		if len(m.messages) > 0 {
 			total := int64(len(m.messages))
@@ -1096,7 +1152,7 @@ func (m Model) footerView() string {
 		keys = []string{
 			"↑/↓ navigate",
 			"Enter view",
-			"Esc back",
+			helpLabelBack,
 			"q quit",
 		}
 		if len(m.threadMessages) > 0 {
@@ -1171,6 +1227,7 @@ var rawHelpLines = []string{
 	"",
 	"Navigation",
 	"  ↑/k, ↓/j    Move cursor up/down",
+	"  Ctrl+p/n    Move cursor up/down",
 	"  ←/h, →/l    Prev/next message (in detail view)",
 	"  PgUp/PgDn   Page up/down",
 	"  Home/End    Go to first/last",
@@ -1179,6 +1236,7 @@ var rawHelpLines = []string{
 	"",
 	"Views & Sorting",
 	"  g/Tab       Cycle view types",
+	"  l           Jump to Lists view",
 	"  t           Jump to Time view (cycle granularity when in Time)",
 	"  s           Cycle sort field",
 	"  v/r         Reverse sort order",
@@ -1187,15 +1245,18 @@ var rawHelpLines = []string{
 	"  Space       Toggle selection",
 	"  S           Select all visible",
 	"  x           Clear selection",
-	"  d/D         Stage for deletion",
+	"  d           Stage selected/current for deletion",
+	"  D           Stage all current row/filter matches",
 	"  a           View all messages",
 	"",
 	"Other",
-	"  /           Search",
+	"  /           Search (Tab cycles modes in message lists)",
 	"  A           Select account",
 	"  f           Filter (attachments, deleted)",
-	"  e           Export attachments (in message view)",
-	"  m           Cycle Email/Texts/Meetings",
+	"  e           Browse attachments (in message view)",
+	"  s           Save email to current directory (in message view)",
+	"  m           Cycle Email/Texts/Meetings/People",
+	"  ,           Open Settings",
 	"  q           Quit",
 	"",
 	"[↑/↓] Scroll  [Any other key] Close",
@@ -1206,6 +1267,7 @@ var meetingHelpLines = []string{
 	"",
 	"Navigation",
 	"  ↑/k, ↓/j    Move cursor or scroll transcript",
+	"  Ctrl+p/n    Move cursor or scroll transcript",
 	"  ←/h, →/l    Previous/next meeting in detail",
 	"  PgUp/PgDn   Page up/down",
 	"  Home/End    Go to first/last meeting",
@@ -1219,7 +1281,8 @@ var meetingHelpLines = []string{
 	"  r           Reverse sort order",
 	"",
 	"Other",
-	"  m           Cycle Email/Texts/Meetings",
+	"  m           Cycle Email/Texts/Meetings/People",
+	"  ,           Open Settings",
 	"  ?           Show this help",
 	"  q           Quit",
 	"",
@@ -1228,7 +1291,51 @@ var meetingHelpLines = []string{
 	"[↑/↓] Scroll  [Any other key] Close",
 }
 
+var peopleHelpLines = []string{
+	"People Shortcuts",
+	"",
+	"Navigation",
+	"  ↑/k, ↓/j    Move selection",
+	"  PgUp/PgDn   Page up/down",
+	"  Home/End    Go to first/last contact",
+	"  Enter       Open selected contact",
+	"  Esc         Clear search or go back",
+	"  Tab         Cycle contact tabs",
+	"  Shift-Tab   Cycle contact tabs backward",
+	"",
+	"Browse & Search",
+	"  /           Search names and identifiers",
+	"  r           Retry a failed directory load",
+	"",
+	"Other",
+	"  m           Cycle Email/Texts/Meetings/People",
+	"  ,           Open Settings",
+	"  ?           Show this help",
+	"  q           Quit",
+	"",
+	"[↑/↓] Scroll  [Any other key] Close",
+}
+
 func (m Model) activeHelpLines() []string {
+	if m.mode == modePeople {
+		if m.peopleState.level == peopleLevelContact && m.peopleState.tab == peopleTabOverview {
+			lines := append([]string(nil), peopleHelpLines...)
+			for i, line := range lines {
+				if line == "Browse & Search" {
+					addition := []string{
+						"  [           Previous relationship year",
+						"  ]           Next relationship year",
+						"  b           Brief structured view (Esc returns)",
+						"  :           Brief commands: enroll, generate, reject",
+					}
+					lines = append(lines[:i], append(addition, lines[i:]...)...)
+					break
+				}
+			}
+			return lines
+		}
+		return peopleHelpLines
+	}
 	if m.mode == modeMeetings {
 		return meetingHelpLines
 	}
@@ -1251,8 +1358,10 @@ func (m Model) renderDeleteConfirmModal() string {
 	sb.WriteString("\n\n")
 	_, _ = fmt.Fprintf(&sb, "Stage %d messages for deletion?\n\n", len(m.pendingManifest.GmailIDs))
 	sb.WriteString("This creates a deletion batch. Messages will NOT be\n")
-	sb.WriteString("deleted until you run 'msgvault delete-staged'\n")
-	sb.WriteString("with MSGVAULT_ENABLE_REMOTE_DELETE=1 set.\n\n")
+	sb.WriteString("deleted until you run 'msgvault delete-staged'.\n")
+	sb.WriteString("Enable execution durably in the invoking CLI config:\n")
+	sb.WriteString("[deletion] remote_enabled = true\n")
+	sb.WriteString("Or for one command: MSGVAULT_ENABLE_REMOTE_DELETE=1\n\n")
 	if m.pendingManifest.Filters.Account == "" {
 		sb.WriteString("! Account not set. Use --account when executing.\n\n")
 	}
@@ -1285,19 +1394,16 @@ func (m Model) renderAccountSelectorModal() string {
 	}
 	sb.WriteString(m.styles.modalTitle.Render(title))
 	sb.WriteString("\n\n")
-	// All Accounts option
-	indicator := "○"
-	if m.modalCursor == 0 {
-		indicator = "●"
-	}
-	_, _ = fmt.Fprintf(&sb, " %s %s\n", indicator, allLabel)
-	// Individual accounts
-	for i, acc := range m.selectableAccounts() {
-		indicator = "○"
-		if m.modalCursor == i+1 {
+	for i, option := range m.selectorOptions() {
+		label := option.label
+		if i == 0 {
+			label = allLabel
+		}
+		indicator := "○"
+		if m.modalCursor == i {
 			indicator = "●"
 		}
-		_, _ = fmt.Fprintf(&sb, " %s %s\n", indicator, acc.Identifier)
+		_, _ = fmt.Fprintf(&sb, " %s %s\n", indicator, label)
 	}
 	sb.WriteString("\n[↑/↓] Navigate  [Enter] Select  [Esc] Cancel")
 	return sb.String()
@@ -1361,14 +1467,14 @@ func (m Model) renderHelpModal() string {
 // renderExportAttachmentsModal renders the export attachments modal content.
 func (m Model) renderExportAttachmentsModal() string {
 	if m.messageDetail == nil || len(m.messageDetail.Attachments) == 0 {
-		return m.styles.modalTitle.Render("Export Attachments") + "\n\n" +
-			"No attachments to export.\n\n" +
+		return m.styles.modalTitle.Render("Attachments") + "\n\n" +
+			"No attachments available.\n\n" +
 			"[Esc] Close"
 	}
 	var sb strings.Builder
-	sb.WriteString(m.styles.modalTitle.Render("Export Attachments"))
+	sb.WriteString(m.styles.modalTitle.Render("Attachments"))
 	sb.WriteString("\n\n")
-	sb.WriteString("Select attachments to export:\n\n")
+	sb.WriteString("Choose a file to download or open:\n\n")
 	for i, att := range m.messageDetail.Attachments {
 		cursor := " "
 		if i == m.exportCursor {
@@ -1378,7 +1484,8 @@ func (m Model) renderExportAttachmentsModal() string {
 		if m.exportSelection[i] {
 			checkbox = "☑"
 		}
-		_, _ = fmt.Fprintf(&sb, "%s %s %s (%s)\n", cursor, checkbox, att.Filename, formatBytes(att.Size))
+		filename := truncateRunes(textutil.SanitizeTerminal(attachmentDisplayName(att)), 60)
+		_, _ = fmt.Fprintf(&sb, "%s %s %s (%s)\n", cursor, checkbox, filename, formatBytes(att.Size))
 	}
 	// Count selected
 	selectedCount := 0
@@ -1388,8 +1495,8 @@ func (m Model) renderExportAttachmentsModal() string {
 		}
 	}
 	_, _ = fmt.Fprintf(&sb, "\n%d of %d selected\n", selectedCount, len(m.messageDetail.Attachments))
-	sb.WriteString("\n[↑/↓] Navigate  [Space] Toggle  [a] All  [n] None\n")
-	sb.WriteString("[Enter] Export  [Esc] Cancel")
+	sb.WriteString("\n[↑/↓] Navigate  [d] Download  [o] Open\n")
+	sb.WriteString("[Space] Toggle  [a] All  [n] None  [Enter] Export zip  [Esc] Cancel")
 	return sb.String()
 }
 
@@ -1402,8 +1509,12 @@ func (m Model) renderErrorModal() string {
 
 // renderExportResultModal renders the export result modal content.
 func (m Model) renderExportResultModal() string {
-	return m.styles.modalTitle.Render("Export Complete") + "\n\n" +
-		m.modalResult + "\n\n" +
+	title := m.modalResultTitle
+	if title == "" {
+		title = "Attachment Action"
+	}
+	return m.styles.modalTitle.Render(title) + "\n\n" +
+		textutil.SanitizeTerminalMultiline(m.modalResult) + "\n\n" +
 		"Press any key to close"
 }
 

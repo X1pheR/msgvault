@@ -81,7 +81,7 @@ func newRelationshipIdentityAPIServer(
 	}
 	requirements.NoError(st.AddAccountIdentity(source.ID, relationshipIdentityIdentifier, "manual"))
 
-	identityStore := &recordingMessageIdentityStore{Store: st}
+	identityStore := newRecordingMessageIdentityStore(st)
 	engine := &recordingRelationshipEngine{DuckDBEngine: duckDB}
 	srv := NewServerWithOptions(ServerOptions{
 		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
@@ -121,7 +121,7 @@ func newRelationshipsDuckDBFixtureWithDir(t *testing.T, now time.Time) (*query.D
 		id := nextID
 		nextID++
 		messageRows = append(messageRows, fmt.Sprintf(
-			"(%d::BIGINT, 1::BIGINT, 'm%d', %d::BIGINT, '', 'Preview %d', TIMESTAMP '%s', 10::BIGINT, false, 0::INTEGER, NULL::TIMESTAMP, NULL::BIGINT, %s, %v, %d, %d)",
+			"(%d::BIGINT, 1::BIGINT, 'm%d', %d::BIGINT, '', 'Preview %d', TIMESTAMP '%s', 10::BIGINT, false, 0::INTEGER, NULL::TIMESTAMP, NULL::BIGINT, NULL::BIGINT, %s, %v, %d, %d)",
 			id, id, id, id, sentAt.Format("2006-01-02 15:04:05"), sqlQuote(messageType), isFromMe, sentAt.Year(), int(sentAt.Month())))
 		recipientRows = append(recipientRows,
 			fmt.Sprintf("(%d::BIGINT, %d::BIGINT, 'from', '')", id, fromID),
@@ -130,22 +130,25 @@ func newRelationshipsDuckDBFixtureWithDir(t *testing.T, now time.Time) (*query.D
 	for i := range 3 {
 		addMessage(relOwnerID, relAliceID, true, "email", now.AddDate(0, 0, -(3-i)))
 	}
-	addMessage(relOwnerID, relAliceID, false, "calendar_event", now.AddDate(0, 0, -2))
+	addMessage(relOwnerID, relAliceID, false, "meeting_transcript", now.AddDate(0, 0, -2))
 	addMessage(relAlice2ID, relOwnerID, false, "imessage", now.AddDate(0, 0, -1))
 	for i := range 50 {
 		addMessage(relNewsletterID, relOwnerID, false, "email", now.AddDate(0, 0, -(10+i)))
 	}
+	sources := `(1::BIGINT, 'owner@example.com', 'gmail')`
+	owners := `(1::BIGINT, 1::BIGINT)`
 
 	tables := []struct {
 		dir, file, columns, values string
 		empty                      bool
 	}{
+		{dir: "mailbox_state", file: "state.parquet", columns: "message_id, inbox_state, read_state", values: `(0::BIGINT,'unknown','unknown')`, empty: true},
 		{
 			dir: "messages/year=2026", file: "messages.parquet",
-			columns: "id, source_id, source_message_id, conversation_id, subject, snippet, sent_at, size_estimate, has_attachments, attachment_count, deleted_from_source_at, sender_id, message_type, is_from_me, year, month",
+			columns: "id, source_id, source_message_id, conversation_id, subject, snippet, sent_at, size_estimate, has_attachments, attachment_count, deleted_from_source_at, sender_id, owner_participant_id, message_type, is_from_me, year, month",
 			values:  strings.Join(messageRows, ",\n"),
 		},
-		{dir: "sources", file: "sources.parquet", columns: "id, account_email, source_type", values: `(1::BIGINT, 'owner@example.com', 'gmail')`},
+		{dir: "sources", file: "sources.parquet", columns: "id, account_email, source_type", values: sources},
 		{
 			dir: "participants", file: "participants.parquet", columns: "id, email_address, domain, display_name, phone_number",
 			values: `(1::BIGINT, 'owner@example.com', 'example.com', 'Owner', ''),
@@ -160,11 +163,12 @@ func newRelationshipsDuckDBFixtureWithDir(t *testing.T, now time.Time) (*query.D
 		{dir: "attachments", file: "attachments.parquet", columns: "attachment_id, message_id, size, filename", values: `(0::BIGINT, 0::BIGINT, 0::BIGINT, '')`, empty: true},
 		{dir: "conversations", file: "conversations.parquet", columns: "id, source_conversation_id, title, conversation_type", values: `(0::BIGINT, '', '', 'email')`, empty: true},
 		{dir: "conversation_participants", file: "conversation_participants.parquet", columns: "conversation_id, participant_id", values: `(0::BIGINT, 0::BIGINT)`, empty: true},
-		{dir: "owner_participants", file: "owner_participants.parquet", columns: "source_id, participant_id", values: `(1::BIGINT, 1::BIGINT)`},
+		{dir: "owner_participants", file: "owner_participants.parquet", columns: "source_id, participant_id", values: owners},
 		{
 			dir: "participant_clusters", file: "participant_clusters.parquet", columns: "participant_id, canonical_id",
 			values: `(2::BIGINT, 2::BIGINT), (3::BIGINT, 2::BIGINT)`,
 		},
+		{dir: "person_display_names", file: "person_display_names.parquet", columns: "participant_id, person_id, display_name", values: `(0::BIGINT, 0::BIGINT, '')`, empty: true},
 	}
 	for _, table := range tables {
 		dir := filepath.Join(analyticsDir, table.dir)
@@ -174,12 +178,16 @@ func newRelationshipsDuckDBFixtureWithDir(t *testing.T, now time.Time) (*query.D
 			where = " WHERE false"
 		}
 		path := filepath.ToSlash(filepath.Join(dir, table.file))
-		_, err := db.Exec(fmt.Sprintf("COPY (SELECT * FROM (VALUES %s) AS t(%s)%s) TO '%s' (FORMAT PARQUET)", table.values, table.columns, where, path))
+		projection := identityFixtureProjection(table.dir)
+		if strings.HasPrefix(table.dir, "messages/") {
+			projection += ", false AS archive_only"
+		}
+		_, err := db.ExecContext(t.Context(), fmt.Sprintf("COPY (SELECT %s FROM (VALUES %s) AS t(%s)%s) TO '%s' (FORMAT PARQUET)", projection, table.values, table.columns, where, path))
 		requirementsForTest.NoError(err, "write %s", table.dir)
 	}
 
 	derived, err := identityindex.Build(
-		context.Background(),
+		t.Context(),
 		db,
 		identityindex.BuildOptions{
 			Mode:           identityindex.ModeFull,
@@ -199,7 +207,7 @@ func newRelationshipsDuckDBFixtureWithDir(t *testing.T, now time.Time) (*query.D
 	requirementsForTest.NoError(err)
 	requirementsForTest.NoError(os.WriteFile(query.CacheStatePath(analyticsDir), state, 0o600))
 
-	engine, err := query.NewDuckDBEngine(analyticsDir, "", nil)
+	engine, err := query.NewDuckDBEngine(t.Context(), analyticsDir, "", nil)
 	requirementsForTest.NoError(err)
 	t.Cleanup(func() { require.NoError(t, engine.Close()) })
 	return engine, analyticsDir
@@ -220,7 +228,7 @@ func republishRelationshipsFixture(
 	defer func() { require.NoError(t, db.Close()) }()
 
 	derived, err := identityindex.Build(
-		context.Background(),
+		t.Context(),
 		db,
 		identityindex.BuildOptions{
 			Mode:           identityindex.ModeFull,
@@ -243,6 +251,7 @@ func republishRelationshipsFixture(
 }
 
 func TestRelationshipsRanksAndGatesOverHTTP(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 
@@ -271,6 +280,7 @@ func TestRelationshipsRanksAndGatesOverHTTP(t *testing.T) {
 }
 
 func TestRelationshipsResolvesSourceScopedIdentityBeforeRanking(t *testing.T) {
+	t.Parallel()
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	now := time.Date(2026, 1, 10, 0, 0, 0, 0, time.UTC)
@@ -326,6 +336,7 @@ func TestRelationshipsResolvesSourceScopedIdentityBeforeRanking(t *testing.T) {
 }
 
 func TestRelationshipsCursorConflictsOnRevisionDrift(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 
@@ -373,6 +384,7 @@ func TestRelationshipsCursorConflictsOnRevisionDrift(t *testing.T) {
 // the committed cache state must still report identity_revision_changed,
 // not archive_revision_changed.
 func TestRelationshipsCursorReportsIdentityDriftDistinctlyFromArchiveDrift(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 
@@ -400,6 +412,7 @@ func TestRelationshipsCursorReportsIdentityDriftDistinctlyFromArchiveDrift(t *te
 }
 
 func TestRelationshipsCursorConflictsOnAnchorDrift(t *testing.T) {
+	t.Parallel()
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	now := time.Date(2026, 1, 10, 0, 0, 0, 0, time.UTC)
@@ -454,6 +467,7 @@ func relationshipRowOf(t *testing.T, page RelationshipsHTTPResponse, canonicalID
 }
 
 func TestRelationshipsPaginationPinsDecayDateAcrossUTCMidnight(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 
@@ -493,6 +507,7 @@ func TestRelationshipsPaginationPinsDecayDateAcrossUTCMidnight(t *testing.T) {
 }
 
 func TestRelationshipsCursorWithoutDecayDateFallsBackToCurrentDate(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 
@@ -522,6 +537,7 @@ func TestRelationshipsCursorWithoutDecayDateFallsBackToCurrentDate(t *testing.T)
 }
 
 func TestRelationshipsCursorRejectsInvalidDecayDate(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 1, 10, 23, 58, 0, 0, time.UTC)
 	srv := newTestServerWithEngine(t, newRelationshipsDuckDBFixture(t, now))
 	srv.clock = func() time.Time { return now }
@@ -551,6 +567,7 @@ func TestRelationshipsCursorRejectsInvalidDecayDate(t *testing.T) {
 }
 
 func TestRelationshipsRejectsOutOfRangeLimit(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 
@@ -563,6 +580,7 @@ func TestRelationshipsRejectsOutOfRangeLimit(t *testing.T) {
 }
 
 func TestRelationshipsUnavailableUnderNonAnalyzerEngine(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 

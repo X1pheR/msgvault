@@ -4,14 +4,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_root="$(cd "$script_dir/../.." && pwd -P)"
 fixture_lock="$repo_root/docs/fixtures/fixture.lock.json"
-output_dir="${MSGVAULT_DOCS_SCREENSHOT_OUTPUT_DIR:-$repo_root/docs/assets/static}"
-original_home="${HOME:-}"
-platform="${MSGVAULT_DOCS_SCREENSHOT_PLATFORM:-darwin}"
-
-case "$platform" in
-  darwin|linux) ;;
-  *) printf 'unsupported screenshot platform: %s\n' "$platform" >&2; exit 2 ;;
-esac
+output_dir="${MSGVAULT_DOCS_SCREENSHOT_OUTPUT_DIR:-$repo_root/docs/assets/generated/web}"
 
 for command in bun go gzip python3; do
   command -v "$command" >/dev/null || { printf 'required command unavailable: %s\n' "$command" >&2; exit 1; }
@@ -20,8 +13,6 @@ done
 
 umask 077
 scratch="$(mktemp -d /tmp/msgvault-docs-capture.XXXXXX)"
-go_modcache="$(go env GOMODCACHE)"
-go_cache="$(go env GOCACHE)"
 daemon_pid=""
 cleanup() {
   local exit_code="$?"
@@ -39,22 +30,14 @@ trap cleanup EXIT INT TERM
 bash "$repo_root/docs/fixtures/hydrate-fixture.sh" --output-dir "$scratch/fixture"
 fixture_dir="$scratch/fixture"
 home_dir="$scratch/home"
-os_home="$scratch/os-home"
-mkdir -p "$home_dir" "$os_home" "$scratch/xdg-config" "$scratch/xdg-cache" "$scratch/output"
-if [[ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]]; then
-  if [[ -d "$original_home/Library/Caches/ms-playwright" ]]; then
-    export PLAYWRIGHT_BROWSERS_PATH="$original_home/Library/Caches/ms-playwright"
-  elif [[ -d /ms-playwright ]]; then
-    export PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-  fi
-fi
-export HOME="$os_home"
+mkdir -p "$home_dir" "$scratch/output"
+# --home and MSGVAULT_HOME confine the archive, config, credentials, and daemon
+# runtime record. Keep the host home and caches so toolchain shims still work.
 export MSGVAULT_HOME="$home_dir"
 export MSGVAULT_DATA_DIR="$home_dir"
-export XDG_CONFIG_HOME="$scratch/xdg-config"
-export XDG_CACHE_HOME="$scratch/xdg-cache"
-export GOMODCACHE="$go_modcache"
-export GOCACHE="$go_cache"
+if [[ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" && -d /ms-playwright ]]; then
+  export PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+fi
 
 cat > "$home_dir/config.toml" <<'EOF'
 [server]
@@ -92,20 +75,16 @@ for _ in $(seq 1 180); do
 done
 [[ -n "$base_url" && -s "$scratch/session.json" ]] || { sed -n '1,240p' "$scratch/serve.log" >&2; exit 1; }
 
-# The capture itself only needs the running web app. Each platform runner
-# captures its own rasterization; the docs build hydrates the complete static
-# asset branch after these new captures are published.
-(cd "$repo_root/web" && MSGVAULT_DOCS_BASE_URL="$base_url" MSGVAULT_DOCS_SCREENSHOT_OUTPUT="$scratch/output" MSGVAULT_DOCS_SCREENSHOT_PLATFORM="$platform" MSGVAULT_DOCS_SCREENSHOT_COMPARE_DIR="${MSGVAULT_DOCS_SCREENSHOT_COMPARE_DIR:-}" bunx playwright test tests/docs-fixture-screenshots.spec.ts --config "$repo_root/docs/screenshots/playwright-fixture.config.ts")
+(cd "$repo_root/web" && MSGVAULT_DOCS_BASE_URL="$base_url" MSGVAULT_DOCS_SCREENSHOT_OUTPUT="$scratch/output" bunx playwright test tests/docs-fixture-screenshots.spec.ts --config "$repo_root/docs/screenshots/playwright-fixture.config.ts")
 
 expected=(
-  "analytical-dark-comfortable-$platform.png"
-  "analytical-dark-compact-$platform.png"
-  "analytical-light-comfortable-$platform.png"
-  "analytical-light-compact-$platform.png"
+  messages-dark-comfortable.png
+  messages-dark-compact.png
+  messages-light-comfortable.png
+  messages-light-compact.png
+  people-dark-comfortable.png
+  people-light-compact.png
 )
-if [[ "$platform" == darwin ]]; then
-  expected+=(relationships-dark-comfortable-darwin.png relationships-light-compact-darwin.png)
-fi
 mkdir -p "$output_dir"
 for asset in "${expected[@]}"; do
   [[ -s "$scratch/output/$asset" ]] || { printf 'capture missing or empty: %s\n' "$asset" >&2; exit 1; }

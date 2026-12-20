@@ -68,6 +68,12 @@ func (c *canceledStartSyncConn) QueryContext(
 		c.cancel()
 		return nil, context.Canceled
 	}
+	if strings.Contains(query, "FROM sync_runs") {
+		return &singleInt64Rows{read: true}, nil
+	}
+	if strings.Contains(query, "FROM sync_operations") {
+		return &singleInt64Rows{read: true}, nil
+	}
 	return &singleInt64Rows{value: 1}, nil
 }
 
@@ -89,7 +95,7 @@ func (r *singleInt64Rows) Next(dest []driver.Value) error {
 
 func TestStartSyncContextRollbackOutlivesRequestCancellation(t *testing.T) {
 	require := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	rollbackCtx := make(chan error, 1)
 	db := sql.OpenDB(&canceledStartSyncConnector{

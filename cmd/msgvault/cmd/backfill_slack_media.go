@@ -3,28 +3,35 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/spf13/cobra"
 	"go.kenn.io/msgvault/internal/slack"
+	"go.kenn.io/msgvault/internal/textutil"
 )
 
 func newBackfillSlackMediaCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "backfill-slack-media [team-id]",
 		Short: "Retry pending Slack file downloads",
-		Long: `Retry pending Slack file downloads.
+		Long: `Retry eligible Slack file downloads.
 
-Files that failed to download during sync (outages, size caps since raised)
-leave pending markers. This command re-reads the archived message JSON and
-retries the downloads. Idempotent: already-downloaded files are never
-re-fetched.
+This command retries unfinished downloads and policy exclusions that are now
+allowed, such as files whose configured size cap was raised. It re-reads the
+archived message JSON and retries eligible downloads. Already-downloaded files
+are never re-fetched.
 
 Examples:
   msgvault backfill-slack-media
   msgvault backfill-slack-media T0123456789`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			state := invocationFromCommand(cmd)
+			if state == nil || state.cfg == nil {
+				return errors.New("configuration is unavailable")
+			}
+			cfg := state.cfg
 			if !isDaemonCLISubprocess() {
 				return runDaemonCLICommandHTTPFromCobra(cmd, args)
 			}
@@ -33,12 +40,12 @@ Examples:
 			if len(args) > 0 {
 				flagTeam = args[0]
 			}
-			s, cleanup, err := openWritableStoreAndInitForIngest()
+			s, cleanup, err := openWritableStoreAndInitForIngestInvocation(cmd.Context(), state)
 			if err != nil {
 				return err
 			}
 			defer cleanup()
-			sources, err := resolveSlackSyncSources(s, flagTeam)
+			sources, err := resolveSlackSyncSources(cmd.Context(), s, flagTeam)
 			if err != nil {
 				return err
 			}
@@ -55,13 +62,13 @@ Examples:
 					runErrors = append(runErrors, fmt.Errorf("%s: malformed slack identifier", src.Identifier))
 					continue
 				}
-				token, terr := slack.LoadToken(cfg.TokensDir(), teamID, userID)
+				client, terr := slack.LoadClient("", cfg.TokensDir(), teamID, userID)
 				if terr != nil {
 					runErrors = append(runErrors, fmt.Errorf("%s: %w", teamID, terr))
 					continue
 				}
-				imp := slack.NewImporter(s, slack.NewClient("", token), teamID)
-				sum, berr := imp.BackfillMedia(ctx, slackImportOptions(teamID, userID))
+				imp := slack.NewImporter(s, client, teamID)
+				sum, berr := imp.BackfillMedia(ctx, slackImportOptions(teamID, userID, state.cfg))
 				if ctx.Err() != nil {
 					break
 				}
@@ -69,17 +76,29 @@ Examples:
 					runErrors = append(runErrors, fmt.Errorf("%s: %w", teamID, berr))
 					continue
 				}
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s done in %s: %d messages, %d downloaded, %d still pending\n",
-					teamID, sum.Duration.Round(time.Second), sum.MessagesProcessed, sum.AttachmentsDownloaded, sum.AttachmentsPending)
+				writeSlackMediaBackfillSummary(cmd.OutOrStdout(), teamID, sum)
 			}
 			return slackMediaBackfillExit(
 				ctx.Err(),
 				runErrors,
-				rebuildCacheAfterWrite(cfg.DatabaseDSN()),
+				rebuildCacheAfterWrite(ctx, cfg.DatabaseDSN(), state),
 			)
 		},
 	}
 	return cmd
+}
+
+func writeSlackMediaBackfillSummary(out io.Writer, teamID string, sum *slack.ImportSummary) {
+	_, _ = fmt.Fprintf(out, "%s done in %s: %d messages, %d downloaded, %d still pending, %d skipped by policy",
+		teamID, sum.Duration.Round(time.Second), sum.MessagesProcessed, sum.AttachmentsDownloaded,
+		sum.AttachmentsPending, sum.AttachmentsSkipped)
+	if sum.Errors > 0 {
+		_, _ = fmt.Fprintf(out, ", %d errors", sum.Errors)
+	}
+	if sum.FirstMediaError != "" {
+		_, _ = fmt.Fprintf(out, ", first media error: %s", textutil.SanitizeTerminal(sum.FirstMediaError))
+	}
+	_, _ = fmt.Fprintln(out)
 }
 
 func slackMediaBackfillExit(ctxErr error, runErrors []error, cacheErr error) error {

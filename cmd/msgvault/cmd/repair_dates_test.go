@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -15,10 +14,12 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	activitypkg "go.kenn.io/msgvault/internal/activity"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/mime"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/testutil"
 )
 
 func TestRepairDatesAlwaysProxiesThroughDaemonCLIRunner(t *testing.T) {
@@ -31,7 +32,8 @@ func TestRepairDatesAlwaysProxiesThroughDaemonCLIRunner(t *testing.T) {
 		`{"type":"stdout","data":"Repaired 1 message(s).\n"}`,
 		`{"type":"complete"}`,
 	)
-	configureRemoteDaemonForTest(t, server.URL)
+	testCtx := configureRemoteDaemonForTest(t, server.URL)
+	_ = testCtx
 	t.Setenv(daemonCLISubprocessEnv, "")
 
 	var apply bool
@@ -39,6 +41,7 @@ func TestRepairDatesAlwaysProxiesThroughDaemonCLIRunner(t *testing.T) {
 	cmd := &cobra.Command{
 		Use: repairDatesCmd.Use, Args: repairDatesCmd.Args, RunE: repairDatesCmd.RunE,
 	}
+	cmd.SetContext(testCtx)
 	cmd.Flags().BoolVar(&apply, "apply", false, "write repaired dates")
 	cmd.SetArgs([]string{"--apply"})
 	cmd.SetOut(&stdout)
@@ -49,6 +52,8 @@ func TestRepairDatesAlwaysProxiesThroughDaemonCLIRunner(t *testing.T) {
 }
 
 func TestRunRepairDatesLocalDryRunApplyAndIdempotency(t *testing.T) {
+	cfg := testConfigValue()
+
 	require := require.New(t)
 	assert := assert.New(t)
 	dataDir := t.TempDir()
@@ -57,14 +62,15 @@ func TestRunRepairDatesLocalDryRunApplyAndIdempotency(t *testing.T) {
 		HomeDir: dataDir,
 		Data:    config.DataConfig{DataDir: dataDir},
 	}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 	t.Cleanup(func() { cfg = savedCfg })
 
-	st, err := store.OpenForTest(cfg.DatabaseDSN())
-	require.NoError(err)
-	require.NoError(st.InitSchema())
+	st := testutil.NewSQLiteTestStoreAt(t, cfg.DatabaseDSN())
 	source, err := st.GetOrCreateSource("gmail", "archive@example.com")
 	require.NoError(err)
 	conversationID, err := st.EnsureConversation(
+		t.Context(),
 		source.ID,
 		"date-repair-thread",
 		"Date repair",
@@ -106,12 +112,19 @@ func TestRunRepairDatesLocalDryRunApplyAndIdempotency(t *testing.T) {
 		InternalDate: sql.NullTime{Time: fallbackDate, Valid: true},
 	})
 	require.NoError(err)
+	participantID, err := st.EnsureParticipant(
+		"contact-state@example.com", "Contact State", "example.com")
+	require.NoError(err)
+	person, created, err := st.CreatePersonFromParticipant(participantID)
+	require.NoError(err)
+	require.True(created)
+	prepareDateRepairContactState(t, st, person.ID)
 	require.NoError(st.Close())
 
 	now := time.Date(2026, 7, 23, 12, 0, 0, 123, time.UTC)
 	var dryRunOut bytes.Buffer
 	dryRunCmd := &cobra.Command{}
-	dryRunCmd.SetContext(context.Background())
+	dryRunCmd.SetContext(testCtx)
 	dryRunCmd.SetOut(&dryRunOut)
 	require.NoError(runRepairDatesLocal(dryRunCmd, false, now))
 	assert.Contains(dryRunOut.String(), "Repairable: 2")
@@ -131,10 +144,13 @@ func TestRunRepairDatesLocalDryRunApplyAndIdempotency(t *testing.T) {
 	)
 	_, err = os.Stat(filepath.Join(dataDir, "repairs"))
 	require.ErrorIs(err, os.ErrNotExist)
+	assert.False(readContactDirtyAt(
+		t, cfg.DatabaseDSN(), person.ID).Valid,
+		"dry run must not dirty contact state")
 
 	var applyOut bytes.Buffer
 	applyCmd := &cobra.Command{}
-	applyCmd.SetContext(context.Background())
+	applyCmd.SetContext(testCtx)
 	applyCmd.SetOut(&applyOut)
 	require.NoError(runRepairDatesLocal(applyCmd, true, now))
 	assert.Contains(applyOut.String(), "Repaired 2 message(s)")
@@ -147,6 +163,9 @@ func TestRunRepairDatesLocalDryRunApplyAndIdempotency(t *testing.T) {
 		fallbackDate,
 		readMessageSentAt(t, cfg.DatabaseDSN(), fallbackMessageID),
 	)
+	dirtyAfterApply := readContactDirtyAt(t, cfg.DatabaseDSN(), person.ID)
+	assert.True(dirtyAfterApply.Valid,
+		"committed date repairs must dirty contact state")
 
 	ledgerPaths, err := filepath.Glob(filepath.Join(dataDir, "repairs", "dates-*.json"))
 	require.NoError(err)
@@ -163,18 +182,35 @@ func TestRunRepairDatesLocalDryRunApplyAndIdempotency(t *testing.T) {
 	assert.Equal(fallbackMessageID, ledger.Repairs[1].MessageID)
 	assert.Equal("source-fallback", string(ledger.Repairs[1].Source))
 
+	st, err = store.OpenForTest(t.Context(), cfg.DatabaseDSN())
+	require.NoError(err)
+	pending, err := st.ListActivityProjectionQueueContext(testCtx, 10)
+	require.NoError(err)
+	assert.Len(pending, 2,
+		"date repair must leave both changed messages queued for real projection")
+	projectDateRepairActivity(t, st)
+	pending, err = st.ListActivityProjectionQueueContext(testCtx, 10)
+	require.NoError(err)
+	assert.Empty(pending)
+	require.NoError(st.Close())
+	assert.False(readContactDirtyAt(t, cfg.DatabaseDSN(), person.ID).Valid)
+
 	var secondApplyOut bytes.Buffer
 	secondApplyCmd := &cobra.Command{}
-	secondApplyCmd.SetContext(context.Background())
+	secondApplyCmd.SetContext(testCtx)
 	secondApplyCmd.SetOut(&secondApplyOut)
 	require.NoError(runRepairDatesLocal(secondApplyCmd, true, now))
 	assert.Contains(secondApplyOut.String(), "Nothing to repair")
 	ledgerPaths, err = filepath.Glob(filepath.Join(dataDir, "repairs", "dates-*.json"))
 	require.NoError(err)
 	assert.Len(ledgerPaths, 1)
+	assert.False(readContactDirtyAt(t, cfg.DatabaseDSN(), person.ID).Valid,
+		"no-op apply must not dirty contact state")
 }
 
 func TestRunRepairDatesLocalReportsUnresolvedReasons(t *testing.T) {
+	cfg := testConfigValue()
+
 	require := require.New(t)
 	assert := assert.New(t)
 	dataDir := t.TempDir()
@@ -183,14 +219,15 @@ func TestRunRepairDatesLocalReportsUnresolvedReasons(t *testing.T) {
 		HomeDir: dataDir,
 		Data:    config.DataConfig{DataDir: dataDir},
 	}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 	t.Cleanup(func() { cfg = savedCfg })
 
-	st, err := store.OpenForTest(cfg.DatabaseDSN())
-	require.NoError(err)
-	require.NoError(st.InitSchema())
+	st := testutil.NewSQLiteTestStoreAt(t, cfg.DatabaseDSN())
 	source, err := st.GetOrCreateSource("apple-mail", "archive@example.com")
 	require.NoError(err)
 	conversationID, err := st.EnsureConversation(
+		t.Context(),
 		source.ID,
 		"unresolved-date-thread",
 		"Unresolved dates",
@@ -238,7 +275,7 @@ func TestRunRepairDatesLocalReportsUnresolvedReasons(t *testing.T) {
 	now := time.Date(2026, 7, 23, 12, 0, 0, 0, time.UTC)
 	var dryRunOut bytes.Buffer
 	dryRunCmd := &cobra.Command{}
-	dryRunCmd.SetContext(context.Background())
+	dryRunCmd.SetContext(testCtx)
 	dryRunCmd.SetOut(&dryRunOut)
 	require.NoError(runRepairDatesLocal(dryRunCmd, false, now))
 
@@ -272,13 +309,11 @@ func TestApplyPlannedDateRepairsRecordsGuardFailure(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
 	dataDir := t.TempDir()
-	st, err := store.OpenForTest(filepath.Join(dataDir, "msgvault.db"))
-	require.NoError(err)
-	t.Cleanup(func() { _ = st.Close() })
-	require.NoError(st.InitSchema())
+	st := testutil.NewSQLiteTestStoreAt(t, filepath.Join(dataDir, "msgvault.db"))
 	source, err := st.GetOrCreateSource("gmail", "archive@example.com")
 	require.NoError(err)
 	conversationID, err := st.EnsureConversation(
+		t.Context(),
 		source.ID,
 		"guarded-date-repair",
 		"Guarded date repair",
@@ -299,10 +334,8 @@ func TestApplyPlannedDateRepairsRecordsGuardFailure(t *testing.T) {
 	plan := &dateRepairPlan{
 		candidateCount: 1,
 		repairs: []plannedDateRepair{{
-			MessageDateRepair: store.MessageDateRepair{
-				ID:     messageID,
-				SentAt: time.Date(2007, 1, 2, 15, 4, 5, 0, time.UTC),
-			},
+			ID:     messageID,
+			SentAt: time.Date(2007, 1, 2, 15, 4, 5, 0, time.UTC),
 			source: mime.DateSourceReceived,
 			oldSentAt: sql.NullTime{
 				Time:  time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC),
@@ -315,7 +348,7 @@ func TestApplyPlannedDateRepairsRecordsGuardFailure(t *testing.T) {
 	require.NoError(writeDateRepairLedger(ledgerPath, ledger))
 
 	err = applyPlannedDateRepairs(
-		context.Background(),
+		t.Context(),
 		st,
 		plan,
 		lowerBound,
@@ -325,7 +358,8 @@ func TestApplyPlannedDateRepairsRecordsGuardFailure(t *testing.T) {
 	)
 	require.ErrorContains(err, "changed after date repair planning")
 	var persistedSentAt time.Time
-	require.NoError(st.DB().QueryRow(
+	require.NoError(st.DB().QueryRowContext(
+		t.Context(),
 		st.Rebind("SELECT sent_at FROM messages WHERE id = ?"),
 		messageID,
 	).Scan(&persistedSentAt))
@@ -370,6 +404,8 @@ func TestDateRepairUsesAnalyticsCacheOnlyForSQLite(t *testing.T) {
 }
 
 func TestRunRepairDatesLocalInvalidatesAndUnlocksCacheWhenApplyFails(t *testing.T) {
+	cfg := testConfigValue()
+
 	require := require.New(t)
 	dataDir := t.TempDir()
 	savedCfg := cfg
@@ -377,14 +413,15 @@ func TestRunRepairDatesLocalInvalidatesAndUnlocksCacheWhenApplyFails(t *testing.
 		HomeDir: dataDir,
 		Data:    config.DataConfig{DataDir: dataDir},
 	}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 	t.Cleanup(func() { cfg = savedCfg })
 
-	st, err := store.OpenForTest(cfg.DatabaseDSN())
-	require.NoError(err)
-	require.NoError(st.InitSchema())
+	st := testutil.NewSQLiteTestStoreAt(t, cfg.DatabaseDSN())
 	source, err := st.GetOrCreateSource("gmail", "archive@example.com")
 	require.NoError(err)
 	conversationID, err := st.EnsureConversation(
+		t.Context(),
 		source.ID,
 		"failed-date-repair",
 		"Failed date repair",
@@ -405,7 +442,7 @@ func TestRunRepairDatesLocalInvalidatesAndUnlocksCacheWhenApplyFails(t *testing.
 		},
 	})
 	require.NoError(err)
-	_, err = st.DB().Exec(`
+	_, err = st.DB().ExecContext(t.Context(), `
 		CREATE TRIGGER reject_date_repair
 		BEFORE UPDATE OF sent_at ON messages
 		BEGIN
@@ -420,7 +457,8 @@ func TestRunRepairDatesLocalInvalidatesAndUnlocksCacheWhenApplyFails(t *testing.
 	require.NoError(os.WriteFile(statePath, []byte("{}\n"), 0o600))
 
 	cmd := &cobra.Command{}
-	cmd.SetContext(context.Background())
+	cmd.SetContext(testCtx)
+	cmd.SetContext(testCtx)
 	cmd.SetOut(&bytes.Buffer{})
 	err = runRepairDatesLocal(
 		cmd,
@@ -431,23 +469,150 @@ func TestRunRepairDatesLocalInvalidatesAndUnlocksCacheWhenApplyFails(t *testing.
 	_, statErr := os.Stat(statePath)
 	require.ErrorIs(statErr, os.ErrNotExist)
 
-	cacheLock, err := cacheBuildFileLock(cfg.AnalyticsDir())
+	cacheLock, err := cacheBuilderFileLock(cfg.AnalyticsDir())
 	require.NoError(err)
 	locked, err := cacheLock.TryLock()
 	require.NoError(err)
-	require.True(locked, "date repair must release the cache lock on failure")
+	require.True(locked, "date repair must release the builder lock on failure")
 	require.NoError(cacheLock.Unlock())
+}
+
+func TestRunRepairDatesLocalReportsCommittedRepairWhenContactInvalidationFails(t *testing.T) {
+	cfg := testConfigValue()
+
+	require := require.New(t)
+	assert := assert.New(t)
+	dataDir := t.TempDir()
+	savedCfg := cfg
+	cfg = &config.Config{
+		HomeDir: dataDir,
+		Data:    config.DataConfig{DataDir: dataDir},
+	}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
+	t.Cleanup(func() { cfg = savedCfg })
+
+	st := testutil.NewSQLiteTestStoreAt(t, cfg.DatabaseDSN())
+	source, err := st.GetOrCreateSource("gmail", "archive@example.com")
+	require.NoError(err)
+	conversationID, err := st.EnsureConversation(
+		t.Context(),
+		source.ID, "invalidation-failure", "Invalidation failure")
+	require.NoError(err)
+	repairedAt := time.Date(2015, 5, 5, 12, 0, 0, 0, time.UTC)
+	messageID, err := st.UpsertMessage(&store.Message{
+		ConversationID:  conversationID,
+		SourceID:        source.ID,
+		SourceMessageID: "invalidation-failure-message",
+		MessageType:     "email",
+		SentAt: sql.NullTime{
+			Time:  time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC),
+			Valid: true,
+		},
+		InternalDate: sql.NullTime{Time: repairedAt, Valid: true},
+	})
+	require.NoError(err)
+	participantID, err := st.EnsureParticipant(
+		"invalidation@example.com", "Invalidation", "example.com")
+	require.NoError(err)
+	person, created, err := st.CreatePersonFromParticipant(participantID)
+	require.NoError(err)
+	require.True(created)
+	prepareDateRepairContactState(t, st, person.ID)
+	_, err = st.DB().ExecContext(t.Context(), `
+		CREATE TRIGGER reject_contact_invalidation
+		BEFORE UPDATE OF dirty_at ON person_contact_state
+		BEGIN
+			SELECT RAISE(ABORT, 'synthetic contact invalidation failure');
+		END
+	`)
+	require.NoError(err)
+	require.NoError(st.Close())
+
+	cmd := &cobra.Command{}
+	cmd.SetContext(testCtx)
+	cmd.SetContext(testCtx)
+	cmd.SetOut(&bytes.Buffer{})
+	err = runRepairDatesLocal(
+		cmd,
+		true,
+		time.Date(2026, 7, 23, 12, 0, 0, 0, time.UTC),
+	)
+	require.ErrorContains(err, "contact state invalidation failed")
+	require.ErrorContains(err, "full activity/contact-state rebuild")
+	require.ErrorContains(err, "synthetic contact invalidation failure")
+	assert.Equal(repairedAt, readMessageSentAt(t, cfg.DatabaseDSN(), messageID),
+		"the repair committed before invalidation failed")
+	st, err = store.OpenForTest(t.Context(), cfg.DatabaseDSN())
+	require.NoError(err)
+	pending, err := st.ListActivityProjectionQueueContext(testCtx, 10)
+	require.NoError(err)
+	require.Len(pending, 1)
+	assert.Equal(messageID, pending[0].MessageID,
+		"failed invalidation must not acknowledge the repair queue")
+	require.NoError(st.Close())
+
+	ledgerPaths, err := filepath.Glob(filepath.Join(dataDir, "repairs", "dates-*.json"))
+	require.NoError(err)
+	require.Len(ledgerPaths, 1)
+	ledgerBytes, err := os.ReadFile(ledgerPaths[0])
+	require.NoError(err)
+	var ledger dateRepairLedger
+	require.NoError(json.Unmarshal(ledgerBytes, &ledger))
+	assert.Equal("applied-invalidation-failed", ledger.Status)
+	assert.Contains(ledger.Error, "synthetic contact invalidation failure")
+	require.NotNil(ledger.AppliedAt,
+		"a committed repair must retain its applied timestamp")
+	assert.Nil(ledger.CompletedAt)
+}
+
+func prepareDateRepairContactState(
+	t *testing.T,
+	st *store.Store,
+	personID int64,
+) {
+	t.Helper()
+	projectDateRepairActivity(t, st)
+	revisions, err := st.ContactRevisionsContext(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, st.RecomputeContactStateContext(
+		t.Context(), []int64{personID}, revisions))
+}
+
+func projectDateRepairActivity(t *testing.T, st *store.Store) {
+	t.Helper()
+	projector, err := activitypkg.NewProjector(st, activitypkg.Options{
+		Timezone: "UTC", BatchSize: 10,
+	})
+	require.NoError(t, err)
+	_, err = projector.RunOnce(t.Context())
+	require.NoError(t, err)
 }
 
 func readMessageSentAt(t *testing.T, dsn string, messageID int64) time.Time {
 	t.Helper()
-	st, err := store.OpenForTest(dsn)
+	st, err := store.OpenForTest(t.Context(), dsn)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, st.Close()) }()
 	var sentAt time.Time
-	require.NoError(t, st.DB().QueryRow(
+	require.NoError(t, st.DB().QueryRowContext(
+		t.Context(),
 		st.Rebind("SELECT sent_at FROM messages WHERE id = ?"),
 		messageID,
 	).Scan(&sentAt))
 	return sentAt.UTC()
+}
+
+func readContactDirtyAt(t *testing.T, dsn string, personID int64) sql.NullTime {
+	t.Helper()
+	st, err := store.OpenForTest(t.Context(), dsn)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, st.Close()) }()
+	var dirty sql.NullTime
+	require.NoError(t, st.DB().QueryRowContext(
+		t.Context(),
+		st.Rebind("SELECT dirty_at FROM person_contact_state WHERE person_id = ?"),
+		personID,
+	).Scan(&dirty))
+	return dirty
 }

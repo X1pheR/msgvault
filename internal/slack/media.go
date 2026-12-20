@@ -2,6 +2,7 @@ package slack
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -11,14 +12,16 @@ import (
 	"strings"
 	"time"
 
+	"go.kenn.io/msgvault/internal/attachmentpolicy"
 	"go.kenn.io/msgvault/internal/export"
 	"go.kenn.io/msgvault/internal/mime"
 	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/textutil"
 )
 
 // defaultMaxMediaBytes caps individual file downloads (config max_media_mb
-// overrides).
-const defaultMaxMediaBytes = int64(100 << 20)
+// overrides). It mirrors the config-layer default exactly.
+const defaultMaxMediaBytes = attachmentpolicy.DefaultChatMaxBytes
 
 // mediaHost is the only host file bytes are ever fetched from with the
 // bearer token. Message JSON is attacker-influenceable (any workspace member
@@ -27,6 +30,11 @@ const defaultMaxMediaBytes = int64(100 << 20)
 // token-exfiltration finding on the Teams PR. Off-host files are recorded as
 // metadata-only link rows instead.
 const mediaHost = "files.slack.com"
+
+// maxMediaRedirects bounds the redirect chain a file download may follow.
+// Slack uses a single hop to its signed delivery host; the limit stops a
+// redirect loop from becoming an unbounded fetch.
+const maxMediaRedirects = 5
 
 // errOffHost reports a file URL that is not on files.slack.com.
 var errOffHost = errors.New("file URL not on files.slack.com")
@@ -74,24 +82,17 @@ func fetchableURL(rawURL string) (string, error) {
 	return u.String(), nil
 }
 
-// mediaTimeout bounds one file download. The API client's 60s whole-request
-// timeout starves large files on slow links (~14 Mbps just to move the
-// default 100 MiB cap before the deadline), permanently pending perfectly
-// valid files — every backfill retry hits the same wall. The bound scales
-// with the size cap at a ~128 KiB/s floor rate with a generous minimum, so
-// any download making modest progress completes, while remaining finite:
-// an unattended scheduled sync must never hang forever on a stalled read.
-func mediaTimeout(maxBytes int64) time.Duration {
-	scaled := time.Duration(maxBytes/(128<<10)) * time.Second
-	if scaled < 10*time.Minute {
-		return 10 * time.Minute
-	}
-	return scaled
-}
-
-// DownloadFile fetches a files.slack.com URL with the bearer token, capped at
-// maxBytes. Redirects are refused entirely: a redirect off-host would carry
-// the token, and same-host redirects do not occur in practice.
+// DownloadFile fetches a files.slack.com URL with the client's credentials,
+// capped at maxBytes.
+//
+// Slack answers a file GET with a 302 to a pre-signed URL on a delivery host
+// (slack-files.com), so refusing every redirect leaves those files permanently
+// undownloadable. The redirect is followed, but the credentials (the bearer
+// token and, for a browser session, the d cookie) are stripped from the hop:
+// the signed target authenticates with its own query parameter and needs no
+// Authorization header, so the credentials never travel off files.slack.com.
+// This keeps the guarantee that motivated the original refusal — the
+// credentials reach exactly one host — while letting the download complete.
 func (c *Client) DownloadFile(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
 	fetchURL, err := fetchableURL(rawURL)
 	if err != nil {
@@ -101,11 +102,43 @@ func (c *Client) DownloadFile(ctx context.Context, rawURL string, maxBytes int64
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	if err := (Credentials{Token: c.token, Cookie: c.cookie}).Validate(); err != nil {
+		return nil, err
+	}
+	c.authenticate(req)
+	// Ask for the stored bytes. Left to itself the transport requests gzip and
+	// inflates the body through a 4 KiB reader, which acknowledges every 4 KiB
+	// with its own HTTP/2 WINDOW_UPDATE. Slack's delivery host drops the
+	// connection after a few thousand of them, so a text file of several
+	// megabytes always ended in "unexpected EOF". The redirect hop inherits
+	// this header.
+	req.Header.Set("Accept-Encoding", "identity")
 	client := &http.Client{
-		Timeout: mediaTimeout(maxBytes),
+		Timeout: attachmentpolicy.DownloadTimeout(maxBytes),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return fmt.Errorf("refusing redirect to %s: %w", req.URL.Host, errOffHost)
+			if len(via) >= maxMediaRedirects {
+				return fmt.Errorf(
+					"slack file GET: stopped after %d redirects", maxMediaRedirects)
+			}
+			// A same-host hop keeps the token, and the signed target URL is
+			// itself a credential, so neither may travel in cleartext. Check
+			// the scheme before the host so no hop downgrades to http.
+			if req.URL.Scheme != "https" {
+				return fmt.Errorf(
+					"slack file GET: refusing non-HTTPS redirect to %s", req.URL.Host)
+			}
+			// Userinfo on a hop would let the target rewrite the credentials
+			// the request carries.
+			if req.URL.User != nil {
+				return errors.New("slack file GET: refused unsafe redirect")
+			}
+			// Carrying the token to another host would hand it to whoever
+			// controls that host. The signed redirect target does not need it.
+			if !strings.EqualFold(req.URL.Host, mediaHost) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+			}
+			return nil
 		},
 	}
 	if c.mediaTransport != nil {
@@ -132,6 +165,9 @@ func (c *Client) DownloadFile(ctx context.Context, rawURL string, maxBytes int64
 	if int64(len(data)) > maxBytes {
 		return nil, ErrAssetTooLarge
 	}
+	if len(data) == 0 {
+		return nil, errors.New("slack file GET: empty response body")
+	}
 	return data, nil
 }
 
@@ -141,15 +177,15 @@ func (c *Client) DownloadFile(ctx context.Context, rawURL string, maxBytes int64
 // files the source has since tombstoned or dropped from the message
 // (archive semantics: source deletions never propagate). External or
 // off-host files become metadata-only link rows (media_type "link", the
-// permalink as storage path); failed or over-cap downloads leave a pending
-// marker row (no content hash) for BackfillMedia to retry.
+// permalink as storage path). Failed downloads remain retryable, while
+// deliberate exclusions retain typed markers until current policy allows them.
 //
 // DOWNLOAD failures are non-fatal because they leave that durable marker;
 // STORE failures are fatal and hold the cursor — a row write that fails
 // leaves downloaded bytes orphaned in CAS with no marker, invisible to
 // backfill forever, so the run must stop rather than advance past it.
 func (imp *Importer) persistFiles(ctx context.Context, syncID, messageID int64, m *Message, opts ImportOptions, sum *ImportSummary) error {
-	existing, err := imp.store.MessageSlackAttachments(messageID)
+	existing, err := imp.store.MessageSlackAttachmentsContext(ctx, messageID)
 	if err != nil {
 		return fmt.Errorf("read attachment rows: %w", err)
 	}
@@ -157,12 +193,20 @@ func (imp *Importer) persistFiles(ctx context.Context, syncID, messageID int64, 
 		return nil
 	}
 	maxBytes := opts.MaxMediaBytes
+	if opts.MediaPolicy.MaxBytes > 0 {
+		maxBytes = opts.MediaPolicy.MaxBytes
+	}
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxMediaBytes
 	}
+	policy := opts.MediaPolicy
+	policy.MaxBytes = maxBytes
 	refs := make([]store.AttachmentRef, 0, len(m.Files))
 	seen := map[string]bool{}
 	for i := range m.Files {
+		if ctx.Err() != nil {
+			break
+		}
 		f := &m.Files[i]
 		if f.ID == "" || f.Mode == "tombstone" {
 			continue // preserved below if a downloaded row already exists
@@ -170,6 +214,8 @@ func (imp *Importer) persistFiles(ctx context.Context, syncID, messageID int64, 
 		sourceAttID := slackAttachmentID(f.ID)
 		seen[sourceAttID] = true
 		if prev, ok := existing[sourceAttID]; ok && prev.ContentHash != "" {
+			prev.Role = store.AttachmentRoleStandalone
+			prev.RoleSource = store.AttachmentRoleSourceProviderExplicit
 			refs = append(refs, prev)
 			continue
 		}
@@ -198,12 +244,39 @@ func (imp *Importer) persistFiles(ctx context.Context, syncID, messageID int64, 
 		}
 		pendingRow := linkRow
 		pendingRow.MediaType = ""
+		pendingRow.State = attachmentpolicy.StatePending
+		if previous, ok := existing[sourceAttID]; ok && previous.Size > pendingRow.Size {
+			pendingRow.Size = previous.Size
+		}
 
 		// pend leaves a retryable marker; link records metadata permanently.
 		pend := func(status, kind string, err error) {
-			imp.recordItem(syncID, sourceMessageID("", m.TS), "attachment", status, kind, err)
+			if status == store.SyncRunItemStatusError && err != nil {
+				if urlErr, ok := errors.AsType[*url.Error](err); ok {
+					err = urlErr.Err
+				}
+				reason := strings.ToValidUTF8(err.Error(), "\ufffd")
+				metadata, _ := json.Marshal(map[string]string{"fetch_error": reason})
+				pendingRow.Metadata = string(metadata)
+				if sum.FirstMediaError == "" {
+					sum.FirstMediaError = textutil.TruncateRunes(f.ID+": "+reason, 200)
+				}
+				err = fmt.Errorf("%s: %s", f.ID, reason)
+			}
+			imp.recordItem(ctx, syncID, sourceMessageID("", m.TS), "attachment", status, kind, err)
+			if status == store.SyncRunItemStatusSkipped {
+				pendingRow.State = attachmentpolicy.StateSkipped
+				pendingRow.SkipReason = attachmentpolicy.SkipSizeCap
+			} else {
+				pendingRow.State = attachmentpolicy.StateFailed
+				pendingRow.SkipReason = attachmentpolicy.SkipFetchFailure
+			}
 			refs = append(refs, pendingRow)
-			sum.AttachmentsPending++
+			if pendingRow.State == attachmentpolicy.StateSkipped {
+				sum.AttachmentsSkipped++
+			} else {
+				sum.AttachmentsPending++
+			}
 			if status == store.SyncRunItemStatusError {
 				sum.Errors++
 			}
@@ -219,8 +292,24 @@ func (imp *Importer) persistFiles(ctx context.Context, syncID, messageID int64, 
 			// A link row here would hide it from the pending queries
 			// forever (link rows are reserved for genuinely external
 			// files that must never be fetched with the token).
+			pendingRow.Metadata = existing[sourceAttID].Metadata
 			refs = append(refs, pendingRow)
 			sum.AttachmentsPending++
+			continue
+		}
+		if reason := policy.Evaluate(opts.MediaConversation, int64(pendingRow.Size)); reason != "" {
+			if reason == attachmentpolicy.SkipSizeCap {
+				pendingRow.SkipReason = reason
+				pend(store.SyncRunItemStatusSkipped, "slack_media_too_large",
+					fmt.Errorf("file %s is %d bytes (cap %d)", f.ID, f.Size, maxBytes))
+				continue
+			}
+			pendingRow.State = attachmentpolicy.StateSkipped
+			pendingRow.SkipReason = reason
+			imp.recordItem(ctx, syncID, sourceMessageID("", m.TS), "attachment",
+				store.SyncRunItemStatusSkipped, "slack_media_policy", nil)
+			refs = append(refs, pendingRow)
+			sum.AttachmentsSkipped++
 			continue
 		}
 		if f.Size > 0 && f.Size > maxBytes {
@@ -230,6 +319,7 @@ func (imp *Importer) persistFiles(ctx context.Context, syncID, messageID int64, 
 		}
 		data, derr := imp.client.DownloadFile(ctx, fetchRef, maxBytes)
 		if errors.Is(derr, ErrAssetTooLarge) {
+			pendingRow.Size = attachmentpolicy.OversizeMarkerSize(maxBytes, int64(pendingRow.Size))
 			pend(store.SyncRunItemStatusSkipped, "slack_media_too_large", derr)
 			continue
 		}
@@ -239,7 +329,7 @@ func (imp *Importer) persistFiles(ctx context.Context, syncID, messageID int64, 
 			// Slack can keep file metadata after the backing bytes have been
 			// deleted. Preserve the permalink and file provenance as a
 			// metadata-only link, but terminate retry debt that can never pay.
-			imp.recordItem(syncID, sourceMessageID("", m.TS), "attachment",
+			imp.recordItem(ctx, syncID, sourceMessageID("", m.TS), "attachment",
 				store.SyncRunItemStatusSkipped, "slack_media_gone", derr)
 			refs = append(refs, linkRow)
 			continue
@@ -249,7 +339,7 @@ func (imp *Importer) persistFiles(ctx context.Context, syncID, messageID int64, 
 				// Interrupted: keep the pending marker without charging an error.
 				refs = append(refs, pendingRow)
 				sum.AttachmentsPending++
-				continue
+				break
 			}
 			pend(store.SyncRunItemStatusError, "slack_media_error", derr)
 			continue
@@ -268,6 +358,9 @@ func (imp *Importer) persistFiles(ctx context.Context, syncID, messageID int64, 
 			Size:               len(data),
 			SourceAttachmentID: sourceAttID,
 			MediaType:          mediaTypeOf(f),
+			Role:               store.AttachmentRoleStandalone,
+			RoleSource:         store.AttachmentRoleSourceProviderExplicit,
+			State:              attachmentpolicy.StateStored,
 		}
 		refs = append(refs, stored)
 		sum.AttachmentsDownloaded++
@@ -286,16 +379,29 @@ func (imp *Importer) persistFiles(ctx context.Context, syncID, messageID int64, 
 	sort.Strings(keep)
 	for _, id := range keep {
 		ref := existing[id]
-		if ref.ContentHash == "" && ref.MediaType != "link" {
+		if ctx.Err() == nil && ref.ContentHash == "" && ref.MediaType != "link" {
 			ref.MediaType = "link"
 		}
 		refs = append(refs, ref)
 	}
-	if err := imp.store.ReplaceMessageSlackAttachments(messageID, refs); err != nil {
-		return fmt.Errorf("replace attachment rows: %w", err)
+	writeRefs := func(ctx context.Context) error {
+		if err := imp.store.ReplaceMessageSlackAttachmentsContext(ctx, messageID, refs); err != nil {
+			return fmt.Errorf("replace attachment rows: %w", err)
+		}
+		if err := imp.store.RecomputeMessageAttachmentStatsContext(ctx, messageID); err != nil {
+			return fmt.Errorf("recompute attachment stats: %w", err)
+		}
+		return nil
 	}
-	if err := imp.store.RecomputeMessageAttachmentStats(messageID); err != nil {
-		return fmt.Errorf("recompute attachment stats: %w", err)
+	err = writeRefs(ctx)
+	if ctx.Err() != nil && !opts.NoMedia && opts.AttachmentsDir != "" {
+		if err != nil {
+			// Finish recording downloaded bytes and the remaining pending files.
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			err = writeRefs(cleanupCtx)
+		}
+		return errors.Join(ctx.Err(), err)
 	}
-	return nil
+	return err
 }

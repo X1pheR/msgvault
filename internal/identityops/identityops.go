@@ -1,7 +1,9 @@
 package identityops
 
 import (
-	"encoding/json"
+	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"slices"
@@ -10,6 +12,7 @@ import (
 
 	"go.kenn.io/msgvault/internal/collectionops"
 	"go.kenn.io/msgvault/internal/opserr"
+	"go.kenn.io/msgvault/internal/sourceops"
 	"go.kenn.io/msgvault/internal/store"
 )
 
@@ -21,17 +24,12 @@ const (
 
 type Store interface {
 	collectionops.AccountResolverStore
-	GetSourceByID(id int64) (*store.Source, error)
 	ListAccountIdentities(sourceID int64) ([]store.AccountIdentity, error)
 	AddAccountIdentity(sourceID int64, address, signal string) error
 	RemoveAccountIdentity(sourceID int64, address string) (int64, error)
 }
 
-type SourceSelector struct {
-	Account     string `json:"account,omitempty"`
-	SourceID    int64  `json:"source_id,omitempty"`
-	sourceIDSet bool
-}
+type SourceSelector = sourceops.Selector
 
 type AddRequest struct {
 	SourceSelector
@@ -50,7 +48,7 @@ func (r *AddRequest) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
-	decoded.sourceIDSet = set
+	decoded.SourceIDSet = set
 	*r = AddRequest(decoded)
 	return nil
 }
@@ -84,13 +82,13 @@ func (r *RemoveRequest) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
-	decoded.sourceIDSet = set
+	decoded.SourceIDSet = set
 	*r = RemoveRequest(decoded)
 	return nil
 }
 
 func jsonFieldPresent(data []byte, field string) (bool, error) {
-	var fields map[string]json.RawMessage
+	var fields map[string]jsontext.Value
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return false, err
 	}
@@ -102,7 +100,7 @@ type RemoveResult struct {
 	Account    string `json:"account"`
 	Identifier string `json:"identifier"`
 	Removed    int64  `json:"removed"`
-	NoIdentity bool   `json:"no_identity,omitempty"`
+	NoIdentity bool   `json:"no_identity,omitzero"`
 	// CacheState reports whether the synchronous identity-dataset cache
 	// refresh that follows the mutation succeeded ("ready") or failed
 	// ("stale"). Set by the API layer after Remove returns; empty when the
@@ -111,7 +109,7 @@ type RemoveResult struct {
 	CacheState string `json:"cache_state,omitempty" enum:"ready,stale"`
 }
 
-func Add(st Store, req AddRequest) (AddResult, error) {
+func Add(ctx context.Context, st Store, req AddRequest) (AddResult, error) {
 	identifier := strings.TrimSpace(req.Identifier)
 	if identifier == "" {
 		return AddResult{}, opserr.Invalid(errors.New("identifier cannot be empty"))
@@ -120,7 +118,7 @@ func Add(st Store, req AddRequest) (AddResult, error) {
 		return AddResult{}, opserr.Invalid(fmt.Errorf("signal names cannot contain commas: %q", req.Signal))
 	}
 
-	src, err := ResolveSource(st, req.SourceSelector)
+	src, err := ResolveSource(ctx, st, req.SourceSelector)
 	if err != nil {
 		return AddResult{}, err
 	}
@@ -157,13 +155,13 @@ func Add(st Store, req AddRequest) (AddResult, error) {
 	return result, nil
 }
 
-func Remove(st Store, req RemoveRequest) (RemoveResult, error) {
+func Remove(ctx context.Context, st Store, req RemoveRequest) (RemoveResult, error) {
 	identifier := strings.TrimSpace(req.Identifier)
 	if identifier == "" {
 		return RemoveResult{}, opserr.Invalid(errors.New("identifier must not be empty"))
 	}
 
-	src, err := ResolveSource(st, req.SourceSelector)
+	src, err := ResolveSource(ctx, st, req.SourceSelector)
 	if err != nil {
 		return RemoveResult{}, err
 	}
@@ -205,38 +203,23 @@ func Remove(st Store, req RemoveRequest) (RemoveResult, error) {
 	return result, nil
 }
 
-func ResolveSource(st Store, selector SourceSelector) (*store.Source, error) {
-	account := strings.TrimSpace(selector.Account)
-	switch {
-	case selector.SourceID < 0 || (selector.sourceIDSet && selector.SourceID == 0):
-		return nil, opserr.Invalid(errors.New("source ID must be positive"))
-	case selector.SourceID > 0 && account != "":
-		return nil, opserr.Invalid(errors.New("account and source ID are mutually exclusive"))
-	case selector.SourceID > 0:
-		src, err := st.GetSourceByID(selector.SourceID)
-		if errors.Is(err, store.ErrSourceNotFound) {
-			return nil, opserr.NotFound(err)
-		}
-		if err != nil {
-			return nil, opserr.Internal(err)
-		}
-		return src, nil
-	case account == "":
-		return nil, opserr.Invalid(errors.New("account or source ID is required"))
-	default:
-		return resolveAccountSource(st, account)
+func ResolveSource(ctx context.Context, st Store, selector SourceSelector) (*store.Source, error) {
+	source, err := sourceops.ResolveExactOneContext(ctx, st, selector)
+	if err == nil || opserr.KindOf(err) != opserr.KindNotFound ||
+		selector.SourceIDSet || selector.SourceID != 0 || strings.TrimSpace(selector.Account) == "" {
+		return source, err
 	}
-}
 
-func resolveAccountSource(st Store, input string) (*store.Source, error) {
-	scope, err := collectionops.ResolveAccount(st, input)
-	if err != nil {
+	account := strings.TrimSpace(selector.Account)
+	_, collectionErr := st.GetCollectionByName(account)
+	switch {
+	case collectionErr == nil:
+		return nil, opserr.Invalid(fmt.Errorf("%q is a collection, not an account", account))
+	case errors.Is(collectionErr, store.ErrCollectionNotFound):
 		return nil, err
+	default:
+		return nil, opserr.Internal(fmt.Errorf("look up collection %q: %w", account, collectionErr))
 	}
-	if scope.Source == nil {
-		return nil, opserr.Invalid(fmt.Errorf("no primary account source found for %q", input))
-	}
-	return scope.Source, nil
 }
 
 // SplitSignalSet parses a stored source_signal field into a sorted slice.

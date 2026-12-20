@@ -3,8 +3,10 @@ package deletion
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"log"
@@ -16,8 +18,23 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
+	"go.kenn.io/kit/atomicfile"
 	"go.kenn.io/msgvault/internal/fileutil"
 )
+
+// Digest returns the canonical SHA-256 fingerprint of the complete serialized
+// manifest state used for execution confirmation.
+func (m *Manifest) Digest() (string, error) {
+	if err := m.ValidateVersion(); err != nil {
+		return "", err
+	}
+	data, err := json.Marshal(m, json.Deterministic(true), json.FormatNilSliceAsNull(true), json.FormatNilMapAsNull(true))
+	if err != nil {
+		return "", fmt.Errorf("marshal manifest digest: %w", err)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
 
 // Status represents the state of a deletion batch.
 type Status string
@@ -48,6 +65,7 @@ type Filters struct {
 	SenderDomains []string `json:"sender_domains,omitempty"`
 	Recipients    []string `json:"recipients,omitempty"`
 	Labels        []string `json:"labels,omitempty"`
+	ListIDs       []string `json:"list_ids,omitempty"`
 	After         string   `json:"after,omitempty"`  // ISO date
 	Before        string   `json:"before,omitempty"` // ISO date
 	Account       string   `json:"account,omitempty"`
@@ -76,26 +94,63 @@ type Execution struct {
 	Succeeded          int        `json:"succeeded"`
 	Failed             int        `json:"failed"`
 	FailedIDs          []string   `json:"failed_ids,omitempty"`
+	TombstoneIDs       []string   `json:"tombstone_ids,omitempty"`
 	LastProcessedIndex int        `json:"last_processed_index"` // For resumability
+}
+
+// SourceReference is the durable identity of the one source a deletion batch
+// targets. Type and Identifier are portable across archives; ID is a local
+// snapshot used for diagnostics and fast-path validation.
+type SourceReference struct {
+	ID         int64  `json:"id"`
+	Type       string `json:"type"`
+	Identifier string `json:"identifier"`
 }
 
 // Manifest represents a deletion batch.
 type Manifest struct {
-	Version     int        `json:"version"`
-	ID          string     `json:"id"`
-	CreatedAt   time.Time  `json:"created_at"`
-	CreatedBy   string     `json:"created_by"` // "tui", "cli", "api"
-	Description string     `json:"description"`
-	Filters     Filters    `json:"filters"`
-	Summary     *Summary   `json:"summary,omitempty"`
-	GmailIDs    []string   `json:"gmail_ids"`
-	Status      Status     `json:"status"`
-	Execution   *Execution `json:"execution,omitempty"`
-	// RawFilter records the serialized HTTP API staging request fields for
-	// provenance — Filters cannot represent every request field
-	// (sender_name, recipient_name, source_id). Absent on manifests created
-	// by the TUI/CLI.
-	RawFilter json.RawMessage `json:"raw_filter,omitempty"`
+	Version     int              `json:"version"`
+	ID          string           `json:"id"`
+	CreatedAt   time.Time        `json:"created_at"`
+	CreatedBy   string           `json:"created_by"` // "tui", "cli", "api"
+	Description string           `json:"description"`
+	Filters     Filters          `json:"filters"`
+	Summary     *Summary         `json:"summary,omitzero" nullable:"false"`
+	GmailIDs    []string         `json:"gmail_ids"`
+	Status      Status           `json:"status"`
+	Execution   *Execution       `json:"execution,omitzero" nullable:"false"`
+	Source      *SourceReference `json:"source,omitzero" nullable:"false"`
+	// RawFilter records the serialized staging criteria for provenance. Filters
+	// cannot represent every request field (search query, sender_name,
+	// recipient_name, source_id), so API and all-match TUI staging preserve the
+	// complete input here. It remains absent for explicit TUI/CLI selections.
+	RawFilter jsontext.Value `json:"raw_filter,omitzero"`
+}
+
+// NewManifestForSource creates a source-bound version-2 manifest.
+func NewManifestForSource(description string, gmailIDs []string, source SourceReference) *Manifest {
+	manifest := NewManifest(description, gmailIDs)
+	manifest.Version = 2
+	manifest.Source = &source
+	return manifest
+}
+
+// ValidateVersion enforces the manifest-version/source contract.
+func (m *Manifest) ValidateVersion() error {
+	switch m.Version {
+	case 1:
+		if m.Source != nil {
+			return errors.New("version 1 manifest must not contain a source reference")
+		}
+		return nil
+	case 2:
+		if m.Source == nil || m.Source.ID <= 0 || strings.TrimSpace(m.Source.Type) == "" || strings.TrimSpace(m.Source.Identifier) == "" {
+			return errors.New("version 2 manifest requires a complete source reference")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported manifest version %d", m.Version)
+	}
 }
 
 // NewManifest creates a new deletion manifest.
@@ -180,6 +235,10 @@ func sanitizeForFilename(s string) string {
 
 // LoadManifest reads a manifest from a JSON file.
 func LoadManifest(path string) (*Manifest, error) {
+	journal, err := os.ReadFile(journalPath(path))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	// codeql[go/path-injection] -- manifest paths are explicit local CLI
 	// inputs from the privileged user, not a security boundary.
 	data, err := os.ReadFile(path)
@@ -191,12 +250,19 @@ func LoadManifest(path string) (*Manifest, error) {
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, err
 	}
+	if err := m.ValidateVersion(); err != nil {
+		return nil, err
+	}
 
+	applyJournal(&m, journal)
 	return &m, nil
 }
 
 // Save writes the manifest to a JSON file.
 func (m *Manifest) Save(path string) error {
+	if err := m.ValidateVersion(); err != nil {
+		return err
+	}
 	// Ensure parent directory exists
 	//
 	// codeql[go/path-injection] -- manifest paths are explicit local CLI
@@ -205,7 +271,7 @@ func (m *Manifest) Save(path string) error {
 		return err
 	}
 
-	data, err := json.MarshalIndent(m, "", "  ")
+	data, err := json.Marshal(m, jsontext.WithIndent("  "), json.Deterministic(true), json.FormatNilSliceAsNull(true), json.FormatNilMapAsNull(true))
 	if err != nil {
 		return err
 	}
@@ -328,54 +394,44 @@ func (m *Manager) acquireManifestLock(id string) (*flock.Flock, error) {
 	return lock, nil
 }
 
-// writeManifestAtomic serializes manifest and publishes it at path via a
-// temp-file + os.Rename, so a reader never observes an empty or partially
-// written file: the previous contents at path remain intact until the rename
-// atomically replaces them. The temp file is written in the destination
-// directory (same filesystem, required for an atomic rename) and removed on any
-// error so no ".tmp" file is left behind. Callers must hold the per-manifest
-// lock and verify the destination's presence under that lock; the rename then
-// replaces the existing file rather than resurrecting a moved one.
-func writeManifestAtomic(manifest *Manifest, path string) (retErr error) {
-	data, err := json.MarshalIndent(manifest, "", "  ")
+// writeManifestAtomic serializes manifest and atomically replaces path through
+// SecureReplaceFile. Readers see complete contents, and a symlink or junction at
+// path is refused. Callers must hold the per-manifest lock and verify the
+// destination's presence under that lock to avoid resurrecting a moved manifest.
+func writeManifestAtomic(manifest *Manifest, path string) error {
+	data, err := json.Marshal(manifest, jsontext.WithIndent("  "), json.Deterministic(true), json.FormatNilSliceAsNull(true), json.FormatNilMapAsNull(true))
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".manifest-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp manifest: %w", err)
-	}
-	tmpPath := tmp.Name()
-	defer func() {
-		if retErr != nil {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp manifest: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp manifest: %w", err)
-	}
-	if err := fileutil.SecureChmod(tmpPath, 0600); err != nil {
-		return fmt.Errorf("protect temp manifest: %w", err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := fileutil.SecureReplaceFile(path, data, 0o600); err != nil {
 		return fmt.Errorf("publish manifest: %w", err)
 	}
+	removeCheckpointJournal(path, manifest.ID, "published")
 	return nil
 }
 
-// WriteInProgressCheckpoint persists the manifest's current execution progress
-// to in_progress/<id>.json under the per-manifest lock. It serializes with
-// CancelManifest and FinalizeInProgress so a checkpoint can never race a cancel
-// rename: while the lock is held, cancel cannot move the file, so the atomic
-// temp+rename write below replaces the verified-present destination without
-// tearing it or resurrecting a moved record. If the manifest is no longer in
-// in_progress/ (a cancel already moved it), it returns ErrManifestCancelled and
-// writes nothing.
-func (m *Manager) WriteInProgressCheckpoint(manifest *Manifest, id string) error {
+func removeCheckpointJournal(path, id, action string) {
+	if err := os.Remove(journalPath(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("WARNING: %s manifest %s but could not remove checkpoint journal: %v",
+			action, id, err)
+	}
+}
+
+// WriteInProgressCheckpoint appends progress under the cancellation lock.
+func (m *Manager) WriteInProgressCheckpoint(manifest *Manifest, id string, failedFrom int) error {
+	return m.writeInProgress(id, func(path string) error {
+		return appendCheckpoint(manifest, path, failedFrom)
+	})
+}
+
+// WriteInProgressManifest publishes the full terminal state under the cancellation lock.
+func (m *Manager) WriteInProgressManifest(manifest *Manifest, id string) error {
+	return m.writeInProgress(id, func(path string) error {
+		return writeManifestAtomic(manifest, path)
+	})
+}
+
+func (m *Manager) writeInProgress(id string, write func(string) error) error {
 	lock, err := m.acquireManifestLock(id)
 	if err != nil {
 		return err
@@ -389,7 +445,7 @@ func (m *Manager) WriteInProgressCheckpoint(manifest *Manifest, id string) error
 		}
 		return fmt.Errorf("stat in-progress manifest %s: %w", id, err)
 	}
-	return writeManifestAtomic(manifest, path)
+	return write(path)
 }
 
 // FinalizeInProgress atomically claims in_progress/<id>.json into a terminal
@@ -422,7 +478,7 @@ func (m *Manager) FinalizeInProgress(id string, target Status) error {
 	}
 	fromPath := filepath.Join(m.dirForStatus(StatusInProgress), id+".json")
 	toPath := filepath.Join(m.dirForStatus(target), id+".json")
-	if err := os.Rename(fromPath, toPath); err != nil {
+	if err := atomicfile.Replace(fromPath, toPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ErrManifestCancelled
 		}
@@ -481,6 +537,12 @@ func (m *Manager) FinalizeInProgress(id string, target Status) error {
 // ErrManifestCancelled). Only one manifest's lock is ever held at a time, so
 // there is no lock-ordering cycle to deadlock on.
 func (m *Manager) ClaimManifest(id string, method Method) (*Manifest, error) {
+	return m.ClaimManifestWithDigest(id, method, "")
+}
+
+// ClaimManifestWithDigest claims a manifest only if its complete persisted
+// state still matches the state confirmed by the caller.
+func (m *Manager) ClaimManifestWithDigest(id string, method Method, expectedDigest string) (*Manifest, error) {
 	if err := ValidateManifestID(id); err != nil {
 		return nil, err
 	}
@@ -499,6 +561,9 @@ func (m *Manager) ClaimManifest(id string, method Method) (*Manifest, error) {
 	manifest, err := LoadManifest(inProgressPath)
 	switch {
 	case err == nil:
+		if err := requireManifestDigest(manifest, expectedDigest); err != nil {
+			return nil, err
+		}
 		return m.resumeClaimedManifest(manifest, inProgressPath, method)
 	case !errors.Is(err, os.ErrNotExist):
 		return nil, fmt.Errorf("load in-progress manifest %s: %w", id, err)
@@ -519,12 +584,29 @@ func (m *Manager) ClaimManifest(id string, method Method) (*Manifest, error) {
 	manifest, err = LoadManifest(pendingPath)
 	switch {
 	case err == nil:
+		if err := requireManifestDigest(manifest, expectedDigest); err != nil {
+			return nil, err
+		}
 		return m.claimPendingManifest(manifest, pendingPath, inProgressPath, method)
 	case !errors.Is(err, os.ErrNotExist):
 		return nil, fmt.Errorf("load pending manifest %s: %w", id, err)
 	}
 
 	return nil, fmt.Errorf("manifest %s not found", id)
+}
+
+func requireManifestDigest(manifest *Manifest, expected string) error {
+	if expected == "" {
+		return nil
+	}
+	actual, err := manifest.Digest()
+	if err != nil {
+		return err
+	}
+	if actual != expected {
+		return errors.New("staged deletion manifest changed since confirmation")
+	}
+	return nil
 }
 
 // resumeClaimedManifest handles the ClaimManifest resume branch: the manifest
@@ -536,6 +618,16 @@ func (m *Manager) ClaimManifest(id string, method Method) (*Manifest, error) {
 // freshly-initialized Execution changed, republished so the on-disk record
 // matches what is returned in memory.
 func (m *Manager) resumeClaimedManifest(manifest *Manifest, inProgressPath string, method Method) (*Manifest, error) {
+	if manifest.Status == StatusCompleted || manifest.Status == StatusFailed {
+		// Republishing as in_progress would make superseded records apply again.
+		path := journalPath(inProgressPath)
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("cannot resume %s: %w", manifest.ID, err)
+		}
+		if err := atomicfile.SyncDir(filepath.Dir(path)); err != nil {
+			return nil, fmt.Errorf("cannot resume %s: %w", manifest.ID, err)
+		}
+	}
 	needsWrite := manifest.Status != StatusInProgress
 	if manifest.Execution == nil {
 		manifest.Execution = &Execution{StartedAt: time.Now(), Method: method}
@@ -816,7 +908,7 @@ func (m *Manager) MoveManifest(id string, fromStatus, toStatus Status) error {
 
 	fromPath := filepath.Join(m.dirForStatus(fromStatus), id+".json")
 	toPath := filepath.Join(m.dirForStatus(toStatus), id+".json")
-	return os.Rename(fromPath, toPath)
+	return atomicfile.Replace(fromPath, toPath)
 }
 
 // CancelManifest moves a pending or in-progress manifest to the
@@ -882,7 +974,7 @@ func (m *Manager) cancelManifestLocked(id string) error {
 			return fmt.Errorf("reload manifest %s after move: %w", id, err)
 		}
 		manifest.Status = StatusCancelled
-		if err := manifest.Save(toPath); err != nil {
+		if err := writeManifestAtomic(manifest, toPath); err != nil {
 			return fmt.Errorf("update inline status for %s: %w", id, err)
 		}
 		return nil

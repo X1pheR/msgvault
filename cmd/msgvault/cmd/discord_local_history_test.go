@@ -41,9 +41,7 @@ func TestSDDDLE019ReadOnlyHistoryConsumer(t *testing.T) {
 	_, err = discord.NewImporter(st, nil).ImportObservations(t.Context(), discord.ObservationImportOptions{SourceIdentifier: "700", Reader: &input})
 	require.NoError(err)
 	require.NoError(st.Close())
-	originalConfig := cfg
-	cfg = &config.Config{Data: config.DataConfig{DataDir: dir}}
-	t.Cleanup(func() { cfg = originalConfig })
+	testConfig := &config.Config{Data: config.DataConfig{DataDir: dir}}
 	for _, tc := range []struct {
 		source, message string
 		count           int
@@ -51,6 +49,7 @@ func TestSDDDLE019ReadOnlyHistoryConsumer(t *testing.T) {
 		{"700", "900", 1}, {"700", "901", 0}, {"701", "900", 0},
 	} {
 		command := newDiscordLocalHistoryCmd()
+		command.SetContext(testInvocationContext(t.Context(), testConfig, invocationOptions{}))
 		var output bytes.Buffer
 		command.SetOut(&output)
 		require.NoError(command.RunE(command, []string{tc.source, tc.message}))
@@ -63,8 +62,8 @@ func TestSDDDLE019ReadOnlyHistoryConsumer(t *testing.T) {
 	require.NoError(err)
 	defer func() { require.NoError(check.Close()) }()
 	var count int
-	require.NoError(check.DB().QueryRow("SELECT COUNT(*) FROM discord_local_versions").Scan(&count))
+	require.NoError(check.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM discord_local_versions").Scan(&count))
 	assert.Equal(1, count)
-	_, err = check.DB().Exec("DELETE FROM discord_local_versions")
+	_, err = check.DB().ExecContext(t.Context(), "DELETE FROM discord_local_versions")
 	require.Error(err)
 }

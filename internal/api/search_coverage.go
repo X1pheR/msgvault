@@ -41,7 +41,7 @@ type SearchCoverageResponse struct {
 	EligibleCount     int64                  `json:"eligible_count"`
 	EmbeddedCount     int64                  `json:"embedded_count"`
 	Percentage        float64                `json:"percentage"`
-	VectorGeneration  *int64                 `json:"vector_generation,omitempty"`
+	VectorGeneration  *int64                 `json:"vector_generation,omitzero" nullable:"false"`
 	VectorFingerprint string                 `json:"vector_fingerprint,omitempty"`
 	CacheRevision     string                 `json:"cache_revision"`
 	Status            SearchCoverageStatus   `json:"status" enum:"disabled,initializing,stale,incomplete,unavailable,ready"`
@@ -55,6 +55,7 @@ func (s *Server) registerSearchCoverageRoute(api huma.API) {
 	op.RequestBody = jsonRequestBodyFor[SearchCoverageRequest](api)
 	op.Responses = jsonResponsesFor[SearchCoverageResponse](api)
 	addErrorResponses(api, op.Responses, http.StatusBadRequest, http.StatusServiceUnavailable)
+	op.Responses[httpStatusKey(http.StatusServiceUnavailable)] = exploreUnavailableResponseFor(api)
 	registerRawHumaRoute(api, op, s.handleSearchCoverage)
 }
 
@@ -78,7 +79,7 @@ func (s *Server) handleSearchCoverage(w http.ResponseWriter, r *http.Request) {
 	ctx = semanticCoverageContext(ctx, cfg.Embed.Scope.BuildScope())
 	explorer, ok := s.queryEngineForContext(r.Context()).(query.Explorer)
 	if !ok {
-		writeExploreUnavailable(w, query.CacheAbsent)
+		s.writeExploreUnavailable(r.Context(), w, query.CacheAbsent)
 		return
 	}
 	response := SearchCoverageResponse{
@@ -109,7 +110,7 @@ func (s *Server) handleSearchCoverage(w http.ResponseWriter, r *http.Request) {
 		Explore: query.ExploreRequest{Context: ctx}, IncludedKeys: []string{},
 	})
 	if err != nil {
-		s.writeExploreError(w, err)
+		s.writeExploreError(r.Context(), w, err)
 		return
 	}
 	contextHash := searchCoverageContextHash(ctx)
@@ -141,10 +142,10 @@ func (s *Server) handleSearchCoverage(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, response)
 			return
 		}
-		s.writeExploreError(w, err)
+		s.writeExploreError(r.Context(), w, err)
 		return
 	}
-	currentStatus, _, current, _ := resolveSearchCoverageGeneration(
+	currentStatus, _, current, _ := s.resolveSearchCoverageGeneration(
 		r.Context(), backend, cfg, coverage.resolvedStatus, coverage.detail,
 	)
 	if !sameCoverageGeneration(coverage.resolvedStatus, *generation, currentStatus, current) {
@@ -178,12 +179,17 @@ func (s *Server) resolveSearchCoverageState(
 	backend vector.Backend,
 	cfg vector.Config,
 ) searchCoverageState {
-	s.refreshVectorStatusIfStale(ctx)
+	// Run the throttled revalidations before reading the status: the UI
+	// polls this endpoint, so on a daemon whose embed job never runs (empty
+	// cron, run_after_sync=false) coverage would otherwise keep reporting
+	// "ready" computed from obsolete startup source IDs until some vector
+	// search happened to trigger the preflight.
+	s.refreshVectorStatus(ctx)
 	status, detail := s.VectorStatus()
 	backendStatus := coverageStatusForVectorStatus(status)
 	state := searchCoverageState{status: backendStatus, detail: detail, resolvedStatus: backendStatus}
 	if backend != nil && backendStatus != SearchCoverageDisabled && backendStatus != SearchCoverageUnavailable {
-		state.status, state.detail, state.generation, state.fullBuildAvailable = resolveSearchCoverageGeneration(
+		state.status, state.detail, state.generation, state.fullBuildAvailable = s.resolveSearchCoverageGeneration(
 			ctx, backend, cfg, backendStatus, detail,
 		)
 		state.resolvedStatus = state.status
@@ -249,11 +255,11 @@ func searchCoverageContextHash(ctx query.Context) string {
 	}
 	return hashCanonicalValue(struct {
 		Context  query.Context `json:"context"`
-		Identity *identityKey  `json:"identity,omitempty"`
+		Identity *identityKey  `json:"identity,omitzero" nullable:"false"`
 	}{Context: ctx, Identity: identity}, false)
 }
 
-func resolveSearchCoverageGeneration(
+func (s *Server) resolveSearchCoverageGeneration(
 	ctx context.Context,
 	backend vector.Backend,
 	cfg vector.Config,
@@ -276,14 +282,12 @@ func resolveSearchCoverageGeneration(
 	}
 	switch {
 	case errors.Is(err, vector.ErrIndexStale):
-		active, activeErr := backend.ActiveGeneration(ctx)
-		if activeErr != nil {
-			return SearchCoverageUnavailable, "The active vector generation could not be read", nil, false
-		}
+		s.MarkVectorIndexStale(ctx, err)
+		_, detail = s.VectorStatus()
 		building, buildingErr := backend.BuildingGeneration(ctx)
 		fullBuildAvailable := buildingErr == nil && (building == nil ||
 			expectedFingerprint == "" || building.Fingerprint == expectedFingerprint)
-		return SearchCoverageStale, err.Error(), &active, fullBuildAvailable
+		return SearchCoverageStale, detail, &generation, fullBuildAvailable && cachedStaleAdvice(detail) == vectorRebuildAdvice
 	case errors.Is(err, vector.ErrIndexBuilding):
 		building, buildingErr := backend.BuildingGeneration(ctx)
 		if buildingErr != nil || building == nil {
@@ -314,31 +318,58 @@ func sameCoverageGeneration(
 		got.MessageCount == want.MessageCount
 }
 
+// noSemanticEligibleMessageType is an impossible message type: forcing it
+// into a context guarantees an empty eligible population without touching
+// any other predicate.
+const noSemanticEligibleMessageType = "\x00no-semantic-eligible-message-type"
+
 func semanticCoverageContext(ctx query.Context, scope vector.BuildScope) query.Context {
 	// Vector generations cover only active archive messages.
 	if ctx.Deletion == query.DeletionDeleted {
-		ctx.MessageTypes = []string{"\x00no-semantic-eligible-message-type"}
+		ctx.MessageTypes = []string{noSemanticEligibleMessageType}
 		ctx.Deletion = query.DeletionActive
 		return ctx
 	}
 	ctx.Deletion = query.DeletionActive
-	if scope.IsEmpty() {
-		return ctx
-	}
-	if len(ctx.MessageTypes) == 0 {
-		ctx.MessageTypes = slices.Clone(scope.MessageTypes)
-		return ctx
-	}
-	eligible := make([]string, 0, len(ctx.MessageTypes))
-	for _, messageType := range ctx.MessageTypes {
-		if scope.ContainsMessageType(strings.ToLower(messageType)) {
-			eligible = append(eligible, messageType)
+	if len(scope.MessageTypes) > 0 {
+		if len(ctx.MessageTypes) == 0 {
+			ctx.MessageTypes = slices.Clone(scope.MessageTypes)
+		} else {
+			eligible := make([]string, 0, len(ctx.MessageTypes))
+			for _, messageType := range ctx.MessageTypes {
+				if scope.ContainsMessageType(strings.ToLower(messageType)) {
+					eligible = append(eligible, messageType)
+				}
+			}
+			if len(eligible) == 0 {
+				eligible = []string{noSemanticEligibleMessageType}
+			}
+			ctx.MessageTypes = eligible
 		}
 	}
-	if len(eligible) == 0 {
-		eligible = []string{"\x00no-semantic-eligible-message-type"}
+	if len(scope.SourceIDs) > 0 {
+		if len(ctx.SourceIDs) == 0 {
+			ctx.SourceIDs = slices.Clone(scope.SourceIDs)
+		} else {
+			eligible := make([]int64, 0, len(ctx.SourceIDs))
+			for _, id := range ctx.SourceIDs {
+				if scope.ContainsSource(id) {
+					eligible = append(eligible, id)
+				}
+			}
+			if len(eligible) == 0 {
+				// The source predicate cannot be rewritten to an empty
+				// sentinel: an identity filter pins Identity.SourceID to
+				// the selected source and the query validator rejects any
+				// divergence from ctx.SourceIDs. Force the empty
+				// intersection through the message-type sentinel instead
+				// and leave the sources untouched.
+				ctx.MessageTypes = []string{noSemanticEligibleMessageType}
+				return ctx
+			}
+			ctx.SourceIDs = eligible
+		}
 	}
-	ctx.MessageTypes = eligible
 	return ctx
 }
 
@@ -373,7 +404,8 @@ func (s *Server) searchCoverageActions(
 		actions = append(actions, SearchCoverageActionRetry)
 	}
 	if fullBuildAvailable {
-		if _, ok := s.store.(CLIRunner); ok && s.cfg != nil && s.cfg.Vector.Enabled {
+		_, _, cfg := s.vectorComponents()
+		if _, ok := s.store.(CLIRunner); ok && s.cfg != nil && cfg.Enabled {
 			actions = append(actions, SearchCoverageActionBuildIndex)
 		}
 	}

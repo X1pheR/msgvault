@@ -1,11 +1,17 @@
 package daemonclient
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 )
+
+// DecodeCLIStream decodes a daemon CLI event stream without issuing or retrying a request.
+func DecodeCLIStream[T any](body io.Reader, operation string, handle func(T) (bool, error)) error {
+	return decodeCLIStream(body, operation, handle)
+}
 
 func decodeCLIStream[T any](
 	body io.Reader,
@@ -13,10 +19,10 @@ func decodeCLIStream[T any](
 	handle func(T) (complete bool, err error),
 ) error {
 	complete := false
-	dec := json.NewDecoder(body)
+	dec := jsontext.NewDecoder(body)
 	for {
 		var event T
-		err := dec.Decode(&event)
+		err := json.UnmarshalDecode(dec, &event)
 		if errors.Is(err, io.EOF) {
 			break
 		}

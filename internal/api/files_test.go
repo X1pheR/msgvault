@@ -23,6 +23,7 @@ import (
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil"
 	"go.kenn.io/msgvault/internal/testutil/storetest"
+	"go.kenn.io/msgvault/internal/vector/visual"
 )
 
 type fixedFileBlobStore struct{ content []byte }
@@ -41,6 +42,13 @@ func (s packedFileBlobStore) OpenStream(_ context.Context, hash string) (io.Read
 		return nil, 0, fmt.Errorf("open packed blob %s: %w", hash, os.ErrNotExist)
 	}
 	return io.NopCloser(bytes.NewReader(content)), int64(len(content)), nil
+}
+
+type countingFileBlobStore struct{ calls int }
+
+func (s *countingFileBlobStore) OpenStream(context.Context, string) (io.ReadCloser, int64, error) {
+	s.calls++
+	return nil, 0, os.ErrPermission
 }
 
 type fileSearchEngine struct {
@@ -71,6 +79,36 @@ type fileCatalogStore struct {
 	batchIDs   []int64
 }
 
+type clusterFileCatalogStoreBackend interface {
+	MessageStore
+	ClusterLookupStore
+	PersonProfileStore
+}
+
+type clusterFileCatalogStore struct {
+	clusterFileCatalogStoreBackend
+
+	files map[int64]store.FileMetadata
+}
+
+func (s *clusterFileCatalogStore) GetFileMetadata(_ context.Context, id int64) (*store.FileMetadata, error) {
+	file, ok := s.files[id]
+	if !ok {
+		return nil, nil //nolint:nilnil // not-found is the expected catalog contract
+	}
+	return &file, nil
+}
+
+func (s *clusterFileCatalogStore) GetFileMetadataBatch(_ context.Context, ids []int64) (map[int64]store.FileMetadata, error) {
+	result := make(map[int64]store.FileMetadata, len(ids))
+	for _, id := range ids {
+		if file, ok := s.files[id]; ok {
+			result[id] = file
+		}
+	}
+	return result, nil
+}
+
 func (s *fileCatalogStore) GetFileMetadata(_ context.Context, id int64) (*store.FileMetadata, error) {
 	file, ok := s.files[id]
 	if !ok {
@@ -92,12 +130,13 @@ func (s *fileCatalogStore) GetFileMetadataBatch(_ context.Context, ids []int64) 
 }
 
 func TestFilesSearchUsesAnalyticalQueryAndOneCatalogBatch(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	now := time.Date(2026, 7, 18, 12, 0, 0, 0, time.UTC)
 	engine := &fileSearchEngine{MockEngine: &querytest.MockEngine{}, result: &query.FileSearchResponse{
 		Files: []query.FileRow{
-			{ID: 1, Key: "file:1", EntryKey: "message:1", MessageID: 11, ConversationID: 21, OccurredAt: now, Filename: "local.png", MimeType: "image/png", MIMEFamily: query.FileMIMEImage},
+			{ID: 1, Key: "file:1", EntryKey: "message:1", MessageID: 11, SenderLabel: "Zoe Sender", ConversationID: 21, OccurredAt: now, Filename: "local.png", MimeType: "image/png", MIMEFamily: query.FileMIMEImage},
 			{ID: 2, Key: "file:2", EntryKey: "message:2", MessageID: 12, ConversationID: 22, OccurredAt: now, Filename: "remote.pdf", MimeType: "application/pdf", MIMEFamily: query.FileMIMEPDF},
 			{ID: 3, Key: "file:3", EntryKey: "message:3", MessageID: 13, ConversationID: 23, OccurredAt: now, Filename: "missing.bin"},
 			{ID: 4, Key: "file:4", EntryKey: "message:4", MessageID: 14, ConversationID: 24, OccurredAt: now, Filename: "metadata.txt"},
@@ -108,16 +147,17 @@ func TestFilesSearchUsesAnalyticalQueryAndOneCatalogBatch(t *testing.T) {
 	catalog := &fileCatalogStore{mockStore: &mockStore{}, files: map[int64]store.FileMetadata{
 		1: {ID: 1, MessageID: 11, ConversationID: 21, Filename: "local.png", MimeType: "image/png", ContentHash: hash, StoragePath: "aa/" + hash},
 		2: {ID: 2, MessageID: 12, ConversationID: 22, Filename: "remote.pdf", MimeType: "application/pdf", URL: "https://files.example/remote.pdf"},
-		3: {ID: 3, MessageID: 13, ConversationID: 23, Filename: "missing.bin", ContentHash: hash},
+		3: {ID: 3, MessageID: 13, ConversationID: 23, Filename: "missing.bin", ContentHash: strings.Repeat("cc", 32), StoragePath: ""},
 		4: {ID: 4, MessageID: 14, ConversationID: 24, Filename: "metadata.txt"},
 	}}
+	blobs := &countingFileBlobStore{}
 	srv := NewServerWithOptions(ServerOptions{
 		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
-		Store:  catalog, Engine: engine, Logger: testLogger(),
+		Store:  catalog, Engine: engine, Logger: testLogger(), BlobStore: blobs,
 	})
 
 	body := bytes.NewBufferString(`{"predicate":{"filters":[{"dimension":"source","values":["7"]}]},"filename_query":"report","mime_families":["image","pdf"],"sort":{"field":"size","direction":"asc"},"limit":25}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/files/search", body)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/files/search", body)
 	req.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	srv.Router().ServeHTTP(response, req)
@@ -128,19 +168,31 @@ func TestFilesSearchUsesAnalyticalQueryAndOneCatalogBatch(t *testing.T) {
 	requirements.Len(result.Files, 4)
 	assertions.Equal([]int64{1, 2, 3, 4}, catalog.batchIDs)
 	assertions.Equal(1, catalog.batchCalls)
-	assertions.Equal(FileContentLocal, result.Files[0].ContentState)
-	assertions.True(result.Files[0].ContentAvailable)
+	assertions.Zero(blobs.calls)
+	assertions.Equal("Zoe Sender", result.Files[0].SenderLabel)
+	assertions.Equal(FileContentState("unverified"), result.Files[0].ContentState)
+	assertions.Nil(result.Files[0].ContentAvailable)
 	assertions.Equal(FileContentURLOnly, result.Files[1].ContentState)
-	assertions.False(result.Files[1].ContentAvailable)
-	assertions.Equal(FileContentMissingBlob, result.Files[2].ContentState)
+	requirements.NotNil(result.Files[1].ContentAvailable)
+	assertions.False(*result.Files[1].ContentAvailable)
 	assertions.Equal(FileContentMetadataOnly, result.Files[3].ContentState)
+	requirements.NotNil(result.Files[3].ContentAvailable)
+	assertions.False(*result.Files[3].ContentAvailable)
 	assertions.Equal([]int64{7}, engine.request.Explore.Context.SourceIDs)
 	assertions.Equal("report", engine.request.FilenameQuery)
 	assertions.Equal([]query.FileMIMEFamily{query.FileMIMEImage, query.FileMIMEPDF}, engine.request.MIMEFamilies)
 	assertions.Equal(query.SortSpec{Field: "size", Direction: "asc"}, engine.request.Sort)
+
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/files/search", bytes.NewBufferString(`{"predicate":{}}`))
+	request.Header.Set("Content-Type", "application/json")
+	response = httptest.NewRecorder()
+	srv.Router().ServeHTTP(response, request)
+	requirements.Equal(http.StatusOK, response.Code, response.Body.String())
+	assertions.False(engine.request.Explore.SentOnly)
 }
 
 func TestFileAdaptersResolveIdentityFilterOncePerRequest(t *testing.T) {
+	t.Parallel()
 	t.Run("search", func(t *testing.T) {
 		requirements := require.New(t)
 		assertions := assert.New(t)
@@ -185,6 +237,7 @@ func TestFileAdaptersResolveIdentityFilterOncePerRequest(t *testing.T) {
 }
 
 func TestFileSearchRejectsUnconfirmedOrSourceMismatchedIdentity(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name       string
 		identifier string
@@ -228,6 +281,7 @@ func TestFileSearchRejectsUnconfirmedOrSourceMismatchedIdentity(t *testing.T) {
 // timeline report, so files attached only to a linked alias's messages are
 // found. An unlinked participant stays scoped to its own ID.
 func TestPersonFilesSearchWidensScopeToIdentityCluster(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	st := testutil.NewTestStore(t)
@@ -248,8 +302,8 @@ func TestPersonFilesSearchWidensScopeToIdentityCluster(t *testing.T) {
 		Store:  st, Engine: engine, Logger: testLogger(),
 	})
 	search := func(participantID int64) {
-		request := httptest.NewRequest(http.MethodPost,
-			fmt.Sprintf("/api/v1/people/%d/files/search", participantID), bytes.NewBufferString(`{"predicate":{}}`))
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+			fmt.Sprintf("/api/v1/participants/%d/files/search", participantID), bytes.NewBufferString(`{"predicate":{}}`))
 		request.Header.Set("Content-Type", "application/json")
 		response := httptest.NewRecorder()
 		srv.Router().ServeHTTP(response, request)
@@ -257,45 +311,217 @@ func TestPersonFilesSearchWidensScopeToIdentityCluster(t *testing.T) {
 	}
 
 	search(primary)
-	assertions.ElementsMatch([]int64{primary, secondary}, engine.request.Explore.Context.ParticipantIDs,
+	assertions.True(engine.request.Explore.SentOnly)
+	requirements.NotNil(engine.request.Person)
+	assertions.ElementsMatch([]int64{primary, secondary}, engine.request.Person.ParticipantIDs,
 		"a linked participant's files search must scope to every cluster member")
+	assertions.Equal([]query.PersonFileDirection{
+		query.PersonFileFromPerson, query.PersonFileToPerson, query.PersonFileGroup,
+	}, engine.request.Person.Directions)
+	assertions.True(engine.request.Person.IncludeUnclassifiedRosterRows,
+		"an omitted direction preserves roster-only rows from unclassified conversations")
+	assertions.Empty(engine.request.Explore.Context.ParticipantIDs,
+		"the exact person scope must not degrade into the broad participant filter")
 
 	search(secondary)
-	assertions.ElementsMatch([]int64{primary, secondary}, engine.request.Explore.Context.ParticipantIDs,
+	requirements.NotNil(engine.request.Person)
+	assertions.ElementsMatch([]int64{primary, secondary}, engine.request.Person.ParticipantIDs,
 		"any cluster member resolves the same scope")
 
+	_, err = st.UnlinkParticipants(primary, secondary)
+	requirements.NoError(err)
+	search(primary)
+	requirements.NotNil(engine.request.Person)
+	assertions.Equal([]int64{primary}, engine.request.Person.ParticipantIDs,
+		"splitting identities updates gallery membership without moving files")
+
 	search(solo)
-	assertions.Equal([]int64{solo}, engine.request.Explore.Context.ParticipantIDs,
+	requirements.NotNil(engine.request.Person)
+	assertions.Equal([]int64{solo}, engine.request.Person.ParticipantIDs,
 		"an unlinked participant stays scoped to its own ID")
 }
 
+func TestPersonFilesSearchUsesOnePopulationForDurableAndParticipantReferences(t *testing.T) {
+	t.Parallel()
+	requirements := require.New(t)
+	assertions := assert.New(t)
+	st := testutil.NewTestStore(t)
+	primary, err := st.EnsureParticipant("scope-primary@example.test", "Primary", "example.test")
+	requirements.NoError(err)
+	secondary, err := st.EnsureParticipant("scope-secondary@example.test", "Secondary", "example.test")
+	requirements.NoError(err)
+	_, err = st.LinkParticipants(primary, secondary)
+	requirements.NoError(err)
+	person, created, err := st.CreatePersonFromParticipant(primary)
+	requirements.NoError(err)
+	requirements.True(created)
+	_, err = st.UnlinkParticipants(primary, secondary)
+	requirements.NoError(err)
+
+	engine := &fileSearchEngine{MockEngine: &querytest.MockEngine{}, result: &query.FileSearchResponse{
+		Files: []query.FileRow{}, TotalCount: 0, CacheRevision: "cache-person-files",
+	}}
+	srv := NewServerWithOptions(ServerOptions{
+		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+		Store:  st, Engine: engine, Logger: testLogger(),
+	})
+	search := func(path string) []int64 {
+		response := postExploreJSON(t, srv, path, `{"predicate":{},"directions":["from_person"]}`)
+		requirements.Equal(http.StatusOK, response.Code, response.Body.String())
+		requirements.NotNil(engine.request.Person)
+		return append([]int64(nil), engine.request.Person.ParticipantIDs...)
+	}
+
+	durableIDs := search(fmt.Sprintf("/api/v1/people/%d/files/search", person.ID))
+	participantIDs := search(fmt.Sprintf("/api/v1/participants/%d/files/search", primary))
+	assertions.Equal([]int64{primary, secondary}, durableIDs,
+		"a durable person keeps every explicit binding after its observed cluster splits")
+	assertions.Equal(durableIDs, participantIDs,
+		"a bound participant translates through the durable root instead of silently narrowing")
+}
+
+func TestPersonFilesSearchNormalizesDirectionsAndSerializesProvenance(t *testing.T) {
+	t.Parallel()
+	requirements := require.New(t)
+	assertions := assert.New(t)
+	st := testutil.NewTestStore(t)
+	person, err := st.EnsureParticipant("person@example.com", "Person", "example.com")
+	requirements.NoError(err)
+	now := time.Date(2026, 8, 15, 12, 0, 0, 0, time.UTC)
+	provenance := &query.PersonFileProvenance{
+		ParticipantIDs: []int64{person},
+		Roles: []query.PersonFileRole{
+			query.PersonFileRoleFrom, query.PersonFileRoleConversationMember,
+		},
+		Directions: []query.PersonFileDirection{query.PersonFileFromPerson, query.PersonFileGroup},
+	}
+	engine := &fileSearchEngine{MockEngine: &querytest.MockEngine{}, result: &query.FileSearchResponse{
+		Files: []query.FileRow{{
+			ID: 17, Key: "file:17", EntryKey: "message:11", MessageID: 11, ConversationID: 21,
+			OccurredAt: now, Filename: "photo.png", MimeType: "image/png", MIMEFamily: query.FileMIMEImage,
+			PersonProvenance: provenance,
+		}},
+		TotalCount: 1, CacheRevision: "cache-person-files",
+	}}
+	catalog := &clusterFileCatalogStore{clusterFileCatalogStoreBackend: st, files: map[int64]store.FileMetadata{
+		17: {ID: 17, MessageID: 11, ConversationID: 21, Filename: "photo.png", MimeType: "image/png"},
+	}}
+	srv := NewServerWithOptions(ServerOptions{
+		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+		Store:  catalog, Engine: engine, Logger: testLogger(),
+	})
+
+	response := postExploreJSON(t, srv,
+		fmt.Sprintf("/api/v1/participants/%d/files/search", person), `{
+			"predicate":{},"directions":["group","from_person","group","to_person"]
+		}`)
+	requirements.Equal(http.StatusOK, response.Code, response.Body.String())
+	requirements.NotNil(engine.request.Person)
+	assertions.Equal([]query.PersonFileDirection{
+		query.PersonFileFromPerson, query.PersonFileToPerson, query.PersonFileGroup,
+	}, engine.request.Person.Directions)
+	assertions.False(engine.request.Person.IncludeUnclassifiedRosterRows,
+		"explicit directions retain their exact typed scope")
+
+	var body PersonFileSearchHTTPResponse
+	requirements.NoError(json.Unmarshal(response.Body.Bytes(), &body))
+	requirements.Len(body.Files, 1)
+	assertions.Equal(*provenance, body.Files[0].PersonProvenance)
+	assertions.Equal(int64(17), body.Files[0].ID)
+
+	generic := postExploreJSON(t, srv, "/api/v1/files/search", `{"predicate":{}}`)
+	requirements.Equal(http.StatusOK, generic.Code, generic.Body.String())
+	assertions.NotContains(generic.Body.String(), "person_provenance",
+		"archive-wide files keep their existing response contract")
+}
+
+func TestPersonFilesSearchRejectsInvalidDirections(t *testing.T) {
+	t.Parallel()
+	st := testutil.NewTestStore(t)
+	person, err := st.EnsureParticipant("person@example.com", "Person", "example.com")
+	require.NoError(t, err)
+	srv := NewServerWithOptions(ServerOptions{
+		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}}, Store: st,
+		Engine: &fileSearchEngine{MockEngine: &querytest.MockEngine{}, result: &query.FileSearchResponse{}},
+		Logger: testLogger(),
+	})
+
+	response := postExploreJSON(t, srv,
+		fmt.Sprintf("/api/v1/participants/%d/files/search", person),
+		`{"predicate":{},"directions":["sideways"]}`)
+	assert.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	assert.Contains(t, response.Body.String(), "invalid_person_file_directions")
+}
+
+func TestPersonFilesCursorBindsDirectionsAndResolvedCluster(t *testing.T) {
+	t.Parallel()
+	requirements := require.New(t)
+	st := testutil.NewTestStore(t)
+	person, err := st.EnsureParticipant("person@example.com", "Person", "example.com")
+	requirements.NoError(err)
+	engine := &fileSearchEngine{MockEngine: &querytest.MockEngine{}, result: &query.FileSearchResponse{
+		Files:      []query.FileRow{{ID: 1, PersonProvenance: &query.PersonFileProvenance{}}},
+		TotalCount: 2, CacheRevision: "cache-person-files",
+	}}
+	catalog := &clusterFileCatalogStore{clusterFileCatalogStoreBackend: st, files: map[int64]store.FileMetadata{
+		1: {ID: 1},
+	}}
+	srv := NewServerWithOptions(ServerOptions{
+		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+		Store:  catalog, Engine: engine, Logger: testLogger(),
+	})
+	path := fmt.Sprintf("/api/v1/participants/%d/files/search", person)
+
+	firstResponse := postExploreJSON(t, srv, path,
+		`{"predicate":{},"directions":["from_person"],"limit":1}`)
+	requirements.Equal(http.StatusOK, firstResponse.Code, firstResponse.Body.String())
+	var first PersonFileSearchHTTPResponse
+	requirements.NoError(json.Unmarshal(firstResponse.Body.Bytes(), &first))
+	requirements.NotEmpty(first.NextCursor)
+
+	sameResponse := postExploreJSON(t, srv, path, fmt.Sprintf(
+		`{"predicate":{},"directions":["from_person"],"limit":1,"cursor":%q}`, first.NextCursor))
+	requirements.Equal(http.StatusOK, sameResponse.Code, sameResponse.Body.String())
+	assert.Equal(t, query.PageSpec{Limit: 1, Offset: 1}, engine.request.Page)
+
+	changedResponse := postExploreJSON(t, srv, path, fmt.Sprintf(
+		`{"predicate":{},"directions":["to_person"],"limit":1,"cursor":%q}`, first.NextCursor))
+	assert.Equal(t, http.StatusBadRequest, changedResponse.Code, changedResponse.Body.String())
+	assert.Contains(t, changedResponse.Body.String(), "invalid_cursor")
+}
+
 func TestFileMetadataNamesEveryContentStateAndContainingAuthorities(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	hash := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	catalog := &fileCatalogStore{mockStore: &mockStore{}, files: map[int64]store.FileMetadata{
-		1: {ID: 1, MessageID: 11, ConversationID: 21, Filename: "metadata.txt"},
-		2: {ID: 2, MessageID: 12, ConversationID: 22, Filename: "remote.txt", URL: "https://files.example/remote.txt"},
-		3: {ID: 3, MessageID: 13, ConversationID: 23, Filename: "missing.pdf", MimeType: "application/pdf", ContentHash: hash},
-		4: {ID: 4, MessageID: 14, ConversationID: 24, Filename: "local.png", MimeType: "image/png", ContentHash: hash, StoragePath: "bb/" + hash},
+		1: {ID: 1, MessageID: 11, MessageType: "email", ConversationID: 21, Filename: "metadata.txt"},
+		2: {ID: 2, MessageID: 12, MessageType: "imessage", ConversationID: 22, Filename: "remote.txt", URL: "https://files.example/remote.txt"},
+		3: {ID: 3, MessageID: 13, MessageType: "imessage", ConversationID: 23, Filename: "missing.pdf", MimeType: "application/pdf", ContentHash: strings.Repeat("cc", 32), StoragePath: "legacy/missing.pdf"},
+		4: {ID: 4, MessageID: 14, MessageType: "imessage", ConversationID: 24, Filename: "local.png", MimeType: "image/png", ContentHash: hash, StoragePath: "bb/" + hash},
 	}}
+	cfg := &config.Config{Server: config.ServerConfig{APIPort: 8080}, Data: config.DataConfig{DataDir: t.TempDir()}}
+	requirements.NoError(os.MkdirAll(filepath.Join(cfg.AttachmentsDir(), "bb"), 0o700))
+	requirements.NoError(os.WriteFile(filepath.Join(cfg.AttachmentsDir(), "bb", hash), []byte("png"), 0o600))
 	srv := NewServerWithOptions(ServerOptions{
-		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}}, Store: catalog,
+		Config: cfg, Store: catalog,
 		Engine: &querytest.MockEngine{}, Logger: testLogger(),
 	})
 
 	wants := []struct {
-		id        int
-		state     FileContentState
-		available bool
+		id          int
+		state       FileContentState
+		available   bool
+		messageType string
 	}{
-		{id: 1, state: FileContentMetadataOnly},
-		{id: 2, state: FileContentURLOnly},
-		{id: 3, state: FileContentMissingBlob},
-		{id: 4, state: FileContentLocal, available: true},
+		{id: 1, state: FileContentMetadataOnly, messageType: "email"},
+		{id: 2, state: FileContentURLOnly, messageType: "imessage"},
+		{id: 3, state: FileContentMissingBlob, messageType: "imessage"},
+		{id: 4, state: FileContentLocal, available: true, messageType: "imessage"},
 	}
 	for _, want := range wants {
-		request := httptest.NewRequest(http.MethodGet, "/api/v1/files/"+string(rune('0'+want.id)), nil)
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/files/"+string(rune('0'+want.id)), nil)
 		response := httptest.NewRecorder()
 		srv.Router().ServeHTTP(response, request)
 		requirements.Equal(http.StatusOK, response.Code, response.Body.String())
@@ -305,6 +531,7 @@ func TestFileMetadataNamesEveryContentStateAndContainingAuthorities(t *testing.T
 		assertions.Equal(want.available, metadata.ContentAvailable)
 		assertions.Equal(int64(10+want.id), metadata.MessageID)
 		assertions.Equal(int64(20+want.id), metadata.ConversationID)
+		assertions.Equal(want.messageType, metadata.MessageType)
 	}
 }
 
@@ -314,6 +541,7 @@ func TestFileMetadataNamesEveryContentStateAndContainingAuthorities(t *testing.T
 // source:<source-id>:message:<source-message-id> shape, so a metadata-only
 // file deep link can select the containing explore entry exactly.
 func TestGetFileEntryKeyMatchesExploreProducedKey(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	engine := newExploreDuckDBFixture(t)
@@ -328,7 +556,7 @@ func TestGetFileEntryKeyMatchesExploreProducedKey(t *testing.T) {
 		Store:  catalog, Engine: engine, Logger: testLogger(),
 	})
 
-	search := httptest.NewRequest(http.MethodPost, "/api/v1/files/search",
+	search := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/files/search",
 		bytes.NewBufferString(`{"predicate":{},"limit":10}`))
 	search.Header.Set("Content-Type", "application/json")
 	searchResponse := httptest.NewRecorder()
@@ -339,7 +567,7 @@ func TestGetFileEntryKeyMatchesExploreProducedKey(t *testing.T) {
 	requirements.Len(searched.Files, 2)
 
 	for _, file := range searched.Files {
-		metadata := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/files/%d", file.ID), nil)
+		metadata := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/api/v1/files/%d", file.ID), nil)
 		metadataResponse := httptest.NewRecorder()
 		srv.Router().ServeHTTP(metadataResponse, metadata)
 		requirements.Equal(http.StatusOK, metadataResponse.Code, metadataResponse.Body.String())
@@ -353,6 +581,7 @@ func TestGetFileEntryKeyMatchesExploreProducedKey(t *testing.T) {
 }
 
 func TestFileContentUsesSelectedAttachmentMetadata(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	hash := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -364,7 +593,7 @@ func TestFileContentUsesSelectedAttachmentMetadata(t *testing.T) {
 		Engine: &querytest.MockEngine{}, BlobStore: fixedFileBlobStore{content: []byte("png")}, Logger: testLogger(),
 	})
 
-	request := httptest.NewRequest(http.MethodGet, "/api/v1/files/7/content", nil)
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/files/7/content", nil)
 	response := httptest.NewRecorder()
 	srv.Router().ServeHTTP(response, request)
 
@@ -377,9 +606,9 @@ func TestFileContentUsesSelectedAttachmentMetadata(t *testing.T) {
 // TestPackedFileWithoutStoragePathDownloadsAndReportsAvailable is the
 // regression for packed attachments that carry only a content hash: the row
 // must resolve through the blob store, not be rejected as missing because its
-// storage path is empty — in the download, the metadata endpoint, and the
-// search listing's availability flag.
+// storage path is empty — in the download and metadata endpoint.
 func TestPackedFileWithoutStoragePathDownloadsAndReportsAvailable(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	hash := strings.Repeat("cd", 32)
@@ -387,53 +616,33 @@ func TestPackedFileWithoutStoragePathDownloadsAndReportsAvailable(t *testing.T) 
 	catalog := &fileCatalogStore{mockStore: &mockStore{}, files: map[int64]store.FileMetadata{
 		7: {ID: 7, MessageID: 11, ConversationID: 21, Filename: "packed.png", MimeType: "image/png", ContentHash: hash},
 	}}
-	engine := &fileSearchEngine{MockEngine: &querytest.MockEngine{}, result: &query.FileSearchResponse{
-		Files: []query.FileRow{{
-			ID: 7, Key: "file:7", EntryKey: "message:11", MessageID: 11, ConversationID: 21,
-			OccurredAt: time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC),
-			Filename:   "packed.png", MimeType: "image/png", MIMEFamily: query.FileMIMEImage,
-		}},
-		TotalCount: 1, CacheRevision: "cache-packed",
-	}}
 	srv := NewServerWithOptions(ServerOptions{
-		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}, Data: config.DataConfig{DataDir: t.TempDir()}},
-		Store:  catalog, Engine: engine,
+		Config:    &config.Config{Server: config.ServerConfig{APIPort: 8080}, Data: config.DataConfig{DataDir: t.TempDir()}},
+		Store:     catalog,
 		BlobStore: packedFileBlobStore{blobs: map[string][]byte{hash: packed}},
 		Logger:    testLogger(),
 	})
 
 	download := httptest.NewRecorder()
-	srv.Router().ServeHTTP(download, httptest.NewRequest(http.MethodGet, "/api/v1/files/7/content", nil))
+	srv.Router().ServeHTTP(download, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/files/7/content", nil))
 	requirements.Equal(http.StatusOK, download.Code, download.Body.String())
 	assertions.Equal("image/png", download.Header().Get("Content-Type"))
 	assertions.Equal(strconv.Itoa(len(packed)), download.Header().Get("Content-Length"))
 	assertions.Equal(string(packed), download.Body.String())
 
 	metadata := httptest.NewRecorder()
-	srv.Router().ServeHTTP(metadata, httptest.NewRequest(http.MethodGet, "/api/v1/files/7", nil))
+	srv.Router().ServeHTTP(metadata, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/files/7", nil))
 	requirements.Equal(http.StatusOK, metadata.Code, metadata.Body.String())
 	var decoded FileMetadataResponse
 	requirements.NoError(json.NewDecoder(metadata.Body).Decode(&decoded))
 	assertions.Equal(FileContentLocal, decoded.ContentState)
 	assertions.True(decoded.ContentAvailable)
-
-	search := httptest.NewRequest(http.MethodPost, "/api/v1/files/search", bytes.NewBufferString(`{"predicate":{}}`))
-	search.Header.Set("Content-Type", "application/json")
-	listing := httptest.NewRecorder()
-	srv.Router().ServeHTTP(listing, search)
-	requirements.Equal(http.StatusOK, listing.Code, listing.Body.String())
-	var searched FileSearchHTTPResponse
-	requirements.NoError(json.NewDecoder(listing.Body).Decode(&searched))
-	requirements.Len(searched.Files, 1)
-	assertions.Equal(FileContentLocal, searched.Files[0].ContentState)
-	assertions.True(searched.Files[0].ContentAvailable)
 }
 
-// TestPackedFileMissingBlobReportsMissingNotError covers a hash-only row whose
-// blob is truly absent from both the packed store and the loose layout: the
-// download must answer 404 file_content_unavailable, and the metadata must
-// classify the row missing_blob.
-func TestPackedFileMissingBlobReportsMissingNotError(t *testing.T) {
+// TestPackedFileMissingAndUnreadable distinguishes absent content from an
+// error opening content in the metadata response.
+func TestPackedFileMissingAndUnreadable(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	hash := strings.Repeat("ef", 32)
@@ -448,23 +657,34 @@ func TestPackedFileMissingBlobReportsMissingNotError(t *testing.T) {
 	})
 
 	download := httptest.NewRecorder()
-	srv.Router().ServeHTTP(download, httptest.NewRequest(http.MethodGet, "/api/v1/files/8/content", nil))
+	srv.Router().ServeHTTP(download, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/files/8/content", nil))
 	assertions.Equal(http.StatusNotFound, download.Code, download.Body.String())
 	assertions.Contains(download.Body.String(), "file_content_unavailable")
 
 	metadata := httptest.NewRecorder()
-	srv.Router().ServeHTTP(metadata, httptest.NewRequest(http.MethodGet, "/api/v1/files/8", nil))
+	srv.Router().ServeHTTP(metadata, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/files/8", nil))
 	requirements.Equal(http.StatusOK, metadata.Code, metadata.Body.String())
 	var decoded FileMetadataResponse
 	requirements.NoError(json.NewDecoder(metadata.Body).Decode(&decoded))
 	assertions.Equal(FileContentMissingBlob, decoded.ContentState)
 	assertions.False(decoded.ContentAvailable)
+
+	brokenStore := &countingFileBlobStore{}
+	srv = NewServerWithOptions(ServerOptions{
+		Config: &config.Config{Data: config.DataConfig{DataDir: t.TempDir()}}, Store: catalog,
+		BlobStore: brokenStore, Logger: testLogger(),
+	})
+	unreadable := httptest.NewRecorder()
+	srv.Router().ServeHTTP(unreadable, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/files/8", nil))
+	assertions.Equal(http.StatusInternalServerError, unreadable.Code)
+	assertions.Equal(1, brokenStore.calls)
 }
 
 // TestLegacyLooseFileWithRecordedPathStillDownloads keeps the legacy loose-row
 // contract: when the packed store misses and the loose content-addressed path
 // is absent, the recorded storage path still serves the bytes.
 func TestLegacyLooseFileWithRecordedPathStillDownloads(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	hash := strings.Repeat("ab", 32)
@@ -483,13 +703,13 @@ func TestLegacyLooseFileWithRecordedPathStillDownloads(t *testing.T) {
 	})
 
 	download := httptest.NewRecorder()
-	srv.Router().ServeHTTP(download, httptest.NewRequest(http.MethodGet, "/api/v1/files/9/content", nil))
+	srv.Router().ServeHTTP(download, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/files/9/content", nil))
 	requirements.Equal(http.StatusOK, download.Code, download.Body.String())
 	assertions.Equal("application/pdf", download.Header().Get("Content-Type"))
 	assertions.Equal(string(loose), download.Body.String())
 
 	metadata := httptest.NewRecorder()
-	srv.Router().ServeHTTP(metadata, httptest.NewRequest(http.MethodGet, "/api/v1/files/9", nil))
+	srv.Router().ServeHTTP(metadata, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/files/9", nil))
 	requirements.Equal(http.StatusOK, metadata.Code, metadata.Body.String())
 	var decoded FileMetadataResponse
 	requirements.NoError(json.NewDecoder(metadata.Body).Decode(&decoded))
@@ -504,6 +724,7 @@ func TestLegacyLooseFileWithRecordedPathStillDownloads(t *testing.T) {
 // reports the alias available and the content endpoint streams its bytes,
 // while a hashless row with a non-CAS path stays metadata-only.
 func TestDuplicateContentAliasFileRecoversHashAndServesContent(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	f := storetest.New(t)
@@ -513,7 +734,7 @@ func TestDuplicateContentAliasFileRecoversHashAndServesContent(t *testing.T) {
 	aliasMessageID := f.CreateMessage("discord-cas-alias")
 	looseMessageID := f.CreateMessage("discord-loose-hashless")
 	insert := func(messageID int64, filename, storagePath string) {
-		_, err := f.Store.DB().Exec(f.Store.Rebind(`
+		_, err := f.Store.DB().ExecContext(t.Context(), f.Store.Rebind(`
 			INSERT INTO attachments
 				(message_id, filename, mime_type, storage_path, content_hash, size, created_at)
 			VALUES (?, ?, ?, ?, '', ?, CURRENT_TIMESTAMP)`),
@@ -533,7 +754,8 @@ func TestDuplicateContentAliasFileRecoversHashAndServesContent(t *testing.T) {
 	})
 
 	metadata := httptest.NewRecorder()
-	srv.Router().ServeHTTP(metadata, httptest.NewRequest(
+	srv.Router().ServeHTTP(metadata, httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodGet, fmt.Sprintf("/api/v1/files/%d", aliasFileID), nil))
 	requirements.Equal(http.StatusOK, metadata.Code, metadata.Body.String())
 	var decoded FileMetadataResponse
@@ -543,14 +765,16 @@ func TestDuplicateContentAliasFileRecoversHashAndServesContent(t *testing.T) {
 	assertions.Equal(hash, decoded.ContentHash, "the alias must expose its recovered hash")
 
 	download := httptest.NewRecorder()
-	srv.Router().ServeHTTP(download, httptest.NewRequest(
+	srv.Router().ServeHTTP(download, httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodGet, fmt.Sprintf("/api/v1/files/%d/content", aliasFileID), nil))
 	requirements.Equal(http.StatusOK, download.Code, download.Body.String())
 	assertions.Equal("image/png", download.Header().Get("Content-Type"))
 	assertions.Equal(string(blob), download.Body.String())
 
 	looseMetadata := httptest.NewRecorder()
-	srv.Router().ServeHTTP(looseMetadata, httptest.NewRequest(
+	srv.Router().ServeHTTP(looseMetadata, httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodGet, fmt.Sprintf("/api/v1/files/%d", looseFileID), nil))
 	requirements.Equal(http.StatusOK, looseMetadata.Code, looseMetadata.Body.String())
 	var looseDecoded FileMetadataResponse
@@ -561,18 +785,20 @@ func TestDuplicateContentAliasFileRecoversHashAndServesContent(t *testing.T) {
 	assertions.Empty(looseDecoded.ContentHash)
 
 	looseDownload := httptest.NewRecorder()
-	srv.Router().ServeHTTP(looseDownload, httptest.NewRequest(
+	srv.Router().ServeHTTP(looseDownload, httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodGet, fmt.Sprintf("/api/v1/files/%d/content", looseFileID), nil))
 	assertions.Equal(http.StatusNotFound, looseDownload.Code, looseDownload.Body.String())
 	assertions.Contains(looseDownload.Body.String(), "file_content_unavailable")
 }
 
 func TestFilesSearchNamesUnavailableCache(t *testing.T) {
+	t.Parallel()
 	srv := NewServerWithOptions(ServerOptions{
 		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
 		Store:  &mockStore{}, Engine: &querytest.MockEngine{}, Logger: testLogger(),
 	})
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/files/search", bytes.NewBufferString(`{"predicate":{}}`))
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/files/search", bytes.NewBufferString(`{"predicate":{}}`))
 	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	srv.Router().ServeHTTP(response, request)
@@ -581,6 +807,7 @@ func TestFilesSearchNamesUnavailableCache(t *testing.T) {
 }
 
 func TestFilesSearchPreservesLegitimateEmptyFilenameAndMIME(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	engine := &fileSearchEngine{MockEngine: &querytest.MockEngine{}, result: &query.FileSearchResponse{
@@ -598,7 +825,7 @@ func TestFilesSearchPreservesLegitimateEmptyFilenameAndMIME(t *testing.T) {
 		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
 		Store:  catalog, Engine: engine, Logger: testLogger(),
 	})
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/files/search", bytes.NewBufferString(`{"predicate":{}}`))
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/files/search", bytes.NewBufferString(`{"predicate":{}}`))
 	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	srv.Router().ServeHTTP(response, request)
@@ -612,6 +839,7 @@ func TestFilesSearchPreservesLegitimateEmptyFilenameAndMIME(t *testing.T) {
 }
 
 func TestFileGroupsUsesFilePopulationAndForwardsEveryConstraint(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	now := time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC)
@@ -628,7 +856,7 @@ func TestFileGroupsUsesFilePopulationAndForwardsEveryConstraint(t *testing.T) {
 		"filename_query":" invoice ","mime_families":["pdf"],"grouping":["participant"],
 		"sort":[{"field":"estimated_bytes","direction":"desc"}],"limit":25
 	}`)
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/files/groups", body)
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/files/groups", body)
 	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	srv.Router().ServeHTTP(response, request)
@@ -647,6 +875,7 @@ func TestFileGroupsUsesFilePopulationAndForwardsEveryConstraint(t *testing.T) {
 }
 
 func TestFileGroupsNamesUnavailableCacheWithoutGenericFallback(t *testing.T) {
+	t.Parallel()
 	engine := &fileSearchEngine{
 		MockEngine: &querytest.MockEngine{},
 		groupErr:   &query.CacheUnavailableError{Readiness: query.CacheStaleSchema},
@@ -655,7 +884,7 @@ func TestFileGroupsNamesUnavailableCacheWithoutGenericFallback(t *testing.T) {
 		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
 		Store:  &mockStore{}, Engine: engine, Logger: testLogger(),
 	})
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/files/groups", bytes.NewBufferString(`{
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/files/groups", bytes.NewBufferString(`{
 		"predicate":{},"grouping":["source"]
 	}`))
 	request.Header.Set("Content-Type", "application/json")
@@ -667,6 +896,7 @@ func TestFileGroupsNamesUnavailableCacheWithoutGenericFallback(t *testing.T) {
 }
 
 func TestFileGroupsCursorBindsRequestAndCacheRevision(t *testing.T) {
+	t.Parallel()
 	requirements := require.New(t)
 	engine := &fileSearchEngine{MockEngine: &querytest.MockEngine{}, groupResult: &query.ExploreGroupResponse{
 		Rows:       []query.ExploreGroupRow{{Key: "1", Label: "First", Count: 1}},
@@ -677,7 +907,7 @@ func TestFileGroupsCursorBindsRequestAndCacheRevision(t *testing.T) {
 		Store:  &mockStore{}, Engine: engine, Logger: testLogger(),
 	})
 	requestBody := `{"predicate":{},"filename_query":"invoice","mime_families":["pdf"],"grouping":["source"],"limit":1}`
-	firstRequest := httptest.NewRequest(http.MethodPost, "/api/v1/files/groups", bytes.NewBufferString(requestBody))
+	firstRequest := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/files/groups", bytes.NewBufferString(requestBody))
 	firstRequest.Header.Set("Content-Type", "application/json")
 	firstResponse := httptest.NewRecorder()
 	srv.Router().ServeHTTP(firstResponse, firstRequest)
@@ -687,7 +917,7 @@ func TestFileGroupsCursorBindsRequestAndCacheRevision(t *testing.T) {
 	requirements.NotEmpty(first.NextCursor)
 
 	secondBody := fmt.Sprintf(`{"predicate":{},"filename_query":"invoice","mime_families":["pdf"],"grouping":["source"],"limit":1,"cursor":%q}`, first.NextCursor)
-	secondRequest := httptest.NewRequest(http.MethodPost, "/api/v1/files/groups", bytes.NewBufferString(secondBody))
+	secondRequest := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/files/groups", bytes.NewBufferString(secondBody))
 	secondRequest.Header.Set("Content-Type", "application/json")
 	secondResponse := httptest.NewRecorder()
 	srv.Router().ServeHTTP(secondResponse, secondRequest)
@@ -695,7 +925,7 @@ func TestFileGroupsCursorBindsRequestAndCacheRevision(t *testing.T) {
 	assert.Equal(t, query.PageSpec{Limit: 1, Offset: 1}, engine.groupRequest.Page)
 
 	engine.groupResult.CacheRevision = "cache-two"
-	staleRequest := httptest.NewRequest(http.MethodPost, "/api/v1/files/groups", bytes.NewBufferString(secondBody))
+	staleRequest := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/files/groups", bytes.NewBufferString(secondBody))
 	staleRequest.Header.Set("Content-Type", "application/json")
 	staleResponse := httptest.NewRecorder()
 	srv.Router().ServeHTTP(staleResponse, staleRequest)
@@ -708,50 +938,124 @@ func TestFileGroupsCursorBindsRequestAndCacheRevision(t *testing.T) {
 // message was hidden by dedup (deleted_at set), while the surviving message's
 // attachment — even one sharing the same content hash — still serves.
 func TestFileEndpointsReturnNotFoundForDedupHiddenMessageAttachments(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	f := storetest.New(t)
 	survivorID := f.CreateMessage("dedup-file-keep")
 	hiddenID := f.CreateMessage("dedup-file-drop")
 	requirements.NoError(f.Store.UpsertAttachment(
-		survivorID, "shared.pdf", "application/pdf", "aa/shared", "sharedhash", 2048,
+		t.Context(),
+		survivorID, "shared.pdf", "application/pdf", "ab/"+strings.Repeat("ab", 32), strings.Repeat("ab", 32), 2048,
 	))
 	requirements.NoError(f.Store.UpsertAttachment(
-		hiddenID, "shared.pdf", "application/pdf", "aa/shared", "sharedhash", 2048,
+		t.Context(),
+		hiddenID, "shared.pdf", "application/pdf", "ab/"+strings.Repeat("ab", 32), strings.Repeat("ab", 32), 2048,
 	))
 	survivorFileID := apiSingleAttachmentID(t, f, survivorID)
 	hiddenFileID := apiSingleAttachmentID(t, f, hiddenID)
-	_, err := f.Store.MergeDuplicates(survivorID, []int64{hiddenID}, "dedup-file-batch")
+	_, err := f.Store.MergeDuplicates(t.Context(), survivorID, []int64{hiddenID}, "dedup-file-batch")
 	requirements.NoError(err)
-	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, f.Store, nil, testLogger())
+	srv := NewServerWithOptions(ServerOptions{Config: &config.Config{Data: config.DataConfig{DataDir: t.TempDir()}}, Store: f.Store, BlobStore: fixedFileBlobStore{content: []byte("shared content")}, Logger: testLogger()})
 
 	metadata := httptest.NewRecorder()
-	srv.Router().ServeHTTP(metadata, httptest.NewRequest(
+	srv.Router().ServeHTTP(metadata, httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodGet, fmt.Sprintf("/api/v1/files/%d", hiddenFileID), nil))
 	assertions.Equal(http.StatusNotFound, metadata.Code, "hidden metadata: %s", metadata.Body.String())
 	assertions.Contains(metadata.Body.String(), "file_not_found")
 
 	content := httptest.NewRecorder()
-	srv.Router().ServeHTTP(content, httptest.NewRequest(
+	srv.Router().ServeHTTP(content, httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodGet, fmt.Sprintf("/api/v1/files/%d/content", hiddenFileID), nil))
 	assertions.Equal(http.StatusNotFound, content.Code, "hidden content: %s", content.Body.String())
 	assertions.Contains(content.Body.String(), "file_not_found")
 
 	live := httptest.NewRecorder()
-	srv.Router().ServeHTTP(live, httptest.NewRequest(
+	srv.Router().ServeHTTP(live, httptest.NewRequestWithContext(
+		t.Context(),
 		http.MethodGet, fmt.Sprintf("/api/v1/files/%d", survivorFileID), nil))
 	requirements.Equal(http.StatusOK, live.Code, "survivor metadata: %s", live.Body.String())
 	var decoded FileMetadataResponse
 	requirements.NoError(json.NewDecoder(live.Body).Decode(&decoded))
 	assertions.Equal(survivorID, decoded.MessageID)
-	assertions.Equal("sharedhash", decoded.ContentHash)
+	assertions.Equal(strings.Repeat("ab", 32), decoded.ContentHash)
 }
 
 func apiSingleAttachmentID(t *testing.T, f *storetest.Fixture, messageID int64) int64 {
 	t.Helper()
 	var id int64
-	err := f.Store.DB().QueryRow(f.Store.Rebind(
+	err := f.Store.DB().QueryRowContext(t.Context(), f.Store.Rebind(
 		"SELECT id FROM attachments WHERE message_id = ?"), messageID).Scan(&id)
 	require.NoError(t, err, "look up attachment for message %d", messageID)
 	return id
+}
+
+func TestParticipantFileSearchAcceptsVisualQueryFields(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	person, err := st.EnsureParticipant("visual-person@example.com", "Visual Person", "example.com")
+	require.NoError(err)
+	engine := &fileSearchEngine{MockEngine: &querytest.MockEngine{}, result: &query.FileSearchResponse{
+		Files: []query.FileRow{}, TotalCount: 0, CacheRevision: "cache-files",
+	}}
+	srv := NewServerWithOptions(ServerOptions{
+		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+		Store:  st, Engine: engine, Logger: testLogger(),
+	})
+	// The web Files workspace sends the same visual fields to the person
+	// scope as to the global one; strict decoding must accept them. Visual
+	// search is not initialized here, so the request reports 503 rather
+	// than 400 unknown-field.
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+		fmt.Sprintf("/api/v1/participants/%d/files/search", person),
+		bytes.NewBufferString(`{"predicate":{},"visual_query":"red bicycle"}`))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	srv.Router().ServeHTTP(response, request)
+	require.Equal(http.StatusServiceUnavailable, response.Code, response.Body.String())
+	require.Contains(response.Body.String(), "visual_search_not_ready")
+}
+
+func TestVisualCoverageScanGuardsCrossOriginAndRateLimit(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	st := testutil.NewSQLiteTestStore(t)
+	srv := NewServerWithOptions(ServerOptions{
+		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+		Store:  st, Engine: &querytest.MockEngine{}, Logger: testLogger(),
+	})
+	srv.SetVisualOperations(nil, nil, nil,
+		func(context.Context, bool) (visual.Status, error) { return visual.Status{}, nil }, nil)
+	router := srv.Router()
+	get := func(origin string) *httptest.ResponseRecorder {
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/multimodal/status?coverage=1", nil)
+		if origin != "" {
+			request.Header.Set("Origin", origin)
+		}
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		return response
+	}
+
+	// An ambient cross-origin GET on a keyless loopback daemon must not be
+	// able to trigger an archive-wide coverage scan.
+	response := get("https://evil.example")
+	require.Equal(http.StatusForbidden, response.Code, response.Body.String())
+	require.Contains(response.Body.String(), "cross_origin_loopback")
+
+	// Same-origin requests scan, and the dedicated limiter (burst 1) rejects
+	// an immediate repeat even though the scan mutex is free again.
+	response = get("")
+	require.Equal(http.StatusOK, response.Code, response.Body.String())
+	response = get("")
+	require.Equal(http.StatusTooManyRequests, response.Code, response.Body.String())
+
+	// The light status path stays unmetered.
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/multimodal/status", nil)
+	light := httptest.NewRecorder()
+	router.ServeHTTP(light, request)
+	require.Equal(http.StatusOK, light.Code, light.Body.String())
 }

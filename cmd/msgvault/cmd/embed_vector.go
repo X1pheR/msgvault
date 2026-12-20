@@ -8,10 +8,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/spf13/cobra"
+	"go.kenn.io/msgvault/internal/jobctx"
+	"go.kenn.io/msgvault/internal/operations"
+	"go.kenn.io/msgvault/internal/providercredentials"
+	"go.kenn.io/msgvault/internal/scheduler"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/vector"
 	"go.kenn.io/msgvault/internal/vector/embed"
@@ -20,16 +27,31 @@ import (
 )
 
 func runEmbed(cmd *cobra.Command) error {
+	return runEmbedWithOptions(cmd, managedEmbedOptions{fullRebuild: embedFullRebuild, yes: embedYes, backstop: embedBackstop, accounts: embedAccounts, collections: embedCollections})
+}
+
+func runEmbedWithOptions(cmd *cobra.Command, opts managedEmbedOptions) error {
+	state := invocationFromCommand(cmd)
+	if state == nil || state.cfg == nil {
+		return errors.New("configuration is unavailable")
+	}
+	configCopy := *state.cfg
+	stateCopy := *state
+	stateCopy.cfg = &configCopy
+	state = &stateCopy
+	cfg := state.cfg
 	ctx := cmd.Context()
 	out := cmd.OutOrStdout()
 	errOut := cmd.ErrOrStderr()
-	release, err := acquireDirectSQLiteWriteLock(cfg)
-	if err != nil {
-		return err
+	if opts.yield == nil {
+		release, err := acquireDirectSQLiteWriteLock(ctx, cfg, state)
+		if err != nil {
+			return err
+		}
+		defer release()
 	}
-	defer release()
 
-	s, err := store.Open(cfg.DatabaseDSN())
+	s, err := store.OpenContext(ctx, cfg.DatabaseDSN())
 	if err != nil {
 		return fmt.Errorf("open main db: %w", err)
 	}
@@ -40,8 +62,35 @@ func runEmbed(cmd *cobra.Command) error {
 	// column, InitSchema's LegacyColumnMigrations adds it; without this
 	// the backfill UPDATE and CoverageCounts below fail with "no such
 	// column: embed_gen". serve.go does the same before setupVectorFeatures.
-	if err := s.InitSchema(); err != nil {
+	if err := s.InitSchemaContext(ctx); err != nil {
 		return fmt.Errorf("init schema: %w", err)
+	}
+
+	if err := initializeConversationPolicy(ctx, s, cfg, time.Now()); err != nil {
+		return err
+	}
+	// Resolve the account dimension of the build scope before anything
+	// derives a fingerprint or coverage predicate from the config: the
+	// --account/--collection flags (or [vector.embed.scope] accounts)
+	// become source IDs here, and unknown identifiers fail the run loudly
+	// rather than silently widening the embedded corpus.
+	if err := resolveEmbedScopeSourceIDsFor(ctx, s, state, opts.accounts, opts.collections); err != nil {
+		return err
+	}
+	var scopedSources []*store.Source
+	if opts.yield != nil {
+		for _, id := range cfg.Vector.Embed.Scope.SourceIDs {
+			source, err := s.GetSourceByIDContext(ctx, id)
+			if err != nil {
+				return fmt.Errorf("read embedding scope source: %w", err)
+			}
+			scopedSources = append(scopedSources, source)
+		}
+	}
+
+	cfg.Vector, err = resolveLocalVectorConfig(ctx, cfg.Vector)
+	if err != nil {
+		return err
 	}
 
 	var (
@@ -61,6 +110,7 @@ func runEmbed(cmd *cobra.Command) error {
 		// dialect-aware via rebind, so the build pipeline runs directly
 		// against pgx.
 		pgb, err := pgvector.Open(ctx, pgvector.Options{
+			PolicyStore:   s,
 			DB:            s.DB(),
 			Dimension:     cfg.Vector.Embeddings.Dimension,
 			BuildScope:    cfg.Vector.Embed.Scope.BuildScope(),
@@ -83,11 +133,15 @@ func runEmbed(cmd *cobra.Command) error {
 			vecPath = filepath.Join(cfg.Data.DataDir, "vectors.db")
 		}
 		sb, err := sqlitevec.Open(ctx, sqlitevec.Options{
-			Path:       vecPath,
-			MainPath:   cfg.DatabaseDSN(),
-			Dimension:  cfg.Vector.Embeddings.Dimension,
-			MainDB:     s.DB(),
-			BuildScope: cfg.Vector.Embed.Scope.BuildScope(),
+			PolicyStore:     s,
+			Path:            vecPath,
+			MainPath:        cfg.DatabaseDSN(),
+			Dimension:       cfg.Vector.Embeddings.Dimension,
+			MainDB:          s.DB(),
+			BuildScope:      cfg.Vector.Embed.Scope.BuildScope(),
+			ANNOversample:   cfg.Vector.Search.ANNOversample,
+			ANNNProbe:       cfg.Vector.Search.ANNNProbe,
+			AcceleratorMode: cfg.Vector.Search.SQLiteAccelerator,
 		})
 		if err != nil {
 			return fmt.Errorf("open vectors.db: %w", err)
@@ -98,70 +152,116 @@ func runEmbed(cmd *cobra.Command) error {
 	}
 	defer func() { _ = closeFn() }()
 
-	gen, rebuildInProgress, err := pickEmbedGeneration(ctx, backend, embedGenerationOpts{
-		FullRebuild: embedFullRebuild,
-		Model:       cfg.Vector.Embeddings.Model,
-		Dimension:   cfg.Vector.Embeddings.Dimension,
-		Fingerprint: cfg.Vector.GenerationFingerprint(),
+	genOpts := embedGenerationOpts{
+		FullRebuild:   opts.fullRebuild,
+		SetupIfNeeded: opts.setupIfNeeded,
+		Model:         cfg.Vector.Embeddings.Model,
+		Dimension:     cfg.Vector.Embeddings.Dimension,
+		Fingerprint:   cfg.Vector.GenerationFingerprint(),
 		Confirm: func() bool {
-			return embedYes ||
+			return opts.yes ||
 				confirmEmbed(cmd, "Start a full rebuild? This builds a new generation and atomically swaps it in when complete. ")
 		},
 		Stderr: errOut,
-	})
+	}
+	gen, rebuildInProgress, err := pickEmbedGeneration(ctx, backend, genOpts)
 	if err != nil {
 		return err
 	}
 
-	client := embed.NewClient(embed.Config{
-		Endpoint:   cfg.Vector.Embeddings.Endpoint,
-		APIKey:     cfg.Vector.Embeddings.APIKey(),
-		Model:      cfg.Vector.Embeddings.Model,
-		Dimension:  cfg.Vector.Embeddings.Dimension,
-		Timeout:    cfg.Vector.Embeddings.Timeout,
-		MaxRetries: cfg.Vector.Embeddings.MaxRetries,
-	})
 	// "Pending" is now the count of live messages still needing work for
 	// this generation (embed_gen <> gen), read from the main DB coverage
 	// rather than a queue table.
 	scope := cfg.Vector.Embed.Scope.BuildScope()
-	missing, err := s.MissingCountScoped(ctx, int64(gen), scope.MessageTypes)
+	if !scope.IsEmpty() {
+		_, _ = fmt.Fprintf(errOut, "Embedding scope: %s\n", scope.Fingerprint())
+	}
+	live, _, _, missing, err := s.CoverageCountsScoped(ctx, int64(gen), scope.MessageTypes, scope.SourceIDs)
 	if err != nil {
 		return fmt.Errorf("coverage counts: %w", err)
 	}
+	if len(scope.SourceIDs) > 0 && live == 0 {
+		if rebuildInProgress {
+			// Draining a build whose scope matches nothing would reach
+			// remaining == 0 immediately and activate an EMPTY generation,
+			// auto-retiring the currently active index (on pgvector that
+			// deletes its embeddings). An existing-but-unsynced account is
+			// the likely cause, so refuse instead of destroying a working
+			// index behind a stderr notice.
+			return fmt.Errorf("embedding scope %s matched 0 live messages; activating generation %d would replace the current index with an empty one — sync the scoped account(s) first, or retire the building generation (msgvault embeddings retire %d) and fix [vector.embed.scope]/--account/--collection", scope.Fingerprint(), gen, gen)
+		}
+		_, _ = fmt.Fprintln(errOut, "Embedding scope matched 0 live messages.")
+	}
 	totalPending := int(missing)
+	personGate := vector.NewPinnedExactSemanticPersonEmbeddingGate(
+		cfg.Vector, currentSemanticPersonVectorConfigSource(state), s,
+	)
+	credentialSnapshot, err := providercredentials.Read(cfg.TokensDir())
+	if err != nil {
+		return fmt.Errorf("load provider credentials: %w", err)
+	}
+	lookup := opts.lookupEnv
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	embeddingAPIKey, err := resolveTextEmbeddingCredentialWithLookup(credentialSnapshot, cfg.Vector, lookup)
+	if err != nil {
+		return fmt.Errorf("resolve text embedding credential: %w", err)
+	}
 
-	worker := embed.NewWorker(embed.WorkerDeps{
-		Backend:   backend,
-		VectorsDB: vectorsDB,
-		MainDB:    s.DB(),
-		Store:     s,
-		Client:    client,
-		Preprocess: embed.PreprocessConfig{
-			StripQuotes:        cfg.Vector.Preprocess.StripQuotesEnabled(),
-			StripSignatures:    cfg.Vector.Preprocess.StripSignaturesEnabled(),
-			StripHTML:          cfg.Vector.Preprocess.StripHTMLEnabled(),
-			StripBase64:        cfg.Vector.Preprocess.StripBase64Enabled(),
-			StripURLTracking:   cfg.Vector.Preprocess.StripURLTrackingEnabled(),
-			CollapseWhitespace: cfg.Vector.Preprocess.CollapseWhitespaceEnabled(),
-		},
-		MaxInputChars:    cfg.Vector.Embeddings.MaxInputChars,
-		BatchSize:        cfg.Vector.Embeddings.BatchSize,
-		BuildScope:       scope,
-		Rebind:           rebind,
-		LastModifiedExpr: lastModifiedExpr,
-		TotalPending:     totalPending,
-		Progress:         newProgressPrinter(errOut, totalPending, cfg.Vector.Embeddings.ETAWindow),
+	runtime, err := newEmbeddingRuntime(cfg.Vector, embeddingRuntimeDeps{
+		Backend: backend, VectorsDB: vectorsDB, MainDB: s.DB(), Store: s,
+		Rebind: rebind, LastModifiedExpr: lastModifiedExpr,
+		TotalPending: totalPending,
+		Progress:     newProgressPrinter(errOut, totalPending, cfg.Vector.Embeddings.ETAWindow),
+		PersonGate:   personGate,
+		APIKey:       embeddingAPIKey,
+		Log:          state.logger,
 	})
+	if err != nil {
+		return fmt.Errorf("configure embedding runtime: %w", err)
+	}
 
 	var res embed.RunResult
-	if embedBackstop {
-		res, err = worker.RunBackstop(ctx, gen)
-	} else {
-		res, err = worker.RunOnce(ctx, gen)
-	}
-	if err != nil {
-		return fmt.Errorf("embed run: %w", err)
+	yielded := false
+	for {
+		passCtx := ctx
+		stop := func() {}
+		if opts.passContext != nil {
+			passCtx, stop = opts.passContext(ctx)
+		}
+		pass, passErr := runEmbeddingPasses(passCtx, runtime.Runner, gen, opts.backstop,
+			cfg.Vector.Embeddings.EffectiveAPIFormat(), errOut)
+		preempted := jobctx.PreemptionRequested(passCtx)
+		stop()
+		res.Claimed += pass.Claimed
+		res.Succeeded += pass.Succeeded
+		res.Failed += pass.Failed
+		res.Truncated += pass.Truncated
+		if passErr != nil {
+			return fmt.Errorf("embed run: %w", passErr)
+		}
+		if !preempted {
+			break
+		}
+		if err := opts.yield(); err != nil {
+			return err
+		}
+		for _, original := range scopedSources {
+			current, err := s.GetSourceByIDContext(ctx, original.ID)
+			if errors.Is(err, store.ErrSourceNotFound) {
+				return fmt.Errorf("embedding scope changed while the build was paused: account %q was removed", original.Identifier)
+			}
+			if err != nil {
+				return fmt.Errorf("check embedding scope after pause: %w", err)
+			}
+			if current.SourceType != original.SourceType || current.Identifier != original.Identifier {
+				return fmt.Errorf("embedding scope changed while the build was paused: account %q was replaced", original.Identifier)
+			}
+		}
+		yielded = true
+		// A sync may have changed a message below the forward watermark.
+		opts.backstop = true
 	}
 	_, _ = fmt.Fprintf(out, "Scanned: %d, succeeded: %d, failed: %d, truncated: %d\n",
 		res.Claimed, res.Succeeded, res.Failed, res.Truncated)
@@ -171,32 +271,141 @@ func runEmbed(cmd *cobra.Command) error {
 	// worker later recovers from must not block activation, and an
 	// active generation must not be re-activated.
 	if rebuildInProgress {
-		_, _, _, remaining, err := s.CoverageCountsScoped(ctx, int64(gen), scope.MessageTypes)
-		if err != nil {
-			return fmt.Errorf("coverage counts: %w", err)
-		}
-		if remaining == 0 {
-			// force=false: we already gated on remaining==0 above, and the
-			// backend re-asserts the no-missing gate atomically.
-			if err := backend.ActivateGeneration(ctx, gen, false); err != nil {
-				return fmt.Errorf("activate generation: %w", err)
+		activated := false
+		if yielded {
+			active, activeErr := backend.ActiveGeneration(ctx)
+			if activeErr == nil && active.ID == gen {
+				coverage, err := runtime.Convergence.CheckConvergence(ctx, gen)
+				if err != nil {
+					return fmt.Errorf("check generation convergence: %w", err)
+				}
+				if !coverage.Complete() {
+					return convergenceError(gen, coverage)
+				}
+				activated = true
 			}
-			_, _ = fmt.Fprintf(out, "Generation %d activated.\n", gen)
-		} else {
-			_, _ = fmt.Fprint(errOut, remainingCoverageHint(gen, remaining))
+			if activeErr != nil && !errors.Is(activeErr, vector.ErrNoActiveGeneration) {
+				return fmt.Errorf("read active generation: %w", activeErr)
+			}
+		}
+		if !activated {
+			activated, err = activateBuiltGeneration(ctx, backend, runtime.Convergence, gen,
+				cfg.Vector.Embeddings.EffectiveAPIFormat(), out, errOut, opts.setupIfNeeded)
+			if err != nil {
+				return err
+			}
+		}
+		if activated && (len(opts.accounts) > 0 || len(opts.collections) > 0) {
+			_, _ = fmt.Fprintln(errOut, "This active generation was scoped with --account/--collection. To keep it usable after a daemon restart, add equivalent accounts to [vector.embed.scope] in config.toml and restart the daemon; otherwise vector search reports index_stale.")
 		}
 	}
 	return nil
+}
+
+func runEmbeddingPasses(
+	ctx context.Context,
+	runner scheduler.EmbedRunner,
+	gen vector.GenerationID,
+	backstop bool,
+	apiFormat vector.EmbeddingAPIFormat,
+	stderr io.Writer,
+) (embed.RunResult, error) {
+	var total embed.RunResult
+	first := true
+	for {
+		var pass embed.RunResult
+		var err error
+		phase := "forward"
+		if first && backstop {
+			phase = "backstop"
+		}
+		scope := operations.PassScope{
+			Key:     fmt.Sprintf("cli:%s:g:%d:%s", uuid.NewString(), gen, phase),
+			Trigger: operations.TriggerManual, StartedAt: time.Now().UTC(),
+		}
+		if first && backstop {
+			pass, err = runner.RunBackstop(ctx, gen, scope)
+		} else {
+			pass, err = runner.RunOnce(ctx, gen, scope)
+		}
+		if generationErr, ok := errors.AsType[*embed.GenerationRunError](err); ok {
+			if generationErr.Person != nil {
+				_, _ = fmt.Fprintf(stderr, "Person embedding run failed: %v\n", generationErr.Person)
+			}
+			err = generationErr.Message
+		}
+		if err != nil {
+			return total, err
+		}
+		first = false
+		total.Claimed += pass.Claimed
+		total.Succeeded += pass.Succeeded
+		total.Failed += pass.Failed
+		total.Truncated += pass.Truncated
+		total.Contextual = pass.Contextual
+		if jobctx.PreemptionRequested(ctx) || apiFormat != vector.APIFormatVoyageContextual || pass.Contextual == nil || pass.Contextual.Converged {
+			return total, nil
+		}
+		if pass.Claimed == 0 && pass.Succeeded == 0 && pass.Failed == 0 && pass.Truncated == 0 {
+			return total, errors.New("contextual embed run made no progress before convergence")
+		}
+	}
+}
+
+func activateBuiltGeneration(
+	ctx context.Context,
+	backend vector.Backend,
+	checker scheduler.ConvergenceChecker,
+	gen vector.GenerationID,
+	apiFormat vector.EmbeddingAPIFormat,
+	stdout io.Writer,
+	stderr io.Writer,
+	strict bool,
+) (bool, error) {
+	state, err := checker.CheckConvergence(ctx, gen)
+	if err != nil {
+		return false, fmt.Errorf("check generation convergence: %w", err)
+	}
+	if !state.Complete() {
+		var incomplete error
+		if apiFormat.PerMessage() && state.PersonCoverageComplete {
+			incomplete = errors.New(strings.TrimSpace(remainingCoverageHint(gen, state.MessageCoverageMissing)))
+		} else {
+			incomplete = convergenceError(gen, state)
+		}
+		if strict {
+			return false, incomplete
+		}
+		_, _ = fmt.Fprintln(stderr, incomplete)
+		return false, nil
+	}
+	if apiFormat.PerMessage() {
+		if err := backend.ActivateGeneration(ctx, gen, false); err != nil {
+			return false, fmt.Errorf("activate generation: %w", err)
+		}
+		_, _ = fmt.Fprintf(stdout, "Generation %d activated.\n", gen)
+		return true, nil
+	}
+	activator, ok := backend.(vector.ConvergedGenerationActivator)
+	if !ok {
+		return false, errors.New("contextual backend lacks sequence-bound activation")
+	}
+	if err := activator.ActivateGenerationIfConverged(ctx, gen, state.LatestJournalSequence); err != nil {
+		return false, fmt.Errorf("activate generation: %w", err)
+	}
+	_, _ = fmt.Fprintf(stdout, "Generation %d activated.\n", gen)
+	return true, nil
 }
 
 // embedGenerationOpts bundles the inputs pickEmbedGeneration needs.
 // Externalized so tests can drive the logic without the command-line
 // globals.
 type embedGenerationOpts struct {
-	FullRebuild bool
-	Model       string
-	Dimension   int
-	Fingerprint string // must equal Model:Dimension
+	FullRebuild   bool
+	SetupIfNeeded bool
+	Model         string
+	Dimension     int
+	Fingerprint   string // must equal Model:Dimension
 	// Confirm is only called when FullRebuild is true. Returns
 	// true if the user agreed to proceed.
 	Confirm func() bool
@@ -213,7 +422,7 @@ type embedGenerationOpts struct {
 //     for a mismatch.
 //   - default mode with a building generation matching the configured
 //     fingerprint: resume it. Building takes precedence over active so
-//     that an in-flight rebuild for the configured model gets drained
+//     that an in-flight rebuild for the configured embedding settings gets drained
 //     to completion before the next activation, even if a stale active
 //     generation from a different model still exists.
 //   - default mode with no matching building but an active generation
@@ -228,7 +437,16 @@ type embedGenerationOpts struct {
 // rebuildInProgress is true whenever the target is a building
 // generation; activation is considered only in that case.
 func pickEmbedGeneration(ctx context.Context, backend vector.Backend, opts embedGenerationOpts) (vector.GenerationID, bool, error) {
-	if opts.FullRebuild {
+	if opts.SetupIfNeeded {
+		active, err := backend.ActiveGeneration(ctx)
+		if err != nil && !errors.Is(err, vector.ErrNoActiveGeneration) {
+			return 0, false, fmt.Errorf("lookup active generation: %w", err)
+		}
+		if err == nil && active.Fingerprint != opts.Fingerprint && vector.NewerGenerationPolicy(active.Fingerprint) {
+			return 0, false, fmt.Errorf("active generation %d uses an unknown or newer embedding policy; use a newer msgvault to replace it, or retire it explicitly with msgvault embeddings retire %d", active.ID, active.ID)
+		}
+	}
+	if opts.FullRebuild && !opts.SetupIfNeeded {
 		if opts.Confirm != nil && !opts.Confirm() {
 			return 0, false, errors.New("aborted")
 		}
@@ -259,6 +477,15 @@ func pickEmbedGeneration(ctx context.Context, backend vector.Backend, opts embed
 		return 0, false, fmt.Errorf("lookup building generation: %w", bErr)
 	}
 	if building != nil {
+		if opts.SetupIfNeeded && building.Fingerprint != opts.Fingerprint {
+			if vector.NewerGenerationPolicy(building.Fingerprint) {
+				return 0, false, fmt.Errorf("unfinished generation %d uses an unknown or newer embedding policy; use a newer msgvault to finish it, or retire it explicitly with msgvault embeddings retire %d", building.ID, building.ID)
+			}
+			if err := backend.RetireGeneration(ctx, building.ID, false); err != nil {
+				return 0, false, fmt.Errorf("retire unfinished generation: %w", err)
+			}
+			return pickEmbedGeneration(ctx, backend, opts)
+		}
 		if building.Fingerprint == opts.Fingerprint {
 			// Resume the matching build. Under scan-and-fill there is no
 			// seed pass to re-run on resume — the worker discovers work by
@@ -271,11 +498,19 @@ func pickEmbedGeneration(ctx context.Context, backend vector.Backend, opts embed
 				building.ID, building.Fingerprint)
 			return building.ID, true, nil
 		}
-		return 0, false, fmt.Errorf("in-progress rebuild has fingerprint=%q, config has %q — activate or retire it before running with a different model",
+		return 0, false, fmt.Errorf("in-progress rebuild has fingerprint=%q, config has %q — activate or retire it before running with a different model or embed scope (the fingerprint folds in [vector.embed.scope] message_types/accounts and any --account/--collection flags)",
 			building.Fingerprint, opts.Fingerprint)
 	}
 
+	if opts.FullRebuild {
+		opts.SetupIfNeeded = false
+		return pickEmbedGeneration(ctx, backend, opts)
+	}
 	active, err := vector.ResolveActiveForFingerprint(ctx, backend, opts.Fingerprint)
+	if opts.SetupIfNeeded && (errors.Is(err, vector.ErrIndexStale) || errors.Is(err, vector.ErrNotEnabled)) {
+		opts.FullRebuild = true
+		return pickEmbedGeneration(ctx, backend, opts)
+	}
 	switch {
 	case err == nil:
 		_, _ = fmt.Fprintf(opts.Stderr, "Using active generation %d (%s).\n", active.ID, active.Fingerprint)
@@ -304,7 +539,7 @@ func newProgressPrinter(w io.Writer, total int, windowSize int) func(embed.Progr
 
 func newProgressPrinterWithMinInterval(w io.Writer, total int, windowSize int, minInterval time.Duration) func(embed.ProgressReport) {
 	var lastPrint time.Time
-	window := newRateWindow(windowSize)
+	window := vector.NewEmbeddingRateWindow(windowSize)
 	return func(p embed.ProgressReport) {
 		// Always feed the window — including events the throttle is
 		// about to suppress. Otherwise a fast downshift drain (where
@@ -347,22 +582,4 @@ func max1(n int) int {
 		return 1
 	}
 	return n
-}
-
-// formatETA renders a duration as h:mm:ss or m:ss, dropping leading
-// zero components so "3 hours" reads as "3h02m18s" and "45 seconds"
-// as "45s". Rounds to whole seconds.
-func formatETA(d time.Duration) string {
-	d = d.Round(time.Second)
-	h := int(d.Hours())
-	m := int(d.Minutes()) % 60
-	s := int(d.Seconds()) % 60
-	switch {
-	case h > 0:
-		return fmt.Sprintf("%dh%02dm%02ds", h, m, s)
-	case m > 0:
-		return fmt.Sprintf("%dm%02ds", m, s)
-	default:
-		return fmt.Sprintf("%ds", s)
-	}
 }

@@ -3,11 +3,12 @@ package calsync
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 
 	"go.kenn.io/msgvault/internal/gcal"
+	"go.kenn.io/msgvault/internal/rederive"
 	"go.kenn.io/msgvault/internal/store"
 )
 
@@ -19,7 +20,7 @@ func (s *Syncer) Incremental(ctx context.Context) (Result, error) {
 	if err := ValidateMinAccessRole(s.opts.MinAccessRole); err != nil {
 		return Result{}, err
 	}
-	sources, err := s.store.GetSourcesByTypeAndAccount(gcal.SourceType, s.opts.AccountEmail)
+	sources, err := s.store.GetSourcesByTypeAndAccountContext(ctx, gcal.SourceType, s.opts.AccountEmail)
 	if err != nil {
 		return Result{}, fmt.Errorf("enumerate calendar sources: %w", err)
 	}
@@ -32,11 +33,27 @@ func (s *Syncer) Incremental(ctx context.Context) (Result, error) {
 			firstErr = err
 		}
 	}
+	selectedCalendars := make(map[string]struct{}, len(s.opts.Calendars))
+	for _, calendarID := range s.opts.Calendars {
+		selectedCalendars[calendarID] = struct{}{}
+	}
+	activeSources := make([]*store.Source, 0, len(sources))
+	for _, src := range sources {
+		if src.MergedIntoSourceID != 0 {
+			cfg := parseSourceConfig(src.SyncConfig)
+			if _, selected := selectedCalendars[cfg.CalendarID]; selected {
+				recordErr(fmt.Errorf("calendar %q source is retired: %w", cfg.CalendarID, store.ErrSourceRetired))
+			}
+			continue
+		}
+		activeSources = append(activeSources, src)
+	}
+	sources = activeSources
 
 	if s.shouldPersistOAuthApp() {
 		for _, src := range sources {
 			cfg := parseSourceConfig(src.SyncConfig)
-			if err := s.updateCalendarSourceOAuthApp(src.ID, cfg.CalendarID); err != nil {
+			if err := s.updateCalendarSourceOAuthApp(ctx, src.ID, cfg.CalendarID); err != nil {
 				recordErr(err)
 			}
 		}
@@ -78,7 +95,6 @@ func (s *Syncer) Incremental(ctx context.Context) (Result, error) {
 		err := s.incrementalCalendar(ctx, src, cal, &result)
 		if errors.Is(err, ErrSyncTokenExpired) {
 			s.logger.Warn("calendar sync token expired; running full resync", "calendar", cal.ID)
-			_ = s.store.UpdateSourceSyncCursor(src.ID, "")
 			if ferr := s.syncCalendarFull(ctx, cal, &result); ferr != nil {
 				recordErr(ferr)
 				continue
@@ -103,10 +119,14 @@ func (s *Syncer) Incremental(ctx context.Context) (Result, error) {
 // so the next sync re-delivers and retries the failed events rather than losing
 // them. A 410 surfaces as ErrSyncTokenExpired for the caller to self-heal.
 func (s *Syncer) incrementalCalendar(ctx context.Context, src *store.Source, cal gcal.Calendar, result *Result) error {
+	rederive.Heal(ctx, s.logger, s.store, src)
 	syncID, err := s.store.StartSync(src.ID, "incremental")
 	if err != nil {
 		return fmt.Errorf("start sync: %w", err)
 	}
+	scoped := *s
+	scoped.store = s.store.ScopedToSync(src.ID, syncID)
+	s = &scoped
 	fail := func(e error) error {
 		_ = s.store.FailSync(syncID, e.Error())
 		return e
@@ -129,9 +149,12 @@ func (s *Syncer) incrementalCalendar(ctx context.Context, src *store.Source, cal
 			PageToken:    pageToken,
 		})
 		if err != nil {
-			var gone *gcal.GoneError
-			if errors.As(err, &gone) {
-				_ = s.store.FailSync(syncID, ErrSyncTokenExpired.Error())
+			if _, ok := errors.AsType[*gcal.GoneError](err); ok {
+				if failErr := s.store.FailSyncAndClearSourceCursorContext(
+					ctx, syncID, src.ID, ErrSyncTokenExpired.Error(),
+				); failErr != nil {
+					return fmt.Errorf("expire calendar sync token: %w", failErr)
+				}
 				return ErrSyncTokenExpired
 			}
 			return fail(fmt.Errorf("events.list: %w", err))
@@ -139,7 +162,7 @@ func (s *Syncer) incrementalCalendar(ctx context.Context, src *store.Source, cal
 
 		for i := range page.Items {
 			ev := page.Items[i]
-			added, cancelled, perr := s.persistOne(src.ID, cal, ev, result)
+			added, cancelled, perr := s.persistOne(ctx, src.ID, cal, ev, result)
 			if perr != nil {
 				cp.ErrorsCount++
 				s.recordItemError(syncID, ev.ID, perr)
@@ -179,18 +202,21 @@ func (s *Syncer) incrementalCalendar(ctx context.Context, src *store.Source, cal
 		return fail(fmt.Errorf("%d calendar event(s) failed to persist; sync token not advanced so they retry on the next sync", cp.ErrorsCount))
 	}
 
-	if finalToken != "" {
-		if err := s.store.UpdateSourceSyncCursor(src.ID, finalToken); err != nil {
-			return fail(fmt.Errorf("update cursor: %w", err))
-		}
-	}
-	if err := s.store.CompleteSync(syncID, finalToken); err != nil {
-		return fail(fmt.Errorf("complete sync: %w", err))
-	}
-	if err := s.store.RecomputeConversationStats(src.ID); err != nil {
+	if err := s.store.RecomputeConversationStatsContext(ctx, src.ID); err != nil {
 		s.logger.Warn("recompute conversation stats failed", "calendar", cal.ID, "error", err)
 	}
-	_ = s.store.CheckpointWAL()
+	var completeErr error
+	if finalToken != "" {
+		completeErr = s.store.CompleteSyncAndUpdateSourceCursorContext(
+			ctx, syncID, src.ID, finalToken,
+		)
+	} else {
+		completeErr = s.store.CompleteSyncContext(ctx, syncID, finalToken)
+	}
+	if completeErr != nil {
+		return fail(fmt.Errorf("complete sync: %w", completeErr))
+	}
+	_ = s.store.CheckpointWALPassive(ctx)
 	s.logger.Info("calendar incremental sync complete",
 		"calendar", cal.ID, "events_processed", cp.MessagesProcessed,
 		"events_added", cp.MessagesAdded, "events_cancelled", cp.MessagesUpdated,

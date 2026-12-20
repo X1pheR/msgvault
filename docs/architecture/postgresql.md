@@ -1,4 +1,5 @@
 ---
+last_edited: 2026-11-06
 title: PostgreSQL Backend
 description: Run msgvault on PostgreSQL with native full-text search and optional pgvector semantic search.
 ---
@@ -25,8 +26,9 @@ stores embeddings in the same database as the message archive.
 
 - PostgreSQL 16 is the tested target.
 - The `pgvector` extension must be available if `[vector].enabled = true`.
-- The msgvault database role needs normal DDL privileges so msgvault can create
-  its schema on first connection.
+- The standalone msgvault database role needs normal DDL privileges so msgvault
+  can create its schema on first connection. The [Go library](../guides/embedding.md)
+  separates privileged setup from a runtime role that cannot perform DDL.
 
 msgvault runs `CREATE EXTENSION IF NOT EXISTS vector` when the pgvector backend
 initializes. If your role cannot create extensions, have an administrator install
@@ -147,7 +149,7 @@ workspaces; and Relationships' ranking, timeline, and identity link/unlink
 cache refresh) have no PostgreSQL equivalent: those endpoints detect the
 missing DuckDB/Parquet cache and return a named unavailable-cache state
 rather than falling back to live SQL. If you see that state on a PostgreSQL
-backend, it is expected — the [cache troubleshooting guidance](/web-ui/#cache-states)
+backend, it is expected — the [cache troubleshooting guidance](/docs/web-ui/#cache-states)
 applies to SQLite archives only.
 
 ## Current Scope
@@ -182,6 +184,20 @@ Not implemented:
 
 ## Operational Notes
 
+Serialized source removal fences writes to every table reachable through an
+`ON DELETE CASCADE` chain, including recording references, source-merge
+evidence, visual publications and claims, and loop evidence. Reads remain
+available. Recording reconciliation, visual publication transactions,
+loop-evidence creation, and the shared message-write helper take the
+`sync_runs` maintenance gate before child writes and parent foreign-key
+checks. This includes unscoped attachment metadata updates. Maintenance locks
+attachments before visual publications so in-flight attachment invalidation
+triggers can finish. Source merges take the identity-revision row lock before
+writing archive rows, matching source removal. Keep these lock orders
+when adding writers; adding a table to the maintenance lock list alone can
+create a deadlock. The PostgreSQL catalog regression checks the full cascade
+chain whenever the schema changes.
+
 If you expose `serve` or MCP beyond localhost, use a dedicated PostgreSQL role
 with the minimum privileges needed for that process. msgvault's read-only mode
 uses a per-session `default_transaction_read_only` setting, which is a useful
@@ -192,5 +208,5 @@ that generation's embedding rows so old vectors do not consume search candidate
 budget for the active generation. Frequent full rebuilds can create dead tuples,
 so monitor autovacuum on the embedding tables and run maintenance when needed.
 
-See [Search Ranking Across Backends](/architecture/search-ranking/) for
+See [Search Ranking Across Backends](/docs/architecture/search-ranking/) for
 ranking differences between SQLite, PostgreSQL, sqlite-vec, and pgvector.

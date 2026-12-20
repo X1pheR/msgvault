@@ -3,12 +3,17 @@
 package generated
 
 import (
+	"time"
+
 	"github.com/doordash-oss/oapi-codegen-dd/v3/pkg/runtime"
 )
 
 type GetAggregatesQuery struct {
 	// ViewType Aggregate view type
 	ViewType *string `json:"view_type,omitempty"`
+
+	// AccountScopes JSON list of account scopes that intersect, for structured clients
+	AccountScopes *string `json:"account_scopes,omitempty"`
 
 	// Sort Sort field: count, size, attachment_size, or name
 	Sort *string `json:"sort,omitempty"`
@@ -25,13 +30,16 @@ type GetAggregatesQuery struct {
 	// SourceID Source ID
 	SourceID *int64 `json:"source_id,omitempty"`
 
+	// SourceIds Source IDs; repeat or comma-separate values
+	SourceIds []int64 `json:"source_ids,omitempty"`
+
 	// AttachmentsOnly Only include messages with attachments
 	AttachmentsOnly *bool `json:"attachments_only,omitempty"`
 
 	// HideDeleted Exclude deleted messages
 	HideDeleted *bool `json:"hide_deleted,omitempty"`
 
-	// SearchQuery Search query
+	// SearchQuery Search query; full text accepts standalone pipe-separated OR alternatives
 	SearchQuery *string `json:"search_query,omitempty"`
 
 	// After Lower date/time bound (RFC3339 or YYYY-MM-DD)
@@ -45,6 +53,9 @@ type GetSubAggregatesQuery struct {
 	// ViewType Aggregate view type
 	ViewType string `json:"view_type" validate:"required"`
 
+	// AccountScopes JSON list of account scopes that intersect, for structured clients
+	AccountScopes *string `json:"account_scopes,omitempty"`
+
 	// Sort Sort field: count, size, attachment_size, or name
 	Sort *string `json:"sort,omitempty"`
 
@@ -60,13 +71,16 @@ type GetSubAggregatesQuery struct {
 	// SourceID Source ID
 	SourceID *int64 `json:"source_id,omitempty"`
 
+	// SourceIds Source IDs; repeat or comma-separate values
+	SourceIds []int64 `json:"source_ids,omitempty"`
+
 	// AttachmentsOnly Only include messages with attachments
 	AttachmentsOnly *bool `json:"attachments_only,omitempty"`
 
 	// HideDeleted Exclude deleted messages
 	HideDeleted *bool `json:"hide_deleted,omitempty"`
 
-	// SearchQuery Search query
+	// SearchQuery Search query; full text accepts standalone pipe-separated OR alternatives
 	SearchQuery *string `json:"search_query,omitempty"`
 
 	// After Lower date/time bound (RFC3339 or YYYY-MM-DD)
@@ -92,6 +106,9 @@ type GetSubAggregatesQuery struct {
 
 	// Label Label filter
 	Label *string `json:"label,omitempty"`
+
+	// ListID Exact case-insensitive RFC 2919 List-Id filter
+	ListID *string `json:"list_id,omitempty"`
 
 	// MessageType Message type filter
 	MessageType *string `json:"message_type,omitempty"`
@@ -121,6 +138,88 @@ type ListAttributeDefinitionsQuery struct {
 	IncludeHidden *bool `json:"include_hidden,omitempty"`
 }
 
+type ListCalendarEventsQuery struct {
+	From time.Time `json:"from" validate:"required"`
+	To   time.Time `json:"to" validate:"required"`
+}
+
+func (l ListCalendarEventsQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(l))
+}
+
+type ListCardDAVBooksQuery struct {
+	// Connection Saved connection name; omit for all connections
+	Connection *string `json:"connection,omitempty"`
+}
+
+func (l ListCardDAVBooksQuery) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := runtime.ValidatePattern(l.Connection, `^[a-z][a-z0-9_-]{0,63}$`); err != nil {
+		errors = errors.Append("Connection", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type UnpublishCardDAVPersonQuery struct {
+	// ExpectedAddressBookID Refuse with carddav_publication_changed unless the person is published in this book and it is the write target
+	ExpectedAddressBookID *int64 `json:"expected_address_book_id,omitempty" validate:"omitempty,gte=1"`
+}
+
+func (u UnpublishCardDAVPersonQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(u))
+}
+
+type ListCardDAVRunsQuery struct {
+	// Limit Maximum runs to return (default 25, max 100)
+	Limit *int64 `json:"limit,omitempty" validate:"omitempty,gte=1,lte=100"`
+
+	// BeforeID Return runs with IDs lower than this cursor
+	BeforeID *int64 `json:"before_id,omitempty" validate:"omitempty,gte=1"`
+
+	// Connection Saved connection name; omit for all connections
+	Connection *string `json:"connection,omitempty"`
+}
+
+func (l ListCardDAVRunsQuery) Validate() error {
+	var errors runtime.ValidationErrors
+	if l.Limit != nil {
+		if err := typesValidator.Var(l.Limit, "omitempty,gte=1,lte=100"); err != nil {
+			errors = errors.Append("Limit", err)
+		}
+	}
+	if l.BeforeID != nil {
+		if err := typesValidator.Var(l.BeforeID, "omitempty,gte=1"); err != nil {
+			errors = errors.Append("BeforeID", err)
+		}
+	}
+	if err := runtime.ValidatePattern(l.Connection, `^[a-z][a-z0-9_-]{0,63}$`); err != nil {
+		errors = errors.Append("Connection", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type GetCardDAVStatusQuery struct {
+	// Connection Saved connection name; omit for all connections
+	Connection *string `json:"connection,omitempty"`
+}
+
+func (g GetCardDAVStatusQuery) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := runtime.ValidatePattern(g.Connection, `^[a-z][a-z0-9_-]{0,63}$`); err != nil {
+		errors = errors.Append("Connection", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
 type GetCLIAttachmentQuery struct {
 	// ContentHash Attachment SHA-256 content hash
 	ContentHash string `json:"content_hash" validate:"required"`
@@ -141,6 +240,15 @@ type GetCLICollectionQuery struct {
 }
 
 func (g GetCLICollectionQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type GetCLICollectionMembersQuery struct {
+	// Name Collection name
+	Name string `json:"name" validate:"required"`
+}
+
+func (g GetCLICollectionMembersQuery) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(g))
 }
 
@@ -167,6 +275,20 @@ func (g GetCLIMessageQuery) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(g))
 }
 
+type GetCLIMessageOriginalQuery struct {
+	// ID Internal message ID
+	ID *int64 `json:"id,omitempty"`
+
+	// MaxBytes Maximum decoded MIME bytes; omit for an unrestricted export
+	MaxBytes *int64 `json:"max_bytes,omitempty"`
+
+	// SourceMessageID Provider message ID
+	SourceMessageID *string `json:"source_message_id,omitempty"`
+
+	// Account Source identifier that narrows the lookup
+	Account *string `json:"account,omitempty"`
+}
+
 type GetCLIMessageRawQuery struct {
 	// ID Message numeric ID or source message ID
 	ID string `json:"id" validate:"required"`
@@ -176,8 +298,55 @@ func (g GetCLIMessageRawQuery) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(g))
 }
 
+type GetCLIMessageThreadQuery struct {
+	// ID Internal ID of a message in the conversation
+	ID *int64 `json:"id,omitempty"`
+
+	// SourceMessageID Provider ID of a message in the conversation
+	SourceMessageID *string `json:"source_message_id,omitempty"`
+
+	// ThreadID Provider conversation ID
+	ThreadID *string `json:"thread_id,omitempty"`
+
+	// Account Source identifier that narrows the lookup
+	Account *string `json:"account,omitempty"`
+
+	// All Return fixed membership for the entire conversation; cannot be combined with limit or offset
+	All *bool `json:"all,omitempty"`
+
+	// Limit Messages per page (default 100, max 500)
+	Limit *int64 `json:"limit,omitempty"`
+
+	// Offset Messages to skip
+	Offset *int64 `json:"offset,omitempty"`
+}
+
+type ExportCLIMessagesQuery struct {
+	// Start Inclusive RFC3339 lower bound
+	Start string `json:"start" validate:"required"`
+
+	// End Exclusive RFC3339 upper bound
+	End string `json:"end" validate:"required"`
+
+	// MessageType Exact message type to include (repeatable)
+	MessageType []string `json:"message_type,omitempty"`
+
+	// Source Source selector type:identifier from list-accounts (repeatable)
+	Source []string `json:"source,omitempty"`
+
+	// PersonID Export messages for the durable person's bound participants
+	PersonID *int64 `json:"person_id,omitempty"`
+}
+
+func (e ExportCLIMessagesQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(e))
+}
+
 type SearchCLIQuery struct {
-	// Q Search query
+	// IncludeSnippet Include attachment names and bounded FTS match context
+	IncludeSnippet *bool `json:"include_snippet,omitempty"`
+
+	// Q Search query; full text accepts standalone pipe-separated OR alternatives
 	Q string `json:"q" validate:"required"`
 
 	// Limit Maximum number of rows to return
@@ -188,6 +357,9 @@ type SearchCLIQuery struct {
 
 	// MessageType Message type filter; repeat or comma-separate for multiple values
 	MessageType *string `json:"message_type,omitempty"`
+
+	// DeletionScope Source deletion scope: active (default), deleted, or any
+	DeletionScope *string `json:"deletion_scope,omitempty"`
 
 	// Account Restrict to one account/source
 	Account *string `json:"account,omitempty"`
@@ -209,8 +381,17 @@ type GetCLIStatsQuery struct {
 }
 
 type SyncCLIQuery struct {
+	// BuildCache Build the analytics cache after sync even inside the interval
+	BuildCache *bool `json:"build-cache,omitempty"`
+
+	// NoBuildCache Skip the analytics cache refresh after sync
+	NoBuildCache *bool `json:"no-build-cache,omitempty"`
+
 	// Email Account email or display name to sync
 	Email *string `json:"email,omitempty"`
+
+	// SourceID Exact source ID to sync
+	SourceID *int64 `json:"source_id,omitempty"`
 
 	// Folder IMAP folder names to include (repeatable)
 	Folder []string `json:"folder,omitempty"`
@@ -220,8 +401,17 @@ type SyncCLIQuery struct {
 }
 
 type SyncFullCLIQuery struct {
+	// BuildCache Build the analytics cache after sync even inside the interval
+	BuildCache *bool `json:"build-cache,omitempty"`
+
+	// NoBuildCache Skip the analytics cache refresh after sync
+	NoBuildCache *bool `json:"no-build-cache,omitempty"`
+
 	// Email Account email or display name to sync
 	Email *string `json:"email,omitempty"`
+
+	// SourceID Exact source ID to sync
+	SourceID *int64 `json:"source_id,omitempty"`
 
 	// Query Gmail search query
 	Query *string `json:"query,omitempty"`
@@ -237,6 +427,9 @@ type SyncFullCLIQuery struct {
 
 	// Noresume Ignore checkpoints and start fresh
 	Noresume *bool `json:"noresume,omitempty"`
+
+	// RefreshLabels Refresh archived labels for one unrestricted Gmail source
+	RefreshLabels *bool `json:"refresh_labels,omitempty"`
 
 	// Folder IMAP folder names to include (repeatable)
 	Folder []string `json:"folder,omitempty"`
@@ -263,6 +456,26 @@ func (v VerifyCLIQuery) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(v))
 }
 
+type ListCommunicationServicesQuery struct {
+	// IncludeInactive Include inactive catalog entries
+	IncludeInactive *bool `json:"include_inactive,omitempty"`
+}
+
+type SearchChatsQuery struct {
+	// Q Name or title tokens; OR matching, exact matches ranked first
+	Q string `json:"q" validate:"required"`
+
+	// Limit Maximum results (default 20, max 100)
+	Limit *int64 `json:"limit,omitempty" validate:"omitempty,gte=1,lte=100"`
+
+	// SourceID Restrict to one archived source
+	SourceID *int64 `json:"source_id,omitempty" validate:"omitempty,gte=1"`
+}
+
+func (s SearchChatsQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(s))
+}
+
 type GetConversationQuery struct {
 	// Anchor Selected message ID anchoring the chronological window
 	Anchor int64 `json:"anchor"`
@@ -280,17 +493,203 @@ type GetConversationQuery struct {
 	End *string `json:"end,omitempty"`
 }
 
+type GetActivityDayQuery struct {
+	// Limit Maximum primary rows to return
+	Limit *int64 `json:"limit,omitempty" validate:"omitempty,gte=1,lte=500"`
+
+	// Offset Zero-based primary row offset
+	Offset *int64 `json:"offset,omitempty" validate:"omitempty,gte=0"`
+
+	// EntryLimit Maximum authored entries to return independently
+	EntryLimit *int64 `json:"entry_limit,omitempty" validate:"omitempty,gte=1,lte=500"`
+
+	// EntryOffset Zero-based authored-entry offset
+	EntryOffset *int64 `json:"entry_offset,omitempty" validate:"omitempty,gte=0"`
+
+	// ActivityLimitPerPerson Maximum activity references previewed for each person
+	ActivityLimitPerPerson *int64 `json:"activity_limit_per_person,omitempty" validate:"omitempty,gte=1,lte=500"`
+}
+
+func (g GetActivityDayQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type ListDayEntriesQuery struct {
+	// Limit Maximum primary rows to return
+	Limit *int64 `json:"limit,omitempty" validate:"omitempty,gte=1,lte=500"`
+
+	// Offset Zero-based primary row offset
+	Offset *int64 `json:"offset,omitempty" validate:"omitempty,gte=0"`
+}
+
+func (l ListDayEntriesQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(l))
+}
+
 type ListDeletionsQuery struct {
 	// Status Filter manifests by status (pending, in_progress, completed, failed, cancelled)
 	Status *string `json:"status,omitempty"`
 }
 
-type SearchIntegrationTasksQuery struct {
-	// Q Task title search within the configured project
-	Q string `json:"q" validate:"required"`
+type GetEmbeddingStatusQuery struct {
+	// SourceID Filter eligible/current/pending by source ID; diagnostics, throughput, job, and failures remain run-wide; ETA is null
+	SourceID *int64 `json:"source_id,omitempty" validate:"omitempty,gte=1"`
 }
 
-func (s SearchIntegrationTasksQuery) Validate() error {
+func (g GetEmbeddingStatusQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type ListIdentityMatchCandidatesQuery struct {
+	// State Candidate state filter (candidate, accepted, rejected, conflict); repeat or comma-separate for multiple values
+	State *string `json:"state,omitempty"`
+
+	// Limit Maximum candidates to return (default 100, max 500)
+	Limit *int64 `json:"limit,omitempty"`
+
+	// Offset Zero-based candidate offset
+	Offset *int64 `json:"offset,omitempty"`
+}
+
+type ListPersonMatchJudgmentsQuery struct {
+	// CandidateID Optional candidate ID; zero lists all
+	CandidateID *int64 `json:"candidate_id,omitempty"`
+
+	// Limit Maximum judgments
+	Limit *int64 `json:"limit,omitempty"`
+
+	// BeforeID Older judgments with ID below this cursor
+	BeforeID *int64 `json:"before_id,omitempty"`
+}
+
+type ImportHexRecordingQuery struct {
+	Track        ImportHexRecordingQueryTrack `json:"track" validate:"required"`
+	Identifier   string                       `json:"identifier" validate:"required"`
+	AccountEmail string                       `json:"account_email" validate:"required"`
+	MessageID    int                          `json:"message_id"`
+	Sha256       string                       `json:"sha256" validate:"required"`
+	Size         int                          `json:"size"`
+	NoBuildCache *bool                        `json:"no_build_cache,omitempty"`
+}
+
+func (i ImportHexRecordingQuery) Validate() error {
+	var errors runtime.ValidationErrors
+	if v, ok := any(i.Track).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Track", err)
+		}
+	}
+	if err := typesValidator.Var(i.Identifier, "required"); err != nil {
+		errors = errors.Append("Identifier", err)
+	}
+	if err := typesValidator.Var(i.AccountEmail, "required"); err != nil {
+		errors = errors.Append("AccountEmail", err)
+	}
+	if err := typesValidator.Var(i.Sha256, "required"); err != nil {
+		errors = errors.Append("Sha256", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type ImportMuesliRecordingQuery struct {
+	Identifier   string `json:"identifier" validate:"required"`
+	AccountEmail string `json:"account_email" validate:"required"`
+	MessageID    int    `json:"message_id"`
+	Sha256       string `json:"sha256" validate:"required"`
+	Size         int    `json:"size"`
+	NoBuildCache *bool  `json:"no_build_cache,omitempty"`
+}
+
+func (i ImportMuesliRecordingQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(i))
+}
+
+type FindKataIssuesQuery struct {
+	// MessageID Message the issues cite
+	MessageID int64 `json:"message_id"`
+
+	// AttachmentID Only issues citing this attachment of the message
+	AttachmentID *int64 `json:"attachment_id,omitempty"`
+}
+
+type GetKataIssueContextQuery struct {
+	// Offset Index of the first passage to return; pass next_offset from the previous page
+	Offset *int64 `json:"offset,omitempty"`
+}
+
+type ListOpenKataIssuesQuery struct {
+	// Q Search open issue text by whole word or enter an exact qualified ref, including closed issues, up to 256 bytes
+	Q *string `json:"q,omitempty"`
+}
+
+type SearchIntegrationTasksQuery struct {
+	// Q Task title search within the configured project; omit to list tasks
+	Q *string `json:"q,omitempty"`
+}
+
+type ListLoopsQuery struct {
+	// PersonID Only loops with this person
+	PersonID *int64 `json:"person_id,omitempty"`
+
+	// Limit Maximum loops to return
+	Limit *int64 `json:"limit,omitempty" validate:"omitempty,gte=1,lte=200"`
+}
+
+func (l ListLoopsQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(l))
+}
+
+type MarkLoopDoneQuery struct {
+	// QuestionMessageIds The list item's question_message_ids; only these are marked. Omit to cover every question visible now.
+	QuestionMessageIds []int64 `json:"question_message_ids,omitempty"`
+}
+
+type SnoozeLoopQuery struct {
+	// QuestionMessageIds The list item's question_message_ids; only these are marked. Omit to cover every question visible now.
+	QuestionMessageIds []int64 `json:"question_message_ids,omitempty"`
+}
+
+type SearchMediaQuery struct {
+	// Q Words to find in recordings and attachments
+	Q string `json:"q" validate:"required"`
+
+	// Mode Search mode for recordings and attachments: lexical (default), semantic, or hybrid
+	Mode *string `json:"mode,omitempty"`
+
+	// PersonID Durable person ID
+	PersonID *int64 `json:"person_id,omitempty"`
+
+	// ParticipantID Observed participant ID; selects its current Explore identity cluster; mutually exclusive with person_id
+	ParticipantID *int64 `json:"participant_id,omitempty"`
+
+	// Direction Person relation: from_person, to_person, or group
+	Direction []string `json:"direction,omitempty"`
+
+	// Limit Maximum occurrences to return, default 20, max 100
+	Limit *int64 `json:"limit,omitempty"`
+}
+
+func (s SearchMediaQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(s))
+}
+
+type GetMeetingRecordQuery struct {
+	Ref string `json:"ref" validate:"required"`
+}
+
+func (g GetMeetingRecordQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type SuggestMeetingLinksQuery struct {
+	Ref   string `json:"ref" validate:"required"`
+	Limit *int64 `json:"limit,omitempty" validate:"omitempty,gte=1,lte=100"`
+}
+
+func (s SuggestMeetingLinksQuery) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(s))
 }
 
@@ -303,6 +702,18 @@ type ListMessagesQuery struct {
 }
 
 type ListChangedMessagesQuery struct {
+	// PersonID Only messages sent by a linked identity of this person
+	PersonID *int64 `json:"person_id,omitempty"`
+
+	// SourceID Source IDs; repeat for multiple sources (maximum 50)
+	SourceID []int64 `json:"source_id,omitempty"`
+
+	// ConversationID Conversation IDs; repeat for multiple conversations (maximum 50)
+	ConversationID []int64 `json:"conversation_id,omitempty"`
+
+	// IncomingOnly Best-effort incoming filter; direction corrections alone do not redeliver changes
+	IncomingOnly *bool `json:"incoming_only,omitempty"`
+
 	// Cursor Opaque cursor from the next_cursor of the previous response, sent back verbatim. Do not parse, construct, compare, or order it; its contents may change without notice. Omit, or send it empty, to start from the beginning of the archive. The token is not authenticated: the server does not sign it and cannot tell one it issued from a well-formed one you built, so a fabricated cursor naming this archive is accepted and simply moves your own position. Rejected with 400 invalid_cursor, rather than read as the beginning: a token the server cannot read, one carrying a cursor format this build does not speak, and one issued against a different archive
 	Cursor *string `json:"cursor,omitempty"`
 
@@ -311,6 +722,9 @@ type ListChangedMessagesQuery struct {
 }
 
 type FilterMessagesQuery struct {
+	// AccountScopes JSON list of account scopes that intersect, for structured clients
+	AccountScopes *string `json:"account_scopes,omitempty"`
+
 	// Sender Sender email/address filter
 	Sender *string `json:"sender,omitempty"`
 
@@ -329,6 +743,9 @@ type FilterMessagesQuery struct {
 	// Label Label filter
 	Label *string `json:"label,omitempty"`
 
+	// ListID Exact case-insensitive RFC 2919 List-Id filter
+	ListID *string `json:"list_id,omitempty"`
+
 	// MessageType Message type filter
 	MessageType *string `json:"message_type,omitempty"`
 
@@ -343,6 +760,9 @@ type FilterMessagesQuery struct {
 
 	// SourceID Source ID
 	SourceID *int64 `json:"source_id,omitempty"`
+
+	// SourceIds Source IDs; repeat or comma-separate values
+	SourceIds []int64 `json:"source_ids,omitempty"`
 
 	// AttachmentsOnly Only include messages with attachments
 	AttachmentsOnly *bool `json:"attachments_only,omitempty"`
@@ -373,6 +793,9 @@ type FilterMessagesQuery struct {
 }
 
 type GetGmailIDsByFilterQuery struct {
+	// AccountScopes JSON list of account scopes that intersect, for structured clients
+	AccountScopes *string `json:"account_scopes,omitempty"`
+
 	// Sender Sender email/address filter
 	Sender *string `json:"sender,omitempty"`
 
@@ -391,6 +814,9 @@ type GetGmailIDsByFilterQuery struct {
 	// Label Label filter
 	Label *string `json:"label,omitempty"`
 
+	// ListID Exact case-insensitive RFC 2919 List-Id filter
+	ListID *string `json:"list_id,omitempty"`
+
 	// MessageType Message type filter
 	MessageType *string `json:"message_type,omitempty"`
 
@@ -405,6 +831,9 @@ type GetGmailIDsByFilterQuery struct {
 
 	// SourceID Source ID
 	SourceID *int64 `json:"source_id,omitempty"`
+
+	// SourceIds Source IDs; repeat or comma-separate values
+	SourceIds []int64 `json:"source_ids,omitempty"`
 
 	// AttachmentsOnly Only include messages with attachments
 	AttachmentsOnly *bool `json:"attachments_only,omitempty"`
@@ -432,6 +861,21 @@ type GetGmailIDsByFilterQuery struct {
 
 	// Direction Sort direction: asc or desc
 	Direction *string `json:"direction,omitempty"`
+
+	// Q Structured search query
+	Q *string `json:"q,omitempty"`
+
+	// SearchMode Search mode: fast, deep, or aggregate; required with q
+	SearchMode *string `json:"search_mode,omitempty"`
+
+	// MaxResults Maximum results for bounded search-aware deletion resolution (max 100001)
+	MaxResults *int64 `json:"max_results,omitempty"`
+
+	// ViewType Aggregate view type; required for aggregate search
+	ViewType *string `json:"view_type,omitempty"`
+
+	// AggregateKey Displayed aggregate row key; required for aggregate search
+	AggregateKey *string `json:"aggregate_key,omitempty"`
 }
 
 type GetMessageInlinePartQuery struct {
@@ -443,12 +887,225 @@ func (g GetMessageInlinePartQuery) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(g))
 }
 
+type GetMessageTagsQuery struct {
+	// Mailbox Exact IMAP mailbox; defaults to the current original copy or sole current membership
+	Mailbox *string `json:"mailbox,omitempty"`
+}
+
+type ListOperationRunsQuery struct {
+	// Kind Exact operation kind
+	Kind *ListOperationRunsQueryKind `json:"kind,omitempty"`
+
+	// Lane Exact semantic operation lane
+	Lane *ListOperationRunsQueryLane `json:"lane,omitempty"`
+
+	// State Exact operation state
+	State *ListOperationRunsQueryState `json:"state,omitempty"`
+
+	// StartedFrom Inclusive canonical UTC RFC3339 lower bound
+	StartedFrom *time.Time `json:"started_from,omitempty"`
+
+	// StartedBefore Exclusive canonical UTC RFC3339 upper bound
+	StartedBefore *time.Time `json:"started_before,omitempty"`
+
+	// Limit Maximum runs to return (default 25, max 100)
+	Limit *int64 `json:"limit,omitempty" validate:"omitempty,gte=1,lte=100"`
+
+	// Cursor Opaque cursor bound to this archive and the complete normalized filter set
+	Cursor *string `json:"cursor,omitempty"`
+}
+
+func (l ListOperationRunsQuery) Validate() error {
+	var errors runtime.ValidationErrors
+	if l.Kind != nil {
+		if v, ok := any(l.Kind).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Kind", err)
+			}
+		}
+	}
+	if l.Lane != nil {
+		if v, ok := any(l.Lane).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Lane", err)
+			}
+		}
+	}
+	if l.State != nil {
+		if v, ok := any(l.State).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("State", err)
+			}
+		}
+	}
+	if l.Limit != nil {
+		if err := typesValidator.Var(l.Limit, "omitempty,gte=1,lte=100"); err != nil {
+			errors = errors.Append("Limit", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type ListOrganizationsQuery struct {
+	// Limit Maximum results
+	Limit *int64 `json:"limit,omitempty"`
+
+	// Offset Results to skip
+	Offset *int64 `json:"offset,omitempty"`
+
+	// IncludeRetired Include retired organizations
+	IncludeRetired *bool `json:"include_retired,omitempty"`
+
+	// Q Canonical name or current saved name (alias, former, legal, or abbreviation) prefix; wildcard characters are literal
+	Q *string `json:"q,omitempty"`
+}
+
+type ListOrganizationAttributesQuery struct {
+	// IncludeSuperseded Include superseded values
+	IncludeSuperseded *bool `json:"include_superseded,omitempty"`
+
+	// DefinitionSlug Restrict to one definition
+	DefinitionSlug *string `json:"definition_slug,omitempty"`
+}
+
+type ClearOrganizationAttributeQuery struct {
+	// Ordinal Ordinal for a multi-valued definition
+	Ordinal *int64 `json:"ordinal,omitempty"`
+
+	// ExpectedValueID Compare-and-swap: the current value ID expected to be superseded
+	ExpectedValueID *int64 `json:"expected_value_id,omitempty"`
+
+	// DryRun Validate and preview without writing
+	DryRun *bool `json:"dry_run,omitempty"`
+}
+
+type ListOrganizationEmploymentsQuery struct {
+	// CurrentOnly Only current employments
+	CurrentOnly *bool `json:"current_only,omitempty"`
+
+	// Limit Maximum results
+	Limit *int64 `json:"limit,omitempty"`
+
+	// Offset Results to skip
+	Offset *int64 `json:"offset,omitempty"`
+}
+
+type GetPersonByUIDQuery struct {
+	// UID Exact vCard UID or CardDAV resource UID
+	UID string `json:"uid" validate:"required,min=1"`
+}
+
+func (g GetPersonByUIDQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type FindContactCandidatesQuery struct {
+	// Query Literal name tokens; all tokens must match. 1..256 UTF-8 bytes, at most 16 tokens. Wildcards are literal.
+	Query   string `json:"query" validate:"required"`
+	Limit   *int64 `json:"limit,omitempty" validate:"omitempty,gte=1,lte=100"`
+	AfterID *int64 `json:"after_id,omitempty" validate:"omitempty,gte=0"`
+}
+
+func (f FindContactCandidatesQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(f))
+}
+
+type ListDirectoryPeopleQuery struct {
+	// Q Lexical query over person names, contact points, and organizations
+	Q *string `json:"q,omitempty"`
+
+	// Address Literal case-insensitive substring of current bound participant identities or curated contact points
+	Address *string `json:"address,omitempty"`
+
+	// Cursor Opaque cursor returned by the previous Directory page
+	Cursor *string `json:"cursor,omitempty"`
+
+	// Limit Maximum rows to return (default 50, max 100)
+	Limit *int64 `json:"limit,omitempty"`
+
+	// ContactState Current contact state: active or inactive
+	ContactState *string `json:"contact_state,omitempty"`
+
+	// Category Current person category
+	Category *string `json:"category,omitempty"`
+
+	// Organization Current canonical organization name
+	Organization *string `json:"organization,omitempty"`
+
+	// OrganizationID Exact active canonical organization ID; current employment only, zero omits scope
+	OrganizationID *int64 `json:"organization_id,omitempty"`
+
+	// PrimaryChannel Primary communication channel
+	PrimaryChannel *string `json:"primary_channel,omitempty"`
+
+	// LastContactAfter Return people contacted at or after this RFC3339 timestamp
+	LastContactAfter *time.Time `json:"last_contact_after,omitempty"`
+
+	// LastContactBefore Return people contacted at or before this RFC3339 timestamp
+	LastContactBefore *time.Time `json:"last_contact_before,omitempty"`
+
+	// Cadence Cadence filter: overdue, due (includes overdue), no_list, or unknown
+	Cadence *string `json:"cadence,omitempty"`
+
+	// DueWithinDays UTC days ahead for cadence=due, 0..3660 (default 0)
+	DueWithinDays *int64 `json:"due_within_days,omitempty"`
+
+	// Sort Directory order: name, last_contact_desc, last_contact_asc, most_overdue, or next_due
+	Sort *ListDirectoryPeopleQuerySort `json:"sort,omitempty"`
+}
+
+func (l ListDirectoryPeopleQuery) Validate() error {
+	var errors runtime.ValidationErrors
+	if l.Sort != nil {
+		if v, ok := any(l.Sort).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Sort", err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type GetPersonMessagingRoutesQuery struct {
+	// PersonUID Canonical or retired person UID. Tombstones return 410; unknown UIDs return 404.
+	PersonUID string `json:"person_uid" validate:"required"`
+
+	// Network Lowercase service name such as whatsapp or discord; unknown networks remain visible as unresolved.
+	Network             *string `json:"network,omitempty"`
+	SourceID            *int64  `json:"source_id,omitempty" validate:"omitempty,gte=0"`
+	Limit               *int64  `json:"limit,omitempty" validate:"omitempty,gte=1,lte=100"`
+	AfterConversationID *int64  `json:"after_conversation_id,omitempty" validate:"omitempty,gte=0"`
+	AfterContactPointID *int64  `json:"after_contact_point_id,omitempty" validate:"omitempty,gte=0"`
+	AfterObservationID  *int64  `json:"after_observation_id,omitempty" validate:"omitempty,gte=0"`
+	AfterSuggestionID   *int64  `json:"after_suggestion_id,omitempty" validate:"omitempty,gte=0"`
+}
+
+func (g GetPersonMessagingRoutesQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
 type ListPersonAttributesQuery struct {
 	// History Include superseded values
 	History *bool `json:"history,omitempty"`
 
 	// Slug Restrict the response to one definition slug
 	Slug *string `json:"slug,omitempty"`
+
+	// Ordinal Restrict values to one ordinal within a definition
+	Ordinal *int64 `json:"ordinal,omitempty" validate:"omitempty,gte=0"`
+
+	// UniversalID Restrict the response to one portable definition identifier
+	UniversalID *string `json:"universal_id,omitempty"`
+}
+
+func (l ListPersonAttributesQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(l))
 }
 
 type ClearPersonAttributeQuery struct {
@@ -467,26 +1124,222 @@ type SetPersonAttributeQuery struct {
 	DryRun *bool `json:"dry_run,omitempty"`
 }
 
-type SearchMessagesQuery struct {
-	// Q Search query
-	Q string `json:"q" validate:"required"`
+type ListPersonBriefVersionsQuery struct {
+	// Limit Maximum versions to return (default 20, max 200)
+	Limit *int64 `json:"limit,omitempty"`
 
-	// Mode Search mode: fts, vector, or hybrid
-	Mode *string `json:"mode,omitempty"`
+	// BeforeVersion Only versions older than this one
+	BeforeVersion *int64 `json:"before_version,omitempty" validate:"omitempty,gte=1"`
+}
 
-	// Page One-based page number (default 1; values below 1 are clamped to 1). Non-numeric values are rejected with 400.
-	Page *int64 `json:"page,omitempty"`
+func (l ListPersonBriefVersionsQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(l))
+}
 
-	// PageSize Page size (default 20, max 100; out-of-range values are clamped). Non-numeric values are rejected with 400.
-	PageSize *int64 `json:"page_size,omitempty"`
+type ListPersonActivityDaysQuery struct {
+	// From Inclusive first local calendar date
+	From *string `json:"from,omitempty"`
 
-	// Offset Zero-based ranking offset for vector or hybrid search (default 0)
+	// To Inclusive last local calendar date
+	To *string `json:"to,omitempty"`
+
+	// Limit Maximum primary rows to return
+	Limit *int64 `json:"limit,omitempty" validate:"omitempty,gte=1,lte=500"`
+
+	// Offset Zero-based primary row offset
+	Offset *int64 `json:"offset,omitempty" validate:"omitempty,gte=0"`
+}
+
+func (l ListPersonActivityDaysQuery) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := runtime.ValidatePattern(l.From, `^[0-9]{4}-[0-9]{2}-[0-9]{2}$`); err != nil {
+		errors = errors.Append("From", err)
+	}
+	if err := runtime.ValidatePattern(l.To, `^[0-9]{4}-[0-9]{2}-[0-9]{2}$`); err != nil {
+		errors = errors.Append("To", err)
+	}
+	if l.Limit != nil {
+		if err := typesValidator.Var(l.Limit, "omitempty,gte=1,lte=500"); err != nil {
+			errors = errors.Append("Limit", err)
+		}
+	}
+	if l.Offset != nil {
+		if err := typesValidator.Var(l.Offset, "omitempty,gte=0"); err != nil {
+			errors = errors.Append("Offset", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type GetPersonActivityDayQuery struct {
+	// Limit Maximum primary rows to return
+	Limit *int64 `json:"limit,omitempty" validate:"omitempty,gte=1,lte=500"`
+
+	// Offset Zero-based primary row offset
+	Offset *int64 `json:"offset,omitempty" validate:"omitempty,gte=0"`
+
+	// EntryLimit Maximum authored entries to return independently
+	EntryLimit *int64 `json:"entry_limit,omitempty" validate:"omitempty,gte=1,lte=500"`
+
+	// EntryOffset Zero-based authored-entry offset
+	EntryOffset *int64 `json:"entry_offset,omitempty" validate:"omitempty,gte=0"`
+}
+
+func (g GetPersonActivityDayQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type ListPersonEmploymentsQuery struct {
+	// CurrentOnly Only current employments
+	CurrentOnly *bool `json:"current_only,omitempty"`
+
+	// Limit Maximum results
+	Limit *int64 `json:"limit,omitempty"`
+
+	// Offset Results to skip
+	Offset *int64 `json:"offset,omitempty"`
+}
+
+type ListPersonFactClaimsQuery struct {
+	// Target Exact target as kind:key:sha256:<64 lowercase hex characters>
+	Target *string `json:"target,omitempty"`
+
+	// Limit Maximum rows to return (default 50, max 200)
+	Limit *int64 `json:"limit,omitempty"`
+
+	// Offset Zero-based row offset
+	Offset *int64 `json:"offset,omitempty"`
+}
+
+type ListPersonFactDecisionsQuery struct {
+	// Target Exact target as kind:key:sha256:<64 lowercase hex characters>
+	Target *string `json:"target,omitempty"`
+
+	// Limit Maximum rows to return (default 50, max 200)
+	Limit *int64 `json:"limit,omitempty"`
+
+	// Offset Zero-based row offset
 	Offset *int64 `json:"offset,omitempty"`
 
-	// Explain Include score explanation when mode is vector or hybrid
+	// ClaimKey Restrict to one claim key
+	ClaimKey *string `json:"claim_key,omitempty"`
+}
+
+type ListPersonFactEvidenceQuery struct {
+	// Target Exact target as kind:key:sha256:<64 lowercase hex characters>
+	Target *string `json:"target,omitempty"`
+
+	// Limit Maximum rows to return (default 50, max 200)
+	Limit *int64 `json:"limit,omitempty"`
+
+	// Offset Zero-based row offset
+	Offset *int64 `json:"offset,omitempty"`
+
+	// EvidenceID Restrict to one evidence row
+	EvidenceID *int64 `json:"evidence_id,omitempty"`
+}
+
+type ListPersonFactEvidenceStatusEventsQuery struct {
+	// EvidenceKey Restrict to one immutable evidence key
+	EvidenceKey *string `json:"evidence_key,omitempty"`
+
+	// Supported Restrict to supported or unsupported events
+	Supported *bool `json:"supported,omitempty"`
+
+	// Limit Maximum events to return (default 50, max 200)
+	Limit *int64 `json:"limit,omitempty"`
+
+	// Offset Zero-based event offset
+	Offset *int64 `json:"offset,omitempty"`
+}
+
+type ListPersonMergesQuery struct {
+	// Limit Maximum results
+	Limit *int64 `json:"limit,omitempty"`
+
+	// Offset Results to skip
+	Offset *int64 `json:"offset,omitempty"`
+}
+
+type GetPersonNetworkQuery struct {
+	// Depth Breadth-first depth (default 1, minimum 1, maximum 3)
+	Depth *int64 `json:"depth,omitempty" validate:"omitempty,gte=1,lte=3"`
+
+	// IncludeEnded Include ended relationships and employment records
+	IncludeEnded *bool `json:"include_ended,omitempty"`
+}
+
+func (g GetPersonNetworkQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
+type AppendPersonNoteQuery struct {
+	// DryRun Validate and preview without writing
+	DryRun *bool `json:"dry_run,omitempty"`
+}
+
+type ListPersonRelationshipsQuery struct {
+	IncludeEnded *bool `json:"include_ended,omitempty"`
+}
+
+type ListPersonFactTargetsQuery struct {
+	// IncludeSensitive Include sensitive targets
+	IncludeSensitive *bool `json:"include_sensitive,omitempty"`
+}
+
+type ListPersonRelationshipReviewsQuery struct {
+	Status   *ListPersonRelationshipReviewsQueryStatus `json:"status,omitempty"`
+	PersonID *int64                                    `json:"person_id,omitempty"`
+}
+
+func (l ListPersonRelationshipReviewsQuery) Validate() error {
+	var errors runtime.ValidationErrors
+	if l.Status != nil {
+		if v, ok := any(l.Status).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Status", err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type RunQueryQuery struct {
+	// Fresh Request a background cache check including writes committed before this request
+	Fresh *bool `json:"fresh,omitempty"`
+}
+
+type RunArchiveQueryQuery struct {
+	// Fresh Request a background cache check including writes committed before this request
+	Fresh *bool `json:"fresh,omitempty"`
+}
+
+type SearchMessagesQuery struct {
+	// Q Search query; fts (and auto when falling back to fts) accepts standalone pipe-separated OR alternatives; vector and hybrid read pipes as text
+	Q string `json:"q" validate:"required"`
+
+	// Mode Search mode: fts, vector, hybrid, or auto. auto runs hybrid when vector search is ready and falls back to fts otherwise. fts accepts standalone pipe-separated OR alternatives; vector and hybrid read pipes as text. conversation_id applies in every mode; other structured filter parameters require vector or hybrid execution
+	Mode *string `json:"mode,omitempty"`
+
+	// Page One-based page number (default 1; values below 1 are clamped to 1). Rejected above 1 in vector or hybrid mode; converted to offset in auto mode when offset is omitted or 0. Non-numeric values are rejected with 400.
+	Page *int64 `json:"page,omitempty"`
+
+	// PageSize Page size (default 20, max 100 for fts; out-of-range values are clamped). Non-numeric values are rejected with 400.
+	PageSize *int64 `json:"page_size,omitempty"`
+
+	// Offset Zero-based ranking offset for vector, hybrid, or auto search (default 0)
+	Offset *int64 `json:"offset,omitempty"`
+
+	// Explain Include score explanation when hybrid or vector search runs
 	Explain *bool `json:"explain,omitempty"`
 
-	// IncludeMatches Include scored semantic chunk excerpts for vector or hybrid results
+	// IncludeMatches Include scored semantic chunk excerpts when hybrid or vector search runs
 	IncludeMatches *bool `json:"include_matches,omitempty"`
 
 	// MinScore Minimum chunk score for included excerpts; does not filter ranked messages
@@ -500,6 +1353,45 @@ type SearchMessagesQuery struct {
 
 	// Collection Restrict to one collection
 	Collection *string `json:"collection,omitempty"`
+
+	// ConversationID Exact conversation ID (all search modes)
+	ConversationID *int64 `json:"conversation_id,omitempty"`
+
+	// Sender Exact sender email/address filter (vector or hybrid mode only)
+	Sender *string `json:"sender,omitempty"`
+
+	// Recipient Exact recipient email filter across to, cc, and bcc (vector or hybrid mode only)
+	Recipient *string `json:"recipient,omitempty"`
+
+	// Domain Exact sender domain filter (vector or hybrid mode only)
+	Domain *string `json:"domain,omitempty"`
+
+	// Label Exact case-insensitive label filter (vector or hybrid mode only)
+	Label *string `json:"label,omitempty"`
+
+	// ListID Exact case-insensitive RFC 2919 List-Id filter (vector or hybrid mode only)
+	ListID *string `json:"list_id,omitempty"`
+
+	// AccountScopes JSON list of account scopes that intersect (vector or hybrid mode only)
+	AccountScopes *string `json:"account_scopes,omitempty"`
+
+	// TimePeriod Calendar period in YYYY, YYYY-MM, or YYYY-MM-DD format (vector or hybrid mode only)
+	TimePeriod *string `json:"time_period,omitempty"`
+
+	// TimeGranularity Time bucket granularity (vector or hybrid mode only)
+	TimeGranularity *string `json:"time_granularity,omitempty"`
+
+	// SourceID Exact source ID (vector or hybrid mode only)
+	SourceID *int64 `json:"source_id,omitempty"`
+
+	// AttachmentsOnly Only include messages with attachments (vector or hybrid mode only)
+	AttachmentsOnly *bool `json:"attachments_only,omitempty"`
+
+	// After Lower date/time bound (RFC3339 or YYYY-MM-DD; vector or hybrid mode only)
+	After *string `json:"after,omitempty"`
+
+	// Before Upper date/time bound (RFC3339 or YYYY-MM-DD; vector or hybrid mode only)
+	Before *string `json:"before,omitempty"`
 }
 
 func (s SearchMessagesQuery) Validate() error {
@@ -507,44 +1399,53 @@ func (s SearchMessagesQuery) Validate() error {
 }
 
 type DeepSearchQuery struct {
-	// Q Search query
+	// Q Search query; full text accepts standalone pipe-separated OR alternatives
 	Q string `json:"q" validate:"required"`
 
 	// Scope Exact search scope: body; omit for composite full-text search
 	Scope *string `json:"scope,omitempty"`
 
-	// Sender Sender email/address filter
+	// AccountScopes JSON list of account scopes that intersect, for structured clients
+	AccountScopes *string `json:"account_scopes,omitempty"`
+
+	// Sender Sender email/address filter; not supported when scope=body
 	Sender *string `json:"sender,omitempty"`
 
-	// SenderName Sender display-name filter
+	// SenderName Sender display-name filter; not supported when scope=body
 	SenderName *string `json:"sender_name,omitempty"`
 
-	// Recipient Recipient email/address filter
+	// Recipient Recipient email/address filter; not supported when scope=body
 	Recipient *string `json:"recipient,omitempty"`
 
-	// RecipientName Recipient display-name filter
+	// RecipientName Recipient display-name filter; not supported when scope=body
 	RecipientName *string `json:"recipient_name,omitempty"`
 
-	// Domain Domain filter
+	// Domain Domain filter; not supported when scope=body
 	Domain *string `json:"domain,omitempty"`
 
-	// Label Label filter
+	// Label Label filter; not supported when scope=body
 	Label *string `json:"label,omitempty"`
 
-	// MessageType Message type filter
+	// ListID Exact case-insensitive RFC 2919 List-Id filter; not supported when scope=body
+	ListID *string `json:"list_id,omitempty"`
+
+	// MessageType Message type filter; not supported when scope=body
 	MessageType *string `json:"message_type,omitempty"`
 
-	// TimePeriod Named time period
+	// TimePeriod Named time period; not supported when scope=body
 	TimePeriod *string `json:"time_period,omitempty"`
 
 	// TimeGranularity Time bucket granularity
 	TimeGranularity *string `json:"time_granularity,omitempty"`
 
-	// ConversationID Conversation ID
+	// ConversationID Conversation ID; not supported when scope=body
 	ConversationID *int64 `json:"conversation_id,omitempty"`
 
 	// SourceID Source ID
 	SourceID *int64 `json:"source_id,omitempty"`
+
+	// SourceIds Source IDs; repeat or comma-separate values; not supported by deep search
+	SourceIds []int64 `json:"source_ids,omitempty"`
 
 	// AttachmentsOnly Only include messages with attachments
 	AttachmentsOnly *bool `json:"attachments_only,omitempty"`
@@ -558,7 +1459,7 @@ type DeepSearchQuery struct {
 	// Before Upper date/time bound (RFC3339 or YYYY-MM-DD)
 	Before *string `json:"before,omitempty"`
 
-	// EmptyTargets Comma-separated aggregate view names to match empty values
+	// EmptyTargets Comma-separated aggregate view names to match empty values; not supported when scope=body
 	EmptyTargets *string `json:"empty_targets,omitempty"`
 
 	// Offset Zero-based row offset
@@ -579,6 +1480,12 @@ func (d DeepSearchQuery) Validate() error {
 }
 
 type SearchMessagesByDomainsQuery struct {
+	// SourceID Source account ID
+	SourceID *int64 `json:"source_id,omitempty"`
+
+	// SourceIds Source account IDs
+	SourceIds []int64 `json:"source_ids,omitempty"`
+
 	// Domains Comma-separated participant domains
 	Domains string `json:"domains" validate:"required"`
 
@@ -600,11 +1507,14 @@ func (s SearchMessagesByDomainsQuery) Validate() error {
 }
 
 type FastSearchQuery struct {
-	// Q Search query
+	// Q Search query; full text accepts standalone pipe-separated OR alternatives
 	Q string `json:"q" validate:"required"`
 
-	// ViewType Stats grouping view type
+	// ViewType Request aggregate stats grouped by this view; omit to skip stats
 	ViewType *string `json:"view_type,omitempty"`
+
+	// AccountScopes JSON list of account scopes that intersect, for structured clients
+	AccountScopes *string `json:"account_scopes,omitempty"`
 
 	// Sender Sender email/address filter
 	Sender *string `json:"sender,omitempty"`
@@ -623,6 +1533,127 @@ type FastSearchQuery struct {
 
 	// Label Label filter
 	Label *string `json:"label,omitempty"`
+
+	// ListID Exact case-insensitive RFC 2919 List-Id filter
+	ListID *string `json:"list_id,omitempty"`
+
+	// MessageType Message type filter
+	MessageType *string `json:"message_type,omitempty"`
+
+	// TimePeriod Named time period
+	TimePeriod *string `json:"time_period,omitempty"`
+
+	// TimeGranularity Time bucket granularity
+	TimeGranularity *string `json:"time_granularity,omitempty"`
+
+	// ConversationID Conversation ID
+	ConversationID *int64 `json:"conversation_id,omitempty"`
+
+	// SourceID Source ID
+	SourceID *int64 `json:"source_id,omitempty"`
+
+	// SourceIds Source IDs; repeat or comma-separate values
+	SourceIds []int64 `json:"source_ids,omitempty"`
+
+	// AttachmentsOnly Only include messages with attachments
+	AttachmentsOnly *bool `json:"attachments_only,omitempty"`
+
+	// HideDeleted Exclude deleted messages
+	HideDeleted *bool `json:"hide_deleted,omitempty"`
+
+	// After Lower date/time bound (RFC3339 or YYYY-MM-DD)
+	After *string `json:"after,omitempty"`
+
+	// Before Upper date/time bound (RFC3339 or YYYY-MM-DD)
+	Before *string `json:"before,omitempty"`
+
+	// EmptyTargets Comma-separated aggregate view names to match empty values
+	EmptyTargets *string `json:"empty_targets,omitempty"`
+
+	// Offset Zero-based row offset
+	Offset *int64 `json:"offset,omitempty"`
+
+	// Limit Maximum number of rows to return (default and max 500; larger values are clamped)
+	Limit *int64 `json:"limit,omitempty"`
+
+	// Sort Sort field: date, size, or subject
+	Sort *string `json:"sort,omitempty"`
+
+	// Direction Sort direction: asc or desc
+	Direction *string `json:"direction,omitempty"`
+}
+
+func (f FastSearchQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(f))
+}
+
+type FindSimilarMessagesQuery struct {
+	// MessageID Seed message ID
+	MessageID int64 `json:"message_id"`
+
+	// Limit Maximum number of rows to return
+	Limit *int64 `json:"limit,omitempty"`
+
+	// Account Account email or configured source identifier
+	Account *string `json:"account,omitempty"`
+
+	// AccountScopes JSON list of account scopes that intersect, for structured clients
+	AccountScopes *string `json:"account_scopes,omitempty"`
+
+	// MessageType Message type filter
+	MessageType *string `json:"message_type,omitempty"`
+
+	// After Lower date/time bound (RFC3339 or YYYY-MM-DD)
+	After *string `json:"after,omitempty"`
+
+	// Before Upper date/time bound (RFC3339 or YYYY-MM-DD)
+	Before *string `json:"before,omitempty"`
+
+	// HasAttachment Only include messages with attachments
+	HasAttachment *bool `json:"has_attachment,omitempty"`
+}
+
+type ListSourceStatusQuery struct {
+	// SourceType Restrict to one source type
+	SourceType *string `json:"source_type,omitempty"`
+}
+
+type GetTotalStatsQuery struct {
+	// SourceIds Source IDs; repeat the parameter for multiple sources
+	SourceIds []int64 `json:"source_ids,omitempty"`
+
+	// SearchQuery Search query; full text accepts standalone pipe-separated OR alternatives
+	SearchQuery *string `json:"search_query,omitempty"`
+
+	// SearchScope Include all message types when the search has no explicit message_type
+	SearchScope *bool `json:"search_scope,omitempty"`
+
+	// GroupBy Aggregate view type for grouping
+	GroupBy *string `json:"group_by,omitempty"`
+
+	// AccountScopes JSON list of account scopes that intersect, for structured clients
+	AccountScopes *string `json:"account_scopes,omitempty"`
+
+	// Sender Sender email/address filter
+	Sender *string `json:"sender,omitempty"`
+
+	// SenderName Sender display-name filter
+	SenderName *string `json:"sender_name,omitempty"`
+
+	// Recipient Recipient email/address filter
+	Recipient *string `json:"recipient,omitempty"`
+
+	// RecipientName Recipient display-name filter
+	RecipientName *string `json:"recipient_name,omitempty"`
+
+	// Domain Domain filter
+	Domain *string `json:"domain,omitempty"`
+
+	// Label Label filter
+	Label *string `json:"label,omitempty"`
+
+	// ListID Exact case-insensitive RFC 2919 List-Id filter
+	ListID *string `json:"list_id,omitempty"`
 
 	// MessageType Message type filter
 	MessageType *string `json:"message_type,omitempty"`
@@ -653,76 +1684,6 @@ type FastSearchQuery struct {
 
 	// EmptyTargets Comma-separated aggregate view names to match empty values
 	EmptyTargets *string `json:"empty_targets,omitempty"`
-
-	// Offset Zero-based row offset
-	Offset *int64 `json:"offset,omitempty"`
-
-	// Limit Maximum number of rows to return (default and max 500; larger values are clamped)
-	Limit *int64 `json:"limit,omitempty"`
-
-	// Sort Sort field: date, size, or subject
-	Sort *string `json:"sort,omitempty"`
-
-	// Direction Sort direction: asc or desc
-	Direction *string `json:"direction,omitempty"`
-
-	// SourceIds Source IDs; repeat the parameter for multiple sources
-	SourceIds []int64 `json:"source_ids,omitempty"`
-}
-
-func (f FastSearchQuery) Validate() error {
-	return runtime.ConvertValidatorError(typesValidator.Struct(f))
-}
-
-type FindSimilarMessagesQuery struct {
-	// MessageID Seed message ID
-	MessageID int64 `json:"message_id"`
-
-	// Limit Maximum number of rows to return
-	Limit *int64 `json:"limit,omitempty"`
-
-	// Account Account email or configured source identifier
-	Account *string `json:"account,omitempty"`
-
-	// MessageType Message type filter
-	MessageType *string `json:"message_type,omitempty"`
-
-	// After Lower date/time bound (RFC3339 or YYYY-MM-DD)
-	After *string `json:"after,omitempty"`
-
-	// Before Upper date/time bound (RFC3339 or YYYY-MM-DD)
-	Before *string `json:"before,omitempty"`
-
-	// HasAttachment Only include messages with attachments
-	HasAttachment *bool `json:"has_attachment,omitempty"`
-}
-
-type ListSourceStatusQuery struct {
-	// SourceType Restrict to one source type
-	SourceType *string `json:"source_type,omitempty"`
-}
-
-type GetTotalStatsQuery struct {
-	// SourceID Source ID
-	SourceID *int64 `json:"source_id,omitempty"`
-
-	// SourceIds Source IDs; repeat the parameter for multiple sources
-	SourceIds []int64 `json:"source_ids,omitempty"`
-
-	// AttachmentsOnly Only include messages with attachments
-	AttachmentsOnly *bool `json:"attachments_only,omitempty"`
-
-	// HideDeleted Exclude deleted messages
-	HideDeleted *bool `json:"hide_deleted,omitempty"`
-
-	// SearchQuery Search query
-	SearchQuery *string `json:"search_query,omitempty"`
-
-	// SearchScope Include all message types when the search has no explicit message_type
-	SearchScope *bool `json:"search_scope,omitempty"`
-
-	// GroupBy Aggregate view type for grouping
-	GroupBy *string `json:"group_by,omitempty"`
 }
 
 type TriggerSyncQuery struct {
@@ -763,6 +1724,9 @@ type ListTextConversationsQuery struct {
 	// SourceID Source ID
 	SourceID *int64 `json:"source_id,omitempty"`
 
+	// ParticipantID Exact participant cluster member IDs
+	ParticipantID []int64 `json:"participant_id,omitempty"`
+
 	// ContactPhone Sender phone/address filter
 	ContactPhone *string `json:"contact_phone,omitempty"`
 
@@ -801,8 +1765,14 @@ type ListTextConversationsQuery struct {
 }
 
 type ListTextConversationMessagesQuery struct {
+	// SearchQuery Full-text search within the conversation
+	SearchQuery *string `json:"search_query,omitempty"`
+
 	// SourceID Source ID
 	SourceID *int64 `json:"source_id,omitempty"`
+
+	// ParticipantID Exact participant cluster member IDs
+	ParticipantID []int64 `json:"participant_id,omitempty"`
 
 	// ContactPhone Sender phone/address filter
 	ContactPhone *string `json:"contact_phone,omitempty"`
@@ -842,6 +1812,9 @@ type ListTextConversationMessagesQuery struct {
 }
 
 type SearchTextMessagesQuery struct {
+	// SourceID Source ID
+	SourceID *int64 `json:"source_id,omitempty"`
+
 	// Q Search query
 	Q string `json:"q" validate:"required"`
 

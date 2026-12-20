@@ -36,6 +36,7 @@ func (e *blockingAnalyticsEngine) Aggregate(
 }
 
 func TestAnalyticsEngineSwapUpdatesHealthAndHandlers(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 	oldEngine := &querytest.MockEngine{
@@ -52,7 +53,7 @@ func TestAnalyticsEngineSwapUpdatesHealthAndHandlers(t *testing.T) {
 	assertHealthMode := func(want string) {
 		t.Helper()
 		rec := httptest.NewRecorder()
-		srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+		srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil))
 		require.Equal(http.StatusOK, rec.Code)
 		var body HealthResponse
 		require.NoError(json.Unmarshal(rec.Body.Bytes(), &body))
@@ -64,7 +65,7 @@ func TestAnalyticsEngineSwapUpdatesHealthAndHandlers(t *testing.T) {
 	assertHealthMode(AnalyticsModeDuckDB)
 
 	rec := httptest.NewRecorder()
-	srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/aggregates?view_type=senders", nil))
+	srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/aggregates?view_type=senders", nil))
 	require.Equal(http.StatusOK, rec.Code, rec.Body.String())
 	var body AggregateResponse
 	require.NoError(json.Unmarshal(rec.Body.Bytes(), &body))
@@ -73,6 +74,7 @@ func TestAnalyticsEngineSwapUpdatesHealthAndHandlers(t *testing.T) {
 }
 
 func TestAnalyticsEngineSwapDoesNotBlockHealthWhileRequestRuns(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 	oldEngine := &blockingAnalyticsEngine{
@@ -95,7 +97,8 @@ func TestAnalyticsEngineSwapDoesNotBlockHealthWhileRequestRuns(t *testing.T) {
 	aggregateDone := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		rec := httptest.NewRecorder()
-		srv.Router().ServeHTTP(rec, httptest.NewRequest(
+		srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(
+			t.Context(),
 			http.MethodGet,
 			"/api/v1/aggregates?view_type=senders",
 			nil,
@@ -116,17 +119,14 @@ func TestAnalyticsEngineSwapDoesNotBlockHealthWhileRequestRuns(t *testing.T) {
 		)
 		close(swapDone)
 	}()
-	require.Eventually(func() bool {
-		select {
-		case <-swapDone:
-			return true
-		default:
-			return false
-		}
-	}, time.Second, time.Millisecond, "engine swap waited for an in-flight request")
+	select {
+	case <-swapDone:
+	case <-time.After(time.Second):
+		require.FailNow("engine swap waited for an in-flight request")
+	}
 
 	health := httptest.NewRecorder()
-	srv.Router().ServeHTTP(health, httptest.NewRequest(http.MethodGet, "/health", nil))
+	srv.Router().ServeHTTP(health, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil))
 	assert.Equal(http.StatusOK, health.Code)
 	var healthBody HealthResponse
 	require.NoError(json.Unmarshal(health.Body.Bytes(), &healthBody))

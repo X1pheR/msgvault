@@ -20,10 +20,33 @@ type TextEngine interface {
 		filter TextFilter) ([]MessageSummary, error)
 
 	// TextSearch performs plain full-text search over text messages.
-	TextSearch(ctx context.Context, query string,
+	// A nil sourceID searches all Text accounts.
+	TextSearch(ctx context.Context, query string, sourceID *int64,
 		limit, offset int) ([]MessageSummary, error)
 
 	// GetTextStats returns aggregate stats for text messages.
 	GetTextStats(ctx context.Context,
 		opts TextStatsOptions) (*TotalStats, error)
+}
+
+// TextSnapshotScope identifies one logical offset-paged text request. The
+// conversation ID is nil for the conversation list and set for one timeline.
+type TextSnapshotScope struct {
+	ConversationID *int64
+	Filter         TextFilter
+}
+
+// TextSnapshotter returns a revision that changes when a text result may have
+// changed. Implementations exclude pagination from the revision.
+type TextSnapshotter interface {
+	TextSnapshotRevision(ctx context.Context, scope TextSnapshotScope) (string, error)
+}
+
+// TextSnapshotReader returns a page and a revision from one consistent read.
+// The revision changes when the result may have changed and excludes pagination.
+type TextSnapshotReader interface {
+	ListConversationsSnapshot(ctx context.Context,
+		filter TextFilter) ([]ConversationRow, string, error)
+	ListConversationMessagesSnapshot(ctx context.Context, conversationID int64,
+		filter TextFilter) ([]MessageSummary, string, error)
 }

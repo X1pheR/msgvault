@@ -1,25 +1,44 @@
 ---
+last_edited: "2026-12-05"
 title: Text Messages
 description: Import chats and texts from common exports, and browse synchronized Teams and Discord conversations in msgvault.
 ---
 
-msgvault can import chats and text messages from WhatsApp, iMessage, Google
-Voice, Facebook Messenger, and SMS Backup & Restore. It can also sync Microsoft
-Teams chats and channels through [Microsoft Teams](/usage/teams/) and Discord
-guild channels and threads through [Discord](/usage/discord/). These records
-are stored in the same database as email. The [Web UI](/web-ui/) presents chats
-as conversation rows in Everything, with individual messages available on
-drill-down; in the [TUI](/usage/tui/), press `m` to switch to text mode.
+You can search old texts and chats alongside your email. Import a local export
+using one of the commands below, or connect [Beeper](/docs/usage/beeper/),
+[Slack](/docs/usage/slack/), [Microsoft Teams](/docs/usage/teams/), or
+[Discord](/docs/usage/discord/) for ongoing sync.
+
+In the [Web UI](/docs/web-ui/), chats appear grouped into conversations under
+**Messages**; open a conversation to read its messages. In the
+[TUI](/docs/usage/tui/), press `m` to switch to Texts mode.
+
+| Local source | What to provide |
+|---|---|
+| [WhatsApp](#import-whatsapp) | Decrypted Android `msgstore.db` or Apple `ChatStorage.sqlite` |
+| [Signal](#import-signal) | Signal Android backup decrypted by signalbackup-tools |
+| [iMessage](#import-imessage) | macOS `chat.db` |
+| [iMazing Messages](#import-imazing-csv) | CSV export root or `csv/` directory |
+| [Google Voice](#import-gvoice) | Google Takeout Voice directory |
+| [Reddit](#import-reddit) | Extracted account-data CSV export (unreleased) |
+| [Telegram](#import-telegram) | Telegram Desktop Machine-readable JSON export |
+| [LINE](#import-line) | `Line.sqlite` from an unencrypted iPhone backup (unreleased on `main`) |
+| [X DMs](#import-x) | Extracted X account archive |
+| [Facebook Messenger](#import-messenger) | Download Your Information export |
+| [SMS Backup & Restore](#import-synctech-sms) | XML backup |
+| [Slackdump](/docs/usage/slack/#import-a-slackdump-export) | Export directory or ZIP |
 
 ## import-whatsapp
 
-Import messages from a decrypted WhatsApp `msgstore.db` SQLite database.
+Use `import-whatsapp` to import direct and group chats from a decrypted Android
+`msgstore.db` or an Apple `ChatStorage.sqlite` database. msgvault detects the
+database format automatically:
 
 ```bash
-msgvault import-whatsapp <msgstore.db> --phone <your-number>
+msgvault import-whatsapp <database> --phone <your-number>
 ```
 
-The `--phone` flag is required and must be in E.164 format (for example, `+447700900000`).
+You must pass `--phone` in E.164 format (for example, `+447700900000`).
 
 ### Flags
 
@@ -27,7 +46,7 @@ The `--phone` flag is required and must be in E.164 format (for example, `+44770
 |---|---|---|
 | `--phone` | Yes | Your phone number in E.164 format (must start with `+`) |
 | `--contacts` | No | Path to contacts `.vcf` file for name resolution |
-| `--media-dir` | No | Path to decrypted Media folder for attachments |
+| `--media-dir` | No | Android Media folder for attachments; Apple import is text-only |
 | `--limit` | No | Limit number of messages (for testing) |
 | `--display-name` | No | Display name for the phone owner |
 | `--no-default-identity` | No | Do not auto-confirm the phone number as this source's "me" identity |
@@ -47,26 +66,252 @@ msgvault import-whatsapp msgstore.db --phone +14155551234 \
   --contacts contacts.vcf --media-dir ./Media
 ```
 
-### Prerequisites
+### Apple WhatsApp on macOS
 
-You need a decrypted copy of your WhatsApp `msgstore.db` file. This is the SQLite database where WhatsApp stores all messages on your device. How you obtain the decrypted database depends on your platform; msgvault does not handle decryption itself.
+Point `import-whatsapp` at the native WhatsApp database or a copy of it:
 
-The importer brings in chats, messages, participants, reactions, and attachments (when `--media-dir` is provided).
+```bash
+msgvault import-whatsapp --phone +447700900000 \
+  "$HOME/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite"
+```
+
+Reading the native store may require Full Disk Access for your terminal in
+**System Settings → Privacy & Security**.
+
+To keep your archive current with the daemon, add a scheduled
+[`[[whatsapp_apple]]` entry](/docs/configuration/#apple-whatsapp-sources) and
+run `msgvault serve`. Make sure to grant Full Disk Access to the process
+running the daemon as well. The first run reads the whole store, and later runs
+pick up changed messages.
+
+To pick up new messages manually, run the same command again. Each run writes
+only messages that are new or changed, including edited text, a sender or chat
+that `LID.sqlite` now resolves to a phone number, or a message that moved to
+another chat. Because `--limit` counts only those writes, unchanged messages do
+not use it up. If a run is interrupted, run the command again to finish.
+Messages you delete in WhatsApp stay in your archive.
+
+A rerun reads only the chats that changed since the last successful import.
+WhatsApp's database tracks a revision counter on every message and group member
+row, and msgvault compares each chat's name, message count, row IDs, and
+revision totals against what it recorded last time. msgvault reads every chat
+again when `LID.sqlite`, the profile push names, the phone number, or the
+database itself (its Core Data store ID) changes, when any other import of the
+same source ran in between (even one that failed), or when the database lacks
+those counters or that ID. To compare every message regardless, for example
+after restoring an older WhatsApp backup or editing archived messages by other
+means, pass `--full`.
+
+Apple imports link text and URL replies to quoted messages in the same source.
+If the quoted message is in another chat and only becomes available in a later
+run, use `--full` to revisit the reply's chat and fill in the link.
+
+The first import of a large database can take several minutes. To pull in
+recent messages first, pass `--after` (`YYYY-MM-DD` in local time; `--before`
+also works), then run the command again without date flags:
+
+```bash
+msgvault import-whatsapp --phone +447700900000 --after 2026-01-01 \
+  "$HOME/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite"
+```
+
+`--after` includes that day and `--before` excludes it, and `--after` must be
+earlier than `--before`. A dated run imports only messages inside that window
+and never removes messages already in your archive, so the later full run adds
+the rest. It still creates every chat, so chats with no messages in the window
+appear empty until you run the full import. Android `msgstore.db` imports
+reject `--after` and `--before`.
+
+### Format limits
+
+| Format                     | Imported today                                                                                                                                            | Not included                  |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
+| Android `msgstore.db`      | Chats, messages, participants, reactions, attachment metadata, and available media from `--media-dir`                                                     | Database decryption           |
+| Apple `ChatStorage.sqlite` | Text and URL messages from direct and group chats, reply links to archived quotes, sender attribution, and available contact, participant, and push names | Media downloads and reactions |
+
+When you use `--contacts` for name matching, vCard phone numbers must include a
+country code. msgvault does not guess a country for local numbers. Apple
+imports can also fall back to the sender names stored by WhatsApp when no
+stronger name is available. Exports without the optional group-participant
+table can still be imported.
+
+Pass your own phone number with `--phone` for either format. msgvault records
+it as the source's confirmed "me" identity unless you pass
+`--no-default-identity`. This confirmation also happens after a completed run
+that reports recoverable message errors.
+
+## import-signal
+
+Import direct and group chats from a Signal Android backup. Signal encrypts
+its backup files, so first unpack one with
+[signalbackup-tools](https://github.com/bepaald/signalbackup-tools), using the
+30-digit passphrase Signal showed when you turned on chat backups:
+
+```bash
+signalbackup-tools signal-2026-01-01-00-00-00.backup <passphrase> --output ~/signal-backup/
+msgvault import-signal ~/signal-backup --phone +14155551234
+```
+
+The trailing slash selects directory output. The output directory holds `database.sqlite`, `DatabaseVersion.sbf`, and one
+`Attachment_*.bin` file per attachment. Keep `DatabaseVersion.sbf` beside the
+database so msgvault can check its version. Pass the directory or the
+`database.sqlite` file. Export without `--onlydb`, which also omits the required
+version file. Missing or oversize attachments
+and files that cannot be stored are skipped and counted; their messages still
+import. Long text stored in an attachment needs its file to import the full text; without it, only the inline preview is
+available on a first import.
+
+### Flags
+
+| Flag | Required | Description |
+|---|---|---|
+| `--phone` | Yes | Your Signal phone number in E.164 format (must start with `+`) |
+| `--trust-phone` | No | Accept `--phone` when the backup does not record its own account's number |
+| `--attachments-dir` | No | Directory holding the `Attachment_*.bin` files (default: the database's directory) |
+| `--display-name` | No | Display name for the phone owner |
+| `--limit` | No | Maximum new messages to import (0 imports all; must be non-negative) |
+| `--no-default-identity` | No | Do not auto-confirm the phone number as this source's "me" identity |
+
+msgvault identifies the backup's own account from its messages. It refuses the
+backup when no messages identify that account, when it has a different number
+than `--phone`, or when the backup does not record that account's number. A
+folder backup (Signal's newer local backup format) converted by
+signalbackup-tools leaves that number out: pass `--trust-phone` to import it
+under `--phone`.
+
+### What is imported
+
+- **Chats:** direct chats and groups, with group titles and current members.
+- **Messages:** text with `@` mentions spelled out, sender, and sent and received
+  times. Long text stored in an attachment is imported in full and indexed for search.
+- **Edits:** an edited message keeps one archive entry with its newest text and
+  is marked as edited. A short replacement takes precedence over an older long-text attachment.
+- **Replies:** a reply links to the message it quotes when that message is in
+  the archive.
+- **Reactions:** emoji reactions with who reacted.
+- **Attachments:** files from the backup directory, with captions added to the
+  message text. Stickers are marked as stickers.
+
+Contacts whose number Signal knows are matched by number, so they join the same
+person as their WhatsApp or SMS messages. Contacts Signal knows only by their
+account ID are recorded. If a later backup adds
+a phone number, their archived messages and group membership follow that contact.
+
+### Run it again
+
+Run the command with each newer backup. A rerun adds
+new messages and updates existing edits and reactions. It reuses archived
+attachments and stores newly available files. Each rerun replaces a message's reactions with
+the ones in the backup, and a message whose text was removed loses its archived
+text.
+
+Missing, oversized, or failed attachment files leave message text available and count as missing or skipped attachments. File storage failures also count as errors. Reruns store files that become available later.
+If the import fails or is interrupted, rerun it to finish.
+The message summary separates new messages from those already archived, including unchanged messages.
+The unresolved reply count covers messages written in that run.
+
+Messages deleted in Signal stay in your archive. If a later backup marks a message
+as deleted for everyone, rerunning the import keeps its earlier archived text.
+
+### Format limits
+
+msgvault reads Signal Android database versions 185 through 331. It refuses
+newer versions before writing to the archive. It reads the version from
+`DatabaseVersion.sbf`; a missing or invalid version file stops the import. Older
+versions and databases missing required tables or columns also stop with an error.
+
+These are left out:
+
+- SMS and MMS that Signal stored as the phone's SMS app, and calls. Import those
+  from an SMS backup with [`import-synctech-sms`](#import-synctech-sms).
+- Group and safety-number updates, timer changes, payments, and other events.
+- Stories and group story replies, messages deleted for everyone, scheduled messages
+  that were not sent yet, and earlier versions of edited messages.
+- MMS groups, story distribution lists, and call links.
+- Signal Desktop and iOS databases.
 
 ## import-imessage
 
-Import messages from the local iMessage database on macOS.
+Use `import-imessage` to import messages from the local iMessage database on
+macOS:
 
 ```bash
 msgvault import-imessage
 ```
 
-By default, the command reads from `~/Library/Messages/chat.db`. No positional arguments are needed.
+By default, the command reads from `~/Library/Messages/chat.db`. You do not
+need any positional arguments.
+
+To keep Messages current with the daemon, enable a schedule under
+[`[imessage]`](/docs/configuration/#imessage), grant Full Disk Access to the
+process running the daemon, and run `msgvault serve`. The first scheduled run
+each day reads all of `chat.db`; later runs read new messages. Manual imports
+always read all messages unless you set a filter. Failed messages and
+attachments are retried on the next scheduled run; attachments recorded as
+unavailable are checked again during the next daily full read. Pick an interval
+that leaves enough time for a full read. **Sources** shows
+the run history and offers **Sync now**.
 
 !!! warning
-    **Full Disk Access required.** macOS protects `~/Library/Messages/chat.db`. Before running this command, grant Full Disk Access to your terminal app in System Settings > Privacy & Security > Full Disk Access.
+    **Full Disk Access required.** macOS protects `~/Library/Messages/chat.db`. Before running this command, grant Full Disk Access to your terminal app in **System Settings > Privacy & Security > Full Disk Access**.
 
-This is a read-only operation. msgvault does not modify your iMessage database.
+This import is read-only and does not modify your iMessage database.
+
+msgvault copies eligible attachments referenced by `chat.db` into the archive
+from the `Attachments` and `StickerCache` folders under `~/Library/Messages`.
+Full reads revisit those files, so changed files are archived again, and
+bytes already archived stay in place if a file can no longer be read. If you
+are importing a copied `chat.db`, pass `--messages-root` to point at the copied
+Messages folder and rebase paths from a Mac home folder onto it. msgvault keeps
+attachment metadata when a file is unavailable or exceeds the default 250 MiB
+file limit or 20-participant conversation limit. The import summary counts
+unavailable and skipped attachments (including paths outside those folders), so
+an import without Full Disk Access on the `Attachments` folder does not look
+clean. iMessage voice notes are `.caf` files. They stay in the archive but are
+not transcribed, because Docbank only accepts the audio formats listed in
+[Send audio to Docbank](/docs/usage/beeper/#send-audio-to-docbank).
+
+To record attachment metadata without copying files, pass `--no-attachments`.
+When you pass `--no-attachments`, msgvault skips the size and participant
+limits and records metadata only. You can configure the participant and size
+limits under `[imessage]` in `config.toml`, or override the file size for one
+run with `--max-media-mb`; see [Configuration](/docs/configuration/#imessage).
+Skipped attachments keep their metadata and the reason they were skipped. If
+you rerun with a stricter limit, msgvault keeps bytes already archived for
+files that have not changed.
+
+msgvault stores Apple timestamp sentinels and dates outside years 1 through
+9999 as missing dates, while keeping those messages and their raw timestamp
+evidence (including empty sync placeholders). Undated messages are excluded
+from dated analytics.
+
+To fix dates imported by an older version of msgvault, rerun `import-imessage`
+against the same database without `--after`, `--before`, or `--limit`, keeping
+your original `--db-path` and `--me` options if you used them. The import
+updates existing messages without creating duplicates. When it clears a
+previously stored date, msgvault rebuilds analytics so the old date is removed
+there too.
+
+Each full read updates archived messages to match `chat.db`.
+Edited text replaces the archived text. When a message no longer has text in
+`chat.db` (such as when someone unsends a message on iOS 16, macOS 13, or
+later), the next full read clears its archived text and snippet, and keyword
+search no longer matches that text. The message itself stays in the archive
+with its date and participants. Messages deleted from `chat.db` also stay in
+the archive.
+
+If msgvault cannot decode a message's text in `chat.db`, it keeps the archived
+text and counts the message under `Unreadable text` in the import summary.
+Each unreadable message counts as one run error. Sources lists up to 10 unreadable messages, and each run reports them until
+their text can be read.
+
+An iMessage source stays bound to one `chat.db` database because archived
+messages are keyed by `chat.db` row ID. Before writing, `import-imessage` checks
+that incoming row IDs match the archived message GUIDs and that the database
+matches the source's saved identity. If `chat.db` was rebuilt or belongs to a
+different Mac or backup, the import stops with an error and leaves the archive
+unchanged. Point `--db-path` (or `db_path` under `[imessage]`) back to the
+original `chat.db` to resume importing into that source.
 
 ### Flags
 
@@ -78,6 +323,9 @@ This is a read-only operation. msgvault does not modify your iMessage database.
 | `--limit` | `0` | Limit number of messages (for testing) |
 | `--me` | — | Your phone/email for recipient tracking |
 | `--contacts` | — | Path to a `.vcf` file used to backfill participant display names |
+| `--messages-root` | `~/Library/Messages` | Messages folder to read attachments from; rebase copied Mac paths here |
+| `--no-attachments` | `false` | Do not copy attachment files (attachment metadata is still recorded) |
+| `--max-media-mb` | `0` | Skip files larger than this many MiB; `0` uses `max_media_mb` from `[imessage]` (default 250) |
 
 ### Examples
 
@@ -98,20 +346,101 @@ msgvault import-imessage --me +14155551234
 msgvault import-imessage --contacts ~/contacts.vcf
 ```
 
-`--contacts` accepts a vCard file such as macOS Contacts.app's **File > Export > Export vCard** output. Display names are matched by phone number or email address, and only currently-empty participant names are updated.
+`--contacts` accepts a vCard file such as macOS Contacts.app's
+**File > Export > Export vCard** output. msgvault matches display names by
+phone number or email address and only fills in participant names that are
+currently empty.
+
+## import-imazing-csv
+
+Use `import-imazing-csv` when you no longer have the original Apple Messages
+database, but you still have an iMazing CSV export:
+
+```bash
+msgvault import-imazing-csv ~/Downloads/messages-export \
+  --me +14155550100 --timezone America/Los_Angeles
+```
+
+You can pass either of these layouts:
+
+```text
+messages-export/                 messages-export/
+├── csv/                         ├── conversation-a.csv
+│   └── conversation-a.csv       └── conversation-b.csv
+└── attachments/
+    └── photo.jpg
+```
+
+If you use the second layout, place `attachments/` next to the directory you
+pass. CSV discovery does not recurse into subdirectories, and it accepts
+comma, tab, or semicolon delimiters. Each CSV file must include named
+`Chat Session`, `Message Date`, `Service`, and `Type` columns; msgvault also
+imports the other standard iMazing columns when they are present.
+
+The importer identifies group chats from observed senders. A title like
+`A & B & C` can supply extra member names only after messages identify at least
+two other senders, and a title alone does not create participants.
+
+### Flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `--me` | (required) | Your phone number or email address; determines outgoing identity |
+| `--timezone` | local IANA zone (required on Windows) | Timezone used for dates without an explicit offset |
+| `--contacts` | — | vCard file used to fill empty participant names by phone or email |
+
+Pass `--timezone` if the export came from a different timezone or your local
+zone cannot be resolved. When you omit `--timezone`, msgvault resolves the
+local IANA zone on Unix hosts; Windows has no dependable local IANA zone, so
+the flag is required there. msgvault stores the chosen IANA name with the
+source, and any later import for the same `--me` value must use the same zone
+to keep offset-free dates stable across machines and daylight-saving
+transitions.
+
+Running the command again converges on the same messages and attachment
+occurrences and adds new rows without moving existing message IDs. msgvault
+copies referenced files under `attachments/` into its content-addressed store
+up to 100 MiB per file, and records larger files as skipped. Missing files and
+filenames that match several files are reported as missing and can be resolved
+on a later rerun. None of those outcomes stop the import or contact enrichment
+from finishing. If a previously stored source file disappears, its archived
+bytes remain available; if its bytes change, msgvault updates the same
+attachment occurrence with the new content.
+
+msgvault always keeps the raw `Replying to` value. It creates a reply link only
+when that value contains exact body, sender, and rendered-date evidence for one
+earlier message in the same conversation. Ambiguous replies stay unlinked.
+
+!!! note
+    iMazing CSV rows do not share IDs with Apple's `chat.db`. Rerunning the same CSV is deterministic, but importing overlapping history through both `import-imazing-csv` and `import-imessage` can create duplicates.
+
+    `Chat Session` titles identify conversations within one imported source. Identical titles share a conversation. Renaming a title on a later export creates another conversation and can duplicate its messages.
 
 ## import-gvoice
 
-Import texts, calls, and voicemails from a Google Voice Takeout export.
+Use `import-gvoice` to import texts, calls, and voicemails from a Google Voice
+Takeout export:
 
 ```bash
 msgvault import-gvoice <takeout-voice-dir>
 ```
 
-The directory must be the "Voice" folder from a [Google Takeout](https://takeout.google.com) export. It should contain a `Calls/` subdirectory and a `Phones.vcf` file.
+Pass the `Voice` folder from a [Google Takeout](https://takeout.google.com)
+export. It should contain a `Calls/` subdirectory and a `Phones.vcf` file.
 
 !!! note
-    Only text messages appear in TUI text mode. Call logs and voicemails are stored but not currently browsable in the TUI.
+    Only text messages appear in TUI text mode. Call logs and voicemails are stored, though they are not currently browsable in the TUI.
+
+When you extract the Takeout export, keep the voicemail recordings beside their
+HTML files. msgvault archives each available recording as an attachment to its
+voicemail so you can export it with the standard
+[attachment export commands](exporting.md#export-all-attachments-from-a-message).
+
+If a voicemail has no usable audio reference or its recording cannot be stored,
+msgvault still adds an attachment record marked `failed` with reason
+`fetch_failure` and zero stored bytes. A named recording keeps its source
+filename. Because of this, attachment queries can distinguish missing audio
+from a voicemail with an archived recording.
 
 ### Flags
 
@@ -133,24 +462,30 @@ msgvault import-gvoice ~/Downloads/Takeout/Voice \
   --after 2020-01-01 --before 2024-01-01
 ```
 
-### Getting your Google Voice data
+### Get your Google Voice data
 
-1. Go to [Google Takeout](https://takeout.google.com)
-2. Deselect all products, then select only **Google Voice**
-3. Export and download the archive
-4. Extract the zip. The `Voice` folder inside the `Takeout` directory is what you pass to the command.
+1. Go to [Google Takeout](https://takeout.google.com).
+2. Deselect all products, then select only **Google Voice**.
+3. Export and download the archive.
+4. Extract the ZIP file, then pass the `Voice` folder inside `Takeout` to `msgvault import-gvoice`.
 
 ## import-messenger
 
-Import Facebook Messenger conversations from a Download Your Information export.
+Use `import-messenger` to import Facebook Messenger conversations from a
+Download Your Information export:
 
 ```bash
 msgvault import-messenger --me <you@facebook.messenger> <dyi-export-dir>
 ```
 
-`--me` is required and must use msgvault's synthetic Messenger identifier format, for example `test.user@facebook.messenger`. It becomes the source identifier and determines which messages are marked as yours.
+You must pass `--me` using msgvault's synthetic Messenger identifier format,
+for example `test.user@facebook.messenger`. msgvault uses it as the source
+identifier and to mark which messages are yours.
 
-Messenger DYI exports may contain JSON, HTML, or both. The default `--format auto` imports JSON when JSON is present because it preserves millisecond timestamps and richer reaction data. Use `--format html`, `--format json`, or `--format both` when you need to force a specific path.
+Messenger DYI exports can contain JSON, HTML, or both. By default,
+`--format auto` imports JSON when it is present because JSON preserves
+millisecond timestamps and richer reaction data. To force a specific format,
+pass `--format html`, `--format json`, or `--format both`.
 
 ### Flags
 
@@ -173,17 +508,19 @@ msgvault import-messenger --me test.user@facebook.messenger --format both ./dyi
 ```
 
 !!! note
-    Facebook DYI exports do not contain stable participant IDs. msgvault synthesizes participant identifiers from names as `<slug>@facebook.messenger`; identical slugs are treated as the same participant.
+    Facebook DYI exports do not contain stable participant IDs. msgvault synthesizes participant identifiers from names as `<slug>@facebook.messenger`, and treats identical slugs as the same participant.
 
 ## import-synctech-sms
 
-Import XML or ZIP backups produced by **SMS Backup & Restore** by SyncTech Pty Ltd.
+Use `import-synctech-sms` to import XML or ZIP backups created by
+**SMS Backup & Restore** by SyncTech Pty Ltd:
 
 ```bash
 msgvault import-synctech-sms <path> --owner-phone <your-number>
 ```
 
-The `--owner-phone` flag is required and must be in E.164 format. The importer can bring in SMS, MMS, call logs, and MMS attachments from local XML or ZIP backup files.
+You must pass `--owner-phone` in E.164 format. The importer can bring in SMS,
+MMS, call logs, and MMS attachments from local XML or ZIP backup files.
 
 ### Flags
 
@@ -206,11 +543,12 @@ msgvault import-synctech-sms sms-backup.zip --owner-phone +14155551234 --calls=f
 ```
 
 !!! warning
-    Encrypted SMS Backup & Restore backups are not supported. Disable encryption in the Android app and export again before importing.
+    Encrypted SMS Backup & Restore backups are not supported. Turn off encryption in the Android app and export again before importing.
 
-## SyncTech Google Drive Sources
+## SyncTech Google Drive sources
 
-If SMS Backup & Restore writes backups to Google Drive, configure a source once and let `msgvault serve` schedule it.
+If **SMS Backup & Restore** uploads backups to Google Drive, configure a source
+once and let `msgvault serve` import them on a schedule:
 
 ```bash
 msgvault add-synctech-sms-drive phone-backups \
@@ -221,7 +559,10 @@ msgvault add-synctech-sms-drive phone-backups \
 msgvault sync-synctech-sms phone-backups
 ```
 
-`add-synctech-sms-drive` appends a `[[synctech_sms.sources]]` entry to `config.toml`. Drive imports skip files that were already imported, wait for files to be stable before reading them, and stage downloads under the msgvault data directory while the import runs.
+`add-synctech-sms-drive` adds a `[[synctech_sms.sources]]` entry to
+`config.toml`. Drive imports skip files they already imported, wait for files
+to settle before reading them, and stage downloads under the msgvault data
+directory while the import runs.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -231,38 +572,48 @@ msgvault sync-synctech-sms phone-backups
 | `--schedule` | `30 4 * * *` | Cron schedule used by `msgvault serve` |
 | `--oauth-app` | — | Named Google OAuth app to use |
 
-## Browsing Texts
+## Browse texts
 
-Start `msgvault serve` and open the [Web UI](/web-ui/) to search email, chats,
-calendar events, and meeting notes together. Chat results stay grouped as
-conversations so short message fragments do not overwhelm Everything. Open a
-conversation to inspect its matching messages in context.
+To search email, chats, calendar events, and meeting notes together, start
+`msgvault serve` and open the [Web UI](/docs/web-ui/). Chat results stay
+grouped as conversations so short message fragments do not crowd **Messages**.
+Open any conversation to read its matching messages in context.
 
-For terminal browsing, launch the TUI and press `m` to cycle from Email to
-Texts mode. Text mode shows a conversations list; select a conversation to
-drill down into its messages. Pressing `m` again reaches Meetings, then returns
-to Email.
+To browse from the terminal, launch the TUI and press `m` to cycle from Email
+to Texts mode:
 
 ```bash
 msgvault tui
 ```
 
-Text mode is only available when text data has been imported. See the [TUI documentation](/usage/tui/) for keyboard shortcuts and navigation.
+Texts mode shows your conversations list, and you can select a conversation to
+read its messages. Pressing `m` again moves to Meetings, then People when it is
+available, and then back to Email.
+
+Texts mode is only available once you have imported text data. See the
+[TUI documentation](/docs/usage/tui/) for keyboard shortcuts and navigation.
 
 ## Deduplication
 
-All importers on this page are safe to run multiple times. Running the same import again does not create duplicates.
+You can safely run any importer on this page multiple times. Rerunning the same
+source import does not create duplicates within that source. Different formats
+that do not share source IDs, such as an iMazing CSV and `chat.db` (or Facebook
+Messenger JSON and HTML exports), can still overlap, and importing a wider
+Messenger export into an archive created by an older version can also create
+duplicate messages.
 
-## Resumable Imports
+## Resumable imports
 
-Imports use checkpoint-based resumption. If interrupted (Ctrl+C, power loss), run the same command again and it picks up where it left off.
+Large importers save checkpoints where the source format supports them. Other
+importers, including iMazing CSV, are deterministic. If a run is interrupted,
+run the same command again to update existing rows in place.
 
-## After Importing
+## After you import
 
 Most chat import and sync commands rebuild the analytics cache automatically.
-If a newly imported or synced source does not appear in aggregate views
-immediately, run `msgvault build-cache`. Your imported texts, Teams messages,
-and Discord conversations are then available in the Web UI and TUI.
+If a newly imported or synced source does not show up in aggregate views right
+away, run `msgvault build-cache`. Your imported texts, Teams messages, and
+Discord conversations are then available in the Web UI and TUI.
 
 ```bash
 # Launch the TUI and press 'm' for text mode
@@ -271,3 +622,181 @@ msgvault tui
 # View updated archive stats
 msgvault stats
 ```
+
+## import-telegram
+
+In Telegram Desktop, export your data as **Machine-readable JSON**, choose the
+media you want to keep, and import the directory containing `result.json`:
+
+```bash
+msgvault import-telegram /path/to/TelegramExport
+```
+
+Full exports identify your account automatically. For a single-chat export,
+pass your numeric Telegram user ID with `--me`:
+
+```bash
+msgvault import-telegram --me 482111 /path/to/chat-export
+```
+
+Imported messages include senders, replies, edit markers, and available media.
+The importer skips service messages, unsupported entries, and polls, locations,
+or contacts that have no text or media, and counts missing media in the import
+summary.
+
+A later or overlapping export adds new messages and fills media slots that
+still lack bytes, while archived messages keep their original text, sender,
+timestamp, and edit flag. Media you already stored does not change. Replies
+link once their parent arrives in a later export. Telegram export users link to
+Beeper users who share the same numeric Telegram user ID; for Beeper users
+already in your archive, the link appears when a sync revisits their chat
+(`sync-beeper --full` covers quiet chats).
+
+To download new messages from your account without an export, use
+[Telegram sync](telegram.md). If you also sync Telegram through Beeper,
+[choose which copy of each chat to search](searching.md#search-one-copy-of-overlapping-chats).
+
+Every exported chat becomes a conversation, even if it has no messages. On
+each import, msgvault updates the conversation title with the export's chat
+name when that name is non-empty.
+
+If an import is interrupted, rerunning it resumes after the last completed chat
+as long as `result.json` is in the same directory and its contents have not changed.
+Pass `--no-resume` to scan every chat again, or `--limit N`
+to cap how many messages one run adds.
+
+## import-reddit
+
+Unreleased: import an extracted Reddit account-data export to search Chat,
+legacy private messages, and your own posts and comments:
+
+```bash
+msgvault import-reddit /path/to/reddit-export
+msgvault import-reddit --me fictional_owner /path/to/reddit-export
+msgvault search lantern --message-type reddit_pm
+```
+
+The importer reads your handle from `statistics.csv` (`account name`). Pass
+`--me` if that value is missing; a `--me` handle that disagrees with
+`statistics.csv` stops the run before writing to the archive. Handles are
+case insensitive, accept a `u/` or `/u/` prefix, and must use ASCII letters,
+digits, underscores, or hyphens after removing that prefix. Pass
+`--no-default-identity` to skip default identity creation.
+
+The importer reads top-level regular `chat_history.csv`, `messages.csv`,
+`messages_archive.csv`, `posts.csv`, and `comments.csv`, plus numbered splits
+(`_N.csv`), in filename order. Extract ZIP archives first. Empty and
+header-only CSV files are valid, and unsupported top-level files are listed in
+the summary. Essential columns are `message_id` and `message` for Chat, and
+`id` for private messages, posts, and comments. Missing essential columns,
+empty or duplicate headers, invalid UTF-8, quoting errors, and CSV records
+over 8 MiB (including line breaks inside quoted fields) stop the run and name
+the failing file. Rows completed before an error stay archived, and later files
+are not read. Malformed `statistics.csv` rows stop preflight before any writes
+and report the file and record number.
+
+Re-run the same directory after an interruption or after fixing a bad file.
+Already archived records keep their original text and dates, new records are
+added, and missing rows never delete archived messages. Chat (`reddit_chat`)
+and legacy private messages (`reddit_pm`) join chat discovery using the generic
+`chat` conversation type without guessing whether a thread is direct or group.
+Chat rows with a `channel_url` group together under `channel_name`; rows
+without one stay isolated. Posts (`reddit_post`) and comments (`reddit_comment`)
+stay outside chat analytics and Texts mode, appear as Archive items in the Web
+UI's Explore view, and normalize subreddit titles to `r/<subreddit>`. Original
+CSV columns (including IP addresses, filenames, and record numbers) stay in raw
+message evidence, and unknown dates or senders remain unknown.
+
+Permalinks (expanded to `https://www.reddit.com/...` when relative), post URLs,
+and comment media URLs are appended to the message body for display and search.
+The per-file summary counts each eligible comment row with a nonblank `media`
+cell as a missing media reference, without downloading remote files. Undated
+records appear in live search, message details, and SQL browsing, while
+date-based cache views omit them; set
+[`[analytics].engine = "sql"`](../configuration.md#analytics) for live
+browsing. Coverage reflects only what Reddit included in the export, and format
+support is based on the
+[fixture provenance](https://github.com/kenn-io/msgvault/tree/main/internal/reddit/testdata/export)
+rather than a real user export.
+
+## import-line
+
+Available on `main`, unreleased. LINE keeps its iPhone history in a Core Data store, `Line.sqlite`, that an unencrypted iPhone backup includes. Make the backup with Finder (macOS), the Apple Devices app (Windows), or `idevicebackup2` with encryption turned off, then point the import at the backup directory, the one that holds `Manifest.db`:
+
+```bash
+msgvault import-line "$HOME/Library/Application Support/MobileSync/Backup/<device>"
+```
+
+macOS protects the backup folder. Grant Full Disk Access to the process running the msgvault daemon, which reads the backup, in **System Settings → Privacy & Security**.
+
+The command also accepts the LINE `Messages` directory copied out of a backup, or its `Line.sqlite` file. `UnifiedGroup.sqlite` beside the store supplies group names and member lists; without it, groups have no title and list only the members that `Line.sqlite` records. Group snapshots add observed members and retain members seen in earlier imports. A `Line.sqlite-wal` file beside the store is read with it, so messages the phone had not yet folded into the main file are included. The backup files themselves are never modified. A backup that holds stores for more than one LINE account (one `PrivateStore` directory per account that was ever signed in on the phone) is refused. Use a backup browser to extract the `Messages` directory for the account you want, including its SQLite files and write-ahead logs, then import the extracted directory.
+
+Direct chats, groups, and rooms become conversations. Text messages are archived with their senders and reply links; rich messages from official accounts keep their readable text. The owner of the account is read from the store's Keep Memo chat. When the store has none, pass your LINE user ID:
+
+```bash
+msgvault import-line --me u0123456789abcdef0123456789abcdef ./Messages
+```
+
+Photos, videos, files, stickers, calls, and system notices such as joins and unsent messages are counted in the import summary and skipped: the phone's store holds no media bytes, and the other kinds carry no text. Sends that never completed have no message id and are skipped too.
+
+A later backup adds the messages the archive lacks and leaves archived messages unchanged. Messages are keyed by chat and LINE message id. An interrupted import resumes after the last completed chat when `Line.sqlite` has the same path and the message store, group store, and their write-ahead logs have the same contents. A change to any of those files restarts the scan. Use `--no-resume` to scan every chat again, `--limit N` to cap the messages added in one run, or `--no-default-identity` to skip auto-confirming your LINE user ID as the source's "me" identity.
+
+Encrypted backups are not supported; decrypt or re-make the backup without a password first. LINE for Mac and LINE for Windows keep their own stores and are not read.
+
+## import-x
+
+Use `import-x` to import direct and group DMs from an extracted
+[X account archive](https://help.x.com/en/managing-your-account/how-to-download-your-x-archive):
+
+```bash
+msgvault import-x /path/to/x-archive
+msgvault import-x --me 100001 /path/to/x-archive/data
+```
+
+Point the command at the archive root or its `data` directory. `account.js`
+supplies your numeric owner ID; if it is missing, you must pass
+`--me <numeric-id>`, and msgvault rejects an override that conflicts with
+`account.js`. Numeric X IDs stay separate from public usernames. Missing names,
+timestamps, and recipients remain unknown, and malformed timestamps also stay
+unknown while their original strings remain in message evidence.
+
+The importer reads `direct-messages.js`, `direct-messages-group.js`, and their
+`-partN.js` files with matching `window.YTD.direct_messages.partN` or
+`window.YTD.direct_messages_group.partN` assignments. It reads each
+`dmConversation`'s `conversationId` followed by its `messages` array and
+imports `messageCreate` records. Redacted real records cover direct and group
+messages, a group `joinConversation.participantsSnapshot`, and a direct-media
+URL, while numbered parts, account metadata, and media bytes have synthetic
+test coverage. HTML-only exports, ZIP files, and newer encrypted-chat formats
+are not supported. What gets imported depends on the archive's contents, and
+deleted or lifetime history is not guaranteed.
+
+Imported messages appear in Texts and in search. Each message keeps its
+original JSON, timestamp string, and source filename as evidence, though this
+preserves imported message evidence rather than a complete backup of the
+original export. Messages without usable dates stay in the archive and live
+full-text search, while date-based cache views may omit them. Group membership
+snapshots add observed participants without removing earlier observations or
+inferring per-message recipients. One encountered snapshot and its provenance
+stay in conversation metadata, though it does not establish the final roster.
+The importer skips service and membership events as messages and counts them in
+the summary, with invalid records and unknown events counted separately.
+
+Local media comes from `direct_messages_media` or
+`direct_messages_group_media`. The archive viewer names each file
+`<messageCreate.id>-<URL filename>` in the corresponding directory, including
+video URLs. Video naming has synthetic test coverage against the viewer code,
+and no real video record is included in the fixtures. msgvault never fetches
+URLs. Nonregular, missing, unsafe, or oversized files remain missing
+attachments, and the existing 250 MiB chat attachment limit applies. Each JSON
+event is capped at 1 MiB, while whole conversations stream with no
+conversation-size limit.
+
+Rerunning the import skips archived messages, retries attachment slots that
+still lack bytes, and keeps first-imported text, raw evidence, and stored
+media. You can replay an interrupted import safely, and absent data never
+deletes archived data. The summary reports direct and group
+conversation entries (which can repeat across numbered parts), added and
+duplicate messages, skipped events, invalid records, and media outcomes. To
+skip recording the source account as a default identity, pass
+`--no-default-identity`.

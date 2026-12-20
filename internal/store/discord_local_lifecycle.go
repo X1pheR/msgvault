@@ -5,7 +5,8 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"time"
@@ -20,7 +21,8 @@ type DiscordLocalVersion struct {
 }
 
 func (s *Store) insertDiscordLocalVersion(q querier, sourceID int64, messageID string, version DiscordLocalVersion) error {
-	identity, err := json.Marshal([]string{version.BodyText, version.Metadata, version.SourceEditedAt})
+	// Preserve legacy JSON escaping so existing observation hashes remain stable.
+	identity, err := json.Marshal([]string{version.BodyText, version.Metadata, version.SourceEditedAt}, jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true))
 	if err != nil {
 		return err
 	}
@@ -103,41 +105,73 @@ var ErrDiscordLocalDeleted = errors.New("local Discord message is terminally del
 
 // MarkDiscordLocalDeleted atomically records provenance and removes all body representations.
 func (s *Store) MarkDiscordLocalDeleted(ctx context.Context, sourceID int64, messageID string) error {
-	return s.withTxContext(ctx, func(tx *loggedTx) error {
-		q := boundQuerier{ctx: ctx, q: tx}
-		var kind string
-		if err := q.QueryRow(s.Rebind(`SELECT source_type FROM sources WHERE id=?`), sourceID).Scan(&kind); err != nil {
-			return err
-		}
-		if kind != "discord_local" {
-			return errors.New("terminal local delete requires local Discord source")
-		}
-		if _, err := q.Exec(s.Rebind(`INSERT INTO discord_local_deletions(source_id,source_message_id,deleted_at) VALUES(?,?,?) ON CONFLICT(source_id,source_message_id) DO NOTHING`), sourceID, messageID, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-			return err
-		}
-		if _, err := q.Exec(s.Rebind(`DELETE FROM discord_local_versions WHERE source_id=? AND source_message_id=?`), sourceID, messageID); err != nil {
-			return err
-		}
-		var id int64
-		err := q.QueryRow(s.Rebind(`SELECT id FROM messages WHERE source_id=? AND source_message_id=?`), sourceID, messageID).Scan(&id)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
+	return s.WithSourceWriteTxContext(ctx, sourceID, func(ctx context.Context) error {
+		return s.withTxContext(ctx, func(tx *loggedTx) error {
+			q := boundQuerier{ctx: ctx, q: tx}
+			var kind string
+			if err := q.QueryRow(s.Rebind(`SELECT source_type FROM sources WHERE id=?`), sourceID).Scan(&kind); err != nil {
+				return err
+			}
+			if kind != "discord_local" {
+				return errors.New("terminal local delete requires local Discord source")
+			}
+			if _, err := q.Exec(s.Rebind(`INSERT INTO discord_local_deletions(source_id,source_message_id,deleted_at) VALUES(?,?,?) ON CONFLICT(source_id,source_message_id) DO NOTHING`), sourceID, messageID, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
+			if _, err := q.Exec(s.Rebind(`DELETE FROM discord_local_versions WHERE source_id=? AND source_message_id=?`), sourceID, messageID); err != nil {
+				return err
+			}
+			var id int64
+			err := q.QueryRow(s.Rebind(`SELECT id FROM messages WHERE source_id=? AND source_message_id=?`), sourceID, messageID).Scan(&id)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if _, err = q.Exec(s.Rebind(fmt.Sprintf(`UPDATE messages SET deleted_from_source_at=COALESCE(deleted_from_source_at,%s),subject=NULL,snippet=NULL WHERE id=?`, s.dialect.Now())), id); err != nil {
+				return err
+			}
+			for _, table := range []string{"message_bodies", "message_raw"} {
+				if _, err = q.Exec(s.Rebind("DELETE FROM "+table+" WHERE message_id=?"), id); err != nil {
+					return err
+				}
+			}
+			if s.IsPostgreSQL() || s.FTS5Available() {
+				if err = s.dialect.InvalidateFTSForMessage(q, id); err != nil {
+					return err
+				}
+			}
+			return s.bumpDerivedDataRevisionContext(ctx, tx)
+		})
+	})
+}
+
+// Legacy local observations used RFC3339 text in SQLite's native DATETIME
+// column. That sorts after the space-separated cache watermark on the same day.
+// The separate local tombstone ledger retains the original observation time.
+func (s *Store) normalizeDiscordLocalDeleteClock(ctx context.Context) error {
+	if s.IsPostgreSQL() {
+		return nil
+	}
+	return s.runMaintenance(ctx, func(ctx context.Context, tx *loggedTx) error {
+		result, err := tx.ExecContext(ctx, `UPDATE messages
+			SET deleted_from_source_at = datetime(deleted_from_source_at)
+			WHERE instr(deleted_from_source_at, 'T') > 0
+			  AND datetime(deleted_from_source_at) IS NOT NULL
+			  AND EXISTS (SELECT 1 FROM sources s
+			             JOIN discord_local_deletions d ON d.source_id = s.id
+			             WHERE s.id = messages.source_id AND s.source_type = 'discord_local'
+			               AND d.source_message_id = messages.source_message_id)`)
 		if err != nil {
 			return err
 		}
-		if _, err = q.Exec(s.Rebind(`UPDATE messages SET deleted_from_source_at=COALESCE(deleted_from_source_at,?),subject=NULL,snippet=NULL WHERE id=?`), time.Now().UTC().Format(time.RFC3339Nano), id); err != nil {
+		n, err := result.RowsAffected()
+		if err != nil {
 			return err
 		}
-		for _, table := range []string{"message_bodies", "message_raw"} {
-			if _, err = q.Exec(s.Rebind("DELETE FROM "+table+" WHERE message_id=?"), id); err != nil {
-				return err
-			}
-		}
-		if s.fts5Available {
-			if err = s.dialect.InvalidateFTSForMessage(q, id); err != nil {
-				return err
-			}
+		if n > 0 {
+			return s.bumpDerivedDataRevisionContext(ctx, tx)
 		}
 		return nil
 	})

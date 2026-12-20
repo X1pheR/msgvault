@@ -6,7 +6,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
+	"go.kenn.io/msgvault/internal/duckdbutil"
 	"go.kenn.io/msgvault/internal/explorecatalog"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/search"
@@ -37,20 +39,23 @@ const (
 )
 
 type ExploreFilter struct {
-	Dimension string   `json:"dimension" enum:"source,participant,domain,message_type,after,before,deletion,identity"`
+	Dimension string   `json:"dimension" enum:"source,participant,domain,message_type,kind,mailing_list,after,before,deletion,identity,account,inbox_state,read_state"`
 	Values    []string `json:"values" minItems:"1"`
 }
 
 // Explore filter dimension names, matching ExploreFilter.Dimension's enum tag.
 const (
-	exploreFilterSource      = "source"
-	exploreFilterParticipant = "participant"
-	exploreFilterDomain      = "domain"
-	exploreFilterMessageType = "message_type"
-	exploreFilterAfter       = "after"
-	exploreFilterBefore      = "before"
-	exploreFilterDeletion    = "deletion"
-	exploreFilterIdentity    = "identity"
+	exploreFilterAccount     = explorecatalog.FilterAccount
+	exploreFilterSource      = explorecatalog.FilterSource
+	exploreFilterParticipant = explorecatalog.FilterParticipant
+	exploreFilterDomain      = explorecatalog.FilterDomain
+	exploreFilterMessageType = explorecatalog.FilterMessageType
+	exploreFilterKind        = explorecatalog.FilterKind
+	exploreFilterMailingList = explorecatalog.FilterMailingList
+	exploreFilterAfter       = explorecatalog.FilterAfter
+	exploreFilterBefore      = explorecatalog.FilterBefore
+	exploreFilterDeletion    = explorecatalog.FilterDeletion
+	exploreFilterIdentity    = explorecatalog.FilterIdentity
 )
 
 var (
@@ -76,13 +81,15 @@ const (
 	ExploreGroupParticipant ExploreGroupDimension = explorecatalog.GroupParticipant
 	ExploreGroupDomain      ExploreGroupDimension = explorecatalog.GroupDomain
 	ExploreGroupMessageType ExploreGroupDimension = explorecatalog.GroupMessageType
+	ExploreGroupMailingList ExploreGroupDimension = explorecatalog.GroupMailingList
 	ExploreGroupKind        ExploreGroupDimension = explorecatalog.GroupKind
 	ExploreGroupYear        ExploreGroupDimension = explorecatalog.GroupYear
 	ExploreGroupMonth       ExploreGroupDimension = explorecatalog.GroupMonth
+	ExploreGroupDay         ExploreGroupDimension = explorecatalog.GroupDay
 )
 
 var exploreGroupDimensions = func() []ExploreGroupDimension {
-	values := explorecatalog.GroupingDimensions()
+	values := explorecatalog.RequestGroupingDimensions()
 	dimensions := make([]ExploreGroupDimension, len(values))
 	for i, value := range values {
 		dimensions[i] = ExploreGroupDimension(value)
@@ -92,24 +99,25 @@ var exploreGroupDimensions = func() []ExploreGroupDimension {
 
 type ExploreHTTPRequest struct {
 	Filters             []ExploreFilter         `json:"filters,omitempty"`
-	Query               string                  `json:"query,omitempty"`
-	SearchMode          string                  `json:"search_mode,omitempty" enum:"full_text,semantic,hybrid"`
+	Query               string                  `json:"query,omitempty" doc:"Search query; full_text accepts standalone pipe-separated OR alternatives; other modes read pipes as text"`
+	SearchMode          string                  `json:"search_mode,omitempty" enum:"full_text,semantic,hybrid" doc:"Search mode; pipe OR is full_text only"`
 	Grouping            []ExploreGroupDimension `json:"grouping,omitempty"`
 	Presentation        string                  `json:"presentation,omitempty" enum:"table,timeline,files"`
 	Sort                []ExploreSort           `json:"sort,omitempty"`
 	Cursor              string                  `json:"cursor,omitempty"`
-	Limit               int                     `json:"limit,omitempty" minimum:"0" maximum:"500"`
+	Limit               int                     `json:"limit,omitzero" minimum:"0" maximum:"500"`
 	CandidateSnapshotID string                  `json:"candidate_snapshot_id,omitempty"`
 }
 
 type ExploreHTTPResponse struct {
+	Warnings               []string               `json:"warnings,omitempty"`
 	Rows                   []query.EntryRow       `json:"rows"`
-	TotalCount             *int64                 `json:"total_count,omitempty"`
+	TotalCount             *int64                 `json:"total_count,omitzero" nullable:"false"`
 	CacheRevision          string                 `json:"cache_revision"`
 	SearchProvenance       query.SearchProvenance `json:"search_provenance"`
 	CandidateSnapshotID    string                 `json:"candidate_snapshot_id,omitempty"`
 	NextCursor             string                 `json:"next_cursor,omitempty"`
-	CandidatePoolSaturated bool                   `json:"candidate_pool_saturated,omitempty"`
+	CandidatePoolSaturated bool                   `json:"candidate_pool_saturated,omitzero"`
 	// SearchDeletionScope is "active" when a semantic or hybrid search
 	// narrowed an unrestricted deletion context to active messages only —
 	// vector candidates never include source-deleted messages, and the
@@ -123,14 +131,16 @@ type ExploreGroupSort struct {
 }
 
 type ExploreGroupsHTTPRequest struct {
+	Timezone     string                  `json:"timezone,omitempty" doc:"IANA timezone for day, month, and year grouping; defaults to UTC"`
+	SentOnly     bool                    `json:"sent_only,omitempty" doc:"Count sent messages only, excluding drafts and unsent items"`
 	Filters      []ExploreFilter         `json:"filters,omitempty"`
-	Query        string                  `json:"query,omitempty"`
-	SearchMode   string                  `json:"search_mode,omitempty" enum:"full_text,semantic,hybrid"`
-	Grouping     []ExploreGroupDimension `json:"grouping" minItems:"1" maxItems:"1"`
+	Query        string                  `json:"query,omitempty" doc:"Search query; full_text accepts standalone pipe-separated OR alternatives; other modes read pipes as text"`
+	SearchMode   string                  `json:"search_mode,omitempty" enum:"full_text,semantic,hybrid" doc:"Search mode; pipe OR is full_text only"`
+	Grouping     []ExploreGroupDimension `json:"grouping" minItems:"1" maxItems:"1" doc:"Day counts individual messages; other dimensions count entries, with chats collapsed into conversations"`
 	Presentation string                  `json:"presentation,omitempty" enum:"table"`
 	Sort         []ExploreGroupSort      `json:"sort,omitempty" maxItems:"1"`
 	Cursor       string                  `json:"cursor,omitempty"`
-	Limit        int                     `json:"limit,omitempty" minimum:"0" maximum:"500"`
+	Limit        int                     `json:"limit,omitzero" minimum:"0" maximum:"500"`
 	// GroupKey restricts the response to the single group whose key equals it
 	// exactly, regardless of the group's rank under the predicate. total_count
 	// then reports the matched-row count (0 or 1).
@@ -138,13 +148,15 @@ type ExploreGroupsHTTPRequest struct {
 }
 
 type ExploreGroupsHTTPResponse struct {
-	Rows                []query.ExploreGroupRow `json:"rows"`
-	TotalCount          int64                   `json:"total_count"`
-	CacheRevision       string                  `json:"cache_revision"`
-	SearchProvenance    query.SearchProvenance  `json:"search_provenance"`
-	NextCursor          string                  `json:"next_cursor,omitempty"`
-	CandidateSnapshotID string                  `json:"candidate_snapshot_id,omitempty"`
-	SearchDeletionScope string                  `json:"search_deletion_scope,omitempty"`
+	Overview            *query.ExploreGroupOverview `json:"overview,omitempty"`
+	Warnings            []string                    `json:"warnings,omitempty"`
+	Rows                []query.ExploreGroupRow     `json:"rows"`
+	TotalCount          int64                       `json:"total_count"`
+	CacheRevision       string                      `json:"cache_revision"`
+	SearchProvenance    query.SearchProvenance      `json:"search_provenance"`
+	NextCursor          string                      `json:"next_cursor,omitempty"`
+	CandidateSnapshotID string                      `json:"candidate_snapshot_id,omitempty"`
+	SearchDeletionScope string                      `json:"search_deletion_scope,omitempty"`
 }
 
 type ExploreSelection struct {
@@ -173,6 +185,7 @@ type ExploreActionTarget struct {
 }
 
 type ExplorePreflightResponse struct {
+	DeletableCount      int64                      `json:"deletable_count"`
 	Count               int64                      `json:"count"`
 	EstimatedBytes      int64                      `json:"estimated_bytes"`
 	CacheRevision       string                     `json:"cache_revision"`
@@ -206,8 +219,10 @@ type exploreCursor struct {
 	Request          string `json:"request"`
 	Revision         string `json:"revision"`
 	SearchRevision   string `json:"search_revision,omitempty"`
+	VisualGeneration int64  `json:"visual_generation,omitzero"`
+	VisualRevision   string `json:"visual_revision,omitempty"`
 	Snapshot         string `json:"snapshot,omitempty"`
-	IdentityRevision int64  `json:"identity_revision,omitempty"`
+	IdentityRevision int64  `json:"identity_revision,omitzero"`
 
 	// DecayDate pins the UTC decay date (time.DateOnly) a relationship
 	// listing was first ranked with, so subsequent pages reuse it instead of
@@ -222,7 +237,7 @@ type exploreCursor struct {
 	// including the request hash — maps uniformly to 409 cursor_invalidated
 	// rather than a 400/409 split, per that endpoint's contract.
 	Timezone    string `json:"timezone,omitempty"`
-	CanonicalID int64  `json:"canonical_id,omitempty"`
+	CanonicalID int64  `json:"canonical_id,omitzero"`
 }
 
 type explorePrepared struct {
@@ -247,7 +262,12 @@ func registerExploreRoute[Req any, Resp any](api huma.API, operationID, path, su
 	op.RequestBody = jsonRequestBodyFor[Req](api)
 	op.Responses = jsonResponsesFor[Resp](api)
 	addErrorResponses(api, op.Responses, http.StatusBadRequest, http.StatusConflict, http.StatusServiceUnavailable)
-	op.Responses[httpStatusKey(http.StatusServiceUnavailable)] = &huma.Response{
+	op.Responses[httpStatusKey(http.StatusServiceUnavailable)] = exploreUnavailableResponseFor(api)
+	registerRawHumaRoute(api, op, handler)
+}
+
+func exploreUnavailableResponseFor(api huma.API) *huma.Response {
+	return &huma.Response{
 		Description: http.StatusText(http.StatusServiceUnavailable),
 		Content: map[string]*huma.MediaType{
 			applicationJSONMediaType: {Schema: &huma.Schema{AnyOf: []*huma.Schema{
@@ -256,15 +276,62 @@ func registerExploreRoute[Req any, Resp any](api huma.API, operationID, path, su
 			}}},
 		},
 	}
-	registerRawHumaRoute(api, op, handler)
 }
 
 func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
 	s.handleExploreWithScope(w, r, nil)
 }
 
+// Upgrade work changes SQLite's data version without changing unsearched page keys.
+// The gate's hold time identifies one attempt; writes can resume between attempts.
+func (s *Server) archiveUpgradeExploreRevision(ctx context.Context) string {
+	label, since, held := s.operationGateHolder()
+	if !held || label != "archive upgrade" || !s.archiveUpgradePending() {
+		return ""
+	}
+	policyStore, ok := s.store.(interface {
+		ConversationPolicyRevision(ctx context.Context) (int64, error)
+	})
+	if !ok {
+		return ""
+	}
+	revision, err := policyStore.ConversationPolicyRevision(ctx)
+	if err != nil {
+		return ""
+	}
+	return "upgrade-" + since.UTC().Format(time.RFC3339Nano) + "-p" + strconv.FormatInt(revision, 10)
+}
+
 func (s *Server) handleExploreWithScope(w http.ResponseWriter, r *http.Request, scope *ExploreFilter) {
-	prepared, ok := s.prepareExploreRequest(w, r, scope)
+	var request ExploreHTTPRequest
+	if !decodeExploreJSON(w, r, &request) {
+		return
+	}
+	canonicalizeExploreRequest(&request)
+	engine := s.queryEngineForContext(r.Context())
+	explorer, _ := engine.(query.Explorer)
+	var entries query.EntryExplorer = explorer
+	reader, live := engine.(*query.LiveExploreEngine)
+	upgradeRevision := s.archiveUpgradeExploreRevision(r.Context())
+	if live && (request.SearchMode == exploreSearchModeSemantic || request.SearchMode == exploreSearchModeHybrid) {
+		s.writeExploreUnavailable(r.Context(), w, query.CacheAbsent)
+		return
+	}
+	var releaseSnapshot func()
+	if live {
+		started := time.Now()
+		ctx, release, _, err := reader.BeginExploreSnapshot(r.Context())
+		addExploreTiming(w, "snapshot", time.Since(started))
+		if err != nil {
+			s.writeExploreError(r.Context(), w, err)
+			return
+		}
+		defer release()
+		releaseSnapshot = release
+		r = r.WithContext(ctx)
+		entries = reader
+	}
+	prepared, ok := s.prepareExploreRequest(w, r, request, scope)
 	if !ok {
 		return
 	}
@@ -276,7 +343,9 @@ func (s *Server) handleExploreWithScope(w http.ResponseWriter, r *http.Request, 
 		}
 		prepared.request.CandidateSnapshotID = cursor.Snapshot
 	}
+	candidatesStarted := time.Now()
 	searchSpec, snapshotID, ok := s.resolveExploreSearch(r.Context(), w, prepared.request)
+	addExploreTiming(w, "candidates", time.Since(candidatesStarted))
 	if !ok {
 		return
 	}
@@ -289,6 +358,8 @@ func (s *Server) handleExploreWithScope(w http.ResponseWriter, r *http.Request, 
 	}
 	prepared.query.Search = searchSpec
 	if scope != nil {
+		prepared.query.SentOnly = true
+		prepared.query.PersonInteractionsOnly = scope.Dimension == exploreFilterParticipant
 		if err := applyIdentityScope(&prepared.query.Context, *scope); err != nil {
 			writeError(w, http.StatusConflict, "identity_scope_conflict", err.Error())
 			return
@@ -298,15 +369,22 @@ func (s *Server) handleExploreWithScope(w http.ResponseWriter, r *http.Request, 
 	if semanticPage {
 		prepared.query.Page = query.PageSpec{Limit: exploreMaxLimit}
 	}
-	explorer, ok := s.queryEngineForContext(r.Context()).(query.Explorer)
-	if !ok {
-		writeExploreUnavailable(w, query.CacheAbsent)
+	if live && s.archiveUpgradePending() && prepared.request.Cursor == "" {
+		prepared.query.Page.Limit = min(prepared.query.Page.Limit, 50)
+	}
+	if entries == nil {
+		s.writeExploreUnavailable(r.Context(), w, query.CacheAbsent)
 		return
 	}
-	result, err := explorer.Explore(r.Context(), prepared.query)
+	projectionStarted := time.Now()
+	result, err := entries.Explore(r.Context(), prepared.query)
+	addExploreTiming(w, "projection", time.Since(projectionStarted))
 	if err != nil {
-		s.writeExploreError(w, err)
+		s.writeExploreError(r.Context(), w, err)
 		return
+	}
+	if live && searchSpec.Mode == query.SearchNone && upgradeRevision != "" && upgradeRevision == s.archiveUpgradeExploreRevision(r.Context()) {
+		result.CacheRevision = upgradeRevision
 	}
 	if snapshotID != "" {
 		s.enrichExploreSemanticRows(result.Rows, prepared.request, snapshotID)
@@ -320,21 +398,55 @@ func (s *Server) handleExploreWithScope(w http.ResponseWriter, r *http.Request, 
 	if prepared.offset > 0 {
 		cursor, err := s.decodeExploreCursor(prepared.request.Cursor)
 		if err != nil || cursor.Revision != result.CacheRevision {
-			writeError(w, http.StatusConflict, "archive_revision_changed", "The committed analytical cache changed; restart pagination")
+			writeError(w, http.StatusConflict, "archive_revision_changed", "Results changed; restart pagination")
 			return
 		}
 	}
-	if err := s.hydrateExploreIdentityMatches(r.Context(), result.Rows); err != nil {
+	identitiesStarted := time.Now()
+	err = s.hydrateExploreIdentityMatches(r.Context(), result.Rows)
+	addExploreTiming(w, "identities", time.Since(identitiesStarted))
+	if err != nil {
 		if s.writeIfContextError(w, err) {
 			return
 		}
 		writeError(w, http.StatusServiceUnavailable, "identity_matches_unavailable", "Message identity matches could not be resolved")
 		return
 	}
+	// An empty archive has nothing the analytical cache would add, so a
+	// rebuild or cache warning would only distract from adding a first source.
+	archiveEmpty := false
+	if live && result.TotalCount == 0 && !s.archiveUpgradePending() {
+		// A failed check keeps the warning.
+		if empty, emptyErr := reader.ArchiveEmpty(r.Context()); emptyErr == nil {
+			archiveEmpty = empty
+		}
+	}
+	if releaseSnapshot != nil {
+		releaseSnapshot()
+	}
 	response := ExploreHTTPResponse{
 		Rows: result.Rows, CacheRevision: result.CacheRevision,
 		SearchProvenance: result.SearchProvenance, CandidateSnapshotID: snapshotID,
 		SearchDeletionScope: prepared.searchDeletionScope,
+	}
+	if prepared.request.SearchMode == exploreSearchModeFullText {
+		response.Warnings = search.LiteralORWarnings(prepared.request.Query)
+	}
+	if live && !archiveEmpty {
+		warning := ""
+		if s.archiveUpgradePending() {
+			warning = "Showing saved results while the archive upgrade finishes. Grouping, person filters, semantic search, and bulk actions are unavailable during the upgrade."
+			if s.archiveUpgradeFailedFunc != nil && s.archiveUpgradeFailedFunc() {
+				warning = "Archive upgrade failed. The daemon will retry after one minute. Saved results may be out of date. Check the daemon log and resolve the cause."
+			}
+		} else if s.analyticsCacheInitializingForContext(r.Context()) {
+			warning = "Showing live archive data while the analytical cache rebuilds. Grouping, person filters, semantic search, and bulk actions return when it finishes."
+		} else if s.analyticsModeForContext(r.Context()) != AnalyticsModeSQL {
+			warning = "Showing live archive data because the analytical cache is unavailable. Grouping, person filters, semantic search, and bulk actions need it: run msgvault build-cache --full-rebuild, then restart msgvault."
+		}
+		if warning != "" {
+			response.Warnings = append(response.Warnings, warning)
+		}
 	}
 	response.CandidatePoolSaturated = searchSpec.CandidatePoolSaturated
 	if snapshotID != "" && s.exploreState != nil {
@@ -356,6 +468,15 @@ func (s *Server) handleExploreWithScope(w http.ResponseWriter, r *http.Request, 
 		})
 	}
 	writeJSON(w, http.StatusOK, response)
+}
+
+// addExploreTiming reports milliseconds in the browser's request timing panel.
+// Candidate resolution includes lexical/embedding/retrieval subphases; callers
+// should not add its duration to those component measurements.
+func addExploreTiming(w http.ResponseWriter, name string, duration time.Duration) {
+	w.Header().Add("Server-Timing", fmt.Sprintf(
+		"%s;dur=%.3f", name, float64(duration)/float64(time.Millisecond),
+	))
 }
 
 func (s *Server) hydrateExploreIdentityMatches(ctx context.Context, rows []query.EntryRow) error {
@@ -467,37 +588,24 @@ func (s *Server) handleExploreGroups(w http.ResponseWriter, r *http.Request) {
 	}
 	searchRequest := ExploreHTTPRequest{Filters: request.Filters, Query: request.Query, SearchMode: request.SearchMode}
 	canonicalizeExploreRequest(&searchRequest)
-	var cursor exploreCursor
-	if request.Cursor != "" {
-		cursor, _ = s.decodeExploreCursor(request.Cursor)
-		if request.SearchMode == exploreSearchModeSemantic || request.SearchMode == exploreSearchModeHybrid {
-			if cursor.Snapshot == "" {
-				writeError(w, http.StatusBadRequest, "invalid_cursor", "semantic cursor is missing its candidate snapshot")
-				return
-			}
-			searchRequest.CandidateSnapshotID = cursor.Snapshot
-		}
-	}
-	searchSpec, snapshotID, ok := s.resolveExploreSearch(r.Context(), w, searchRequest)
-	if !ok || !requireCompleteCandidatePool(w, searchSpec) {
-		return
-	}
-	if request.Cursor != "" && cursor.SearchRevision != exploreResolvedSearchRevision(searchSpec) {
-		writeError(w, http.StatusConflict, "search_revision_changed", "The resolved search index revision changed; restart pagination")
+	_, searchSpec, snapshotID, ok := s.resolvePagedExploreSearch(r.Context(), w, request.Cursor, searchRequest)
+	if !ok {
 		return
 	}
 	analyzer, ok := s.queryEngineForContext(r.Context()).(query.Explorer)
 	if !ok {
-		writeExploreUnavailable(w, query.CacheAbsent)
+		s.writeExploreUnavailable(r.Context(), w, query.CacheAbsent)
 		return
 	}
+	groupingStarted := time.Now()
 	result, err := analyzer.ExploreGroups(r.Context(), query.ExploreGroupRequest{
-		Explore: query.ExploreRequest{Context: ctx, Search: searchSpec}, Dimension: string(dimension),
-		GroupKey: request.GroupKey, Sort: sortSpec,
+		Explore: query.ExploreRequest{Context: ctx, Search: searchSpec, SentOnly: request.SentOnly}, Dimension: string(dimension),
+		GroupKey: request.GroupKey, Timezone: request.Timezone, Sort: sortSpec,
 		Page: query.PageSpec{Limit: request.Limit, Offset: offset},
 	})
+	addExploreTiming(w, "grouping", time.Since(groupingStarted))
 	if err != nil {
-		s.writeExploreError(w, err)
+		s.writeExploreError(r.Context(), w, err)
 		return
 	}
 	if request.Cursor != "" {
@@ -507,7 +615,10 @@ func (s *Server) handleExploreGroups(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	response := ExploreGroupsHTTPResponse{Rows: result.Rows, TotalCount: result.TotalCount, CacheRevision: result.CacheRevision, SearchProvenance: result.SearchProvenance, CandidateSnapshotID: snapshotID, SearchDeletionScope: searchDeletionScope}
+	response := ExploreGroupsHTTPResponse{Overview: result.Overview, Rows: result.Rows, TotalCount: result.TotalCount, CacheRevision: result.CacheRevision, SearchProvenance: result.SearchProvenance, CandidateSnapshotID: snapshotID, SearchDeletionScope: searchDeletionScope}
+	if request.SearchMode == exploreSearchModeFullText {
+		response.Warnings = search.LiteralORWarnings(request.Query)
+	}
 	if next := offset + len(result.Rows); next < int(result.TotalCount) {
 		response.NextCursor = s.encodeExploreCursor(exploreCursor{
 			Offset: next, Request: requestHash, Revision: result.CacheRevision,
@@ -559,12 +670,12 @@ func (s *Server) handleExplorePreflight(w http.ResponseWriter, r *http.Request) 
 	engine := s.queryEngineForContext(r.Context())
 	analyzer, ok := engine.(query.Explorer)
 	if !ok {
-		writeExploreUnavailable(w, query.CacheAbsent)
+		s.writeExploreUnavailable(r.Context(), w, query.CacheAbsent)
 		return
 	}
 	stats, err := analyzer.ExploreSelectionStats(r.Context(), selectionRequest)
 	if err != nil {
-		s.writeExploreError(w, err)
+		s.writeExploreError(r.Context(), w, err)
 		return
 	}
 	if selection.CacheRevision != stats.CacheRevision {
@@ -584,7 +695,9 @@ func (s *Server) handleExplorePreflight(w http.ResponseWriter, r *http.Request) 
 	token := state.issueOperation(selectionHash, stats.Count, stats.CacheRevision)
 	unavailableActions := make([]ExploreUnavailableAction, 0, 4)
 	actionTargets := make([]ExploreActionTarget, 0, 1)
-	if stats.DeletableCount != stats.Count {
+	// Staging takes the deletable subset of a mixed selection, so only a
+	// selection with nothing deletable makes the action unavailable.
+	if stats.DeletableCount == 0 {
 		unavailableActions = append(unavailableActions, ExploreUnavailableAction{
 			Action: "stage_deletion", Reason: "selection_contains_items_that_cannot_be_deleted_from_source",
 		})
@@ -624,7 +737,8 @@ func (s *Server) handleExplorePreflight(w http.ResponseWriter, r *http.Request) 
 		Action: "open_in_source", Reason: "trusted_source_link_unavailable",
 	})
 	writeJSON(w, http.StatusOK, ExplorePreflightResponse{
-		Count: stats.Count, EstimatedBytes: stats.EstimatedBytes, CacheRevision: stats.CacheRevision,
+		DeletableCount: stats.DeletableCount,
+		Count:          stats.Count, EstimatedBytes: stats.EstimatedBytes, CacheRevision: stats.CacheRevision,
 		SearchProvenance: stats.SearchProvenance, UnavailableActions: unavailableActions,
 		ActionTargets:  actionTargets,
 		OperationToken: token, ExpiresAt: state.now().Add(exploreOperationTokenTTL),
@@ -669,7 +783,7 @@ func (s *Server) handleExploreMatchCounts(w http.ResponseWriter, r *http.Request
 	request.RowKeys = slices.Compact(request.RowKeys)
 	analyzer, ok := s.queryEngineForContext(r.Context()).(query.Explorer)
 	if !ok {
-		writeExploreUnavailable(w, query.CacheAbsent)
+		s.writeExploreUnavailable(r.Context(), w, query.CacheAbsent)
 		return
 	}
 	state := s.exploreState
@@ -681,12 +795,12 @@ func (s *Server) handleExploreMatchCounts(w http.ResponseWriter, r *http.Request
 		Explore: predicate.query, IncludedKeys: []string{},
 	})
 	if err != nil {
-		s.writeExploreError(w, err)
+		s.writeExploreError(r.Context(), w, err)
 		return
 	}
 	cacheRequest := predicate.request
 	cacheRequest.Query = ""
-	canonicalQueryHash := exploreCanonicalQueryHash(predicate.request.Query)
+	canonicalQueryHash := exploreCanonicalQueryHash(predicate.request.Query, predicate.request.SearchMode)
 	cacheKey := canonicalExploreHash(cacheRequest) + "|" + canonicalQueryHash + "|" + revisionProbe.CacheRevision + "|" + searchSpec.LexicalIndexRevision + "|" + hashCanonicalValue(request.RowKeys, false)
 	if cached, found := state.getMatchCounts(cacheKey); found {
 		counts := make([]ExploreRowMatchCount, len(request.RowKeys))
@@ -707,7 +821,7 @@ func (s *Server) handleExploreMatchCounts(w http.ResponseWriter, r *http.Request
 		Explore: matchRequest, RowKeys: request.RowKeys,
 	})
 	if err != nil {
-		s.writeExploreError(w, err)
+		s.writeExploreError(r.Context(), w, err)
 		return
 	}
 	state.putMatchCounts(cacheKey, result.Counts)
@@ -721,20 +835,15 @@ func (s *Server) handleExploreMatchCounts(w http.ResponseWriter, r *http.Request
 	})
 }
 
-func exploreCanonicalQueryHash(queryText string) string {
-	parsed := search.Parse(queryText)
+func exploreCanonicalQueryHash(queryText, mode string) string {
+	parsed := search.ParseWithOR(queryText, mode == exploreSearchModeFullText)
 	if parsed.Err() != nil {
 		return ""
 	}
 	return hashCanonicalValue(canonicalParsedExploreQuery(parsed), false)
 }
 
-func (s *Server) prepareExploreRequest(w http.ResponseWriter, r *http.Request, scope *ExploreFilter) (explorePrepared, bool) {
-	var request ExploreHTTPRequest
-	if !decodeExploreJSON(w, r, &request) {
-		return explorePrepared{}, false
-	}
-	canonicalizeExploreRequest(&request)
+func (s *Server) prepareExploreRequest(w http.ResponseWriter, r *http.Request, request ExploreHTTPRequest, scope *ExploreFilter) (explorePrepared, bool) {
 	if request.Limit == 0 {
 		request.Limit = exploreDefaultLimit
 	}
@@ -827,9 +936,9 @@ func (s *Server) resolveExploreIdentityContext(
 	// An email-shaped identity carries its stored address into the predicate
 	// for envelope-first matching, and stays matchable even with zero
 	// resolved participants: the address may survive only in
-	// message_recipients.email_address snapshots after a participant merge.
-	// Identifier types without an envelope surface keep the match-none
-	// short-circuit when no participant carries them.
+	// message_recipients.envelope_address, the raw header snapshot, after a
+	// participant merge. Identifier types without an envelope surface keep
+	// the match-none short-circuit when no participant carries them.
 	emailIdentifier := ""
 	if resolved.IdentifierIsEmail {
 		emailIdentifier = resolved.Identifier
@@ -973,7 +1082,8 @@ func exploreContext(filters []ExploreFilter) (query.Context, error) {
 	}
 	seen := map[string]struct{}{}
 	for _, filter := range filters {
-		conjunctive := filter.Dimension == exploreFilterParticipant || filter.Dimension == exploreFilterDomain
+		conjunctive := filter.Dimension == exploreFilterParticipant || filter.Dimension == exploreFilterDomain ||
+			filter.Dimension == exploreFilterMailingList
 		if !conjunctive {
 			if _, ok := seen[filter.Dimension]; ok {
 				return result, fmt.Errorf("filter dimension %q may appear only once", filter.Dimension)
@@ -984,6 +1094,24 @@ func exploreContext(filters []ExploreFilter) (query.Context, error) {
 			return result, fmt.Errorf("filter dimension %q requires at least one value", filter.Dimension)
 		}
 		switch filter.Dimension {
+		case explorecatalog.FilterInboxState, explorecatalog.FilterReadState:
+			if err := explorecatalog.ValidateMailboxStates(filter.Dimension, filter.Values); err != nil {
+				return result, err
+			}
+			if filter.Dimension == explorecatalog.FilterInboxState {
+				result.InboxStates = append([]string(nil), filter.Values...)
+			} else {
+				result.ReadStates = append([]string(nil), filter.Values...)
+			}
+		case exploreFilterAccount:
+			if len(filter.Values) != 1 {
+				return result, errors.New("account filter requires one virtual account key or email address")
+			}
+			scope, err := exploreAccountScope(filter.Values[0])
+			if err != nil {
+				return result, err
+			}
+			result.AccountScopes = append(result.AccountScopes, scope)
 		case exploreFilterSource:
 			ids := make([]int64, len(filter.Values))
 			for i, value := range filter.Values {
@@ -1017,6 +1145,23 @@ func exploreContext(filters []ExploreFilter) (query.Context, error) {
 			}
 		case exploreFilterMessageType:
 			result.MessageTypes = append([]string(nil), filter.Values...)
+		case exploreFilterKind:
+			for _, value := range filter.Values {
+				kind := query.EntryKind(strings.ToLower(value))
+				switch kind {
+				case query.EntryEmail, query.EntryConversation, query.EntryEvent, query.EntryMeeting, query.EntryItem:
+					result.Kinds = append(result.Kinds, kind)
+				default:
+					return result, fmt.Errorf("unknown entry kind %q", value)
+				}
+			}
+		case exploreFilterMailingList:
+			values := append([]string(nil), filter.Values...)
+			if len(result.MailingLists) == 0 {
+				result.MailingLists = values
+			} else {
+				result.AdditionalMailingListGroups = append(result.AdditionalMailingListGroups, values)
+			}
 		case exploreFilterAfter, exploreFilterBefore:
 			if len(filter.Values) != 1 {
 				return result, fmt.Errorf("filter dimension %q requires exactly one timestamp", filter.Dimension)
@@ -1106,6 +1251,60 @@ func parseExploreIdentityFilter(filters []ExploreFilter) (exploreIdentityFilter,
 	}, nil
 }
 
+// exploreSearchDefinitionError is a search rule violation that depends only
+// on the request, so it carries the error code the Explore endpoints report.
+type exploreSearchDefinitionError struct {
+	code    string
+	message string
+}
+
+func (e *exploreSearchDefinitionError) Error() string { return e.message }
+
+// errExploreIncludeColdUnsupported refuses include:cold in every Explore mode.
+// Explore reads analytical views that hold Full conversations only, so Cold
+// candidates could never appear in its results; they would only consume the
+// candidate cap.
+var errExploreIncludeColdUnsupported = &exploreSearchDefinitionError{
+	code:    "include_cold_unsupported",
+	message: "include:cold is not available in Explore, which covers full conversations only; use message search to find cold text",
+}
+
+// validateExploreSearchDefinition applies the search rules that depend only on
+// the request and not on the daemon's environment: query syntax, and for the
+// semantic and hybrid modes an active-only deletion scope and free text to
+// embed. The resolvers call it at run time; Saved View writes call it at save
+// time so a definition that can never search is refused before it is stored.
+// Index readiness and vector configuration stay with the resolvers.
+func validateExploreSearchDefinition(
+	request ExploreHTTPRequest, context query.Context,
+) (*search.Query, *exploreSearchDefinitionError) {
+	if request.SearchMode == "" {
+		return nil, nil
+	}
+	parsed := search.ParseWithOR(request.Query, request.SearchMode == exploreSearchModeFullText)
+	if err := parsed.Err(); err != nil {
+		return nil, &exploreSearchDefinitionError{code: "invalid_query", message: err.Error()}
+	}
+	if parsed.IncludeCold {
+		return nil, errExploreIncludeColdUnsupported
+	}
+	if request.SearchMode == exploreSearchModeFullText {
+		return parsed, nil
+	}
+	if context.Deletion == query.DeletionDeleted {
+		return nil, &exploreSearchDefinitionError{
+			code:    "semantic_deletion_unsupported",
+			message: "Semantic and hybrid search cover active messages only; remove the deletion:deleted filter to search",
+		}
+	}
+	if strings.Join(parsed.TextTerms, " ") == "" {
+		return nil, &exploreSearchDefinitionError{
+			code: "missing_free_text", message: "Semantic and hybrid exploration require free text",
+		}
+	}
+	return parsed, nil
+}
+
 func validateExploreSearchPair(queryText, mode string) error {
 	if (queryText == "") != (mode == "") {
 		return errors.New("query and search_mode must be provided together")
@@ -1154,7 +1353,7 @@ func canonicalizeExploreFilters(filters []ExploreFilter) {
 
 func canonicalExploreHash(request ExploreHTTPRequest) string {
 	request.Cursor = ""
-	data, err := json.Marshal(request)
+	data, err := json.Marshal(request, json.Deterministic(true))
 	if err != nil {
 		panic(fmt.Sprintf("marshal canonical explore request: %v", err))
 	}
@@ -1172,7 +1371,7 @@ func hashCanonicalValue(value any, clearCursor bool) string {
 			value = request
 		}
 	}
-	data, err := json.Marshal(value)
+	data, err := json.Marshal(value, json.Deterministic(true))
 	if err != nil {
 		panic(fmt.Sprintf("marshal canonical explore value: %v", err))
 	}
@@ -1258,9 +1457,41 @@ func (s *Server) prepareResolvedExplorePredicate(
 	return prepared, nil
 }
 
+// resolvePagedExploreSearch resolves a paginated request's search, pinning a
+// semantic cursor's candidate snapshot and rejecting a changed search revision.
+func (s *Server) resolvePagedExploreSearch(
+	ctx context.Context, w http.ResponseWriter, rawCursor string, request ExploreHTTPRequest,
+) (exploreCursor, query.SearchSpec, string, bool) {
+	var cursor exploreCursor
+	if rawCursor != "" {
+		cursor, _ = s.decodeExploreCursor(rawCursor)
+		if request.SearchMode == exploreSearchModeSemantic || request.SearchMode == exploreSearchModeHybrid {
+			if cursor.Snapshot == "" {
+				writeError(w, http.StatusBadRequest, "invalid_cursor", "semantic cursor is missing its candidate snapshot")
+				return exploreCursor{}, query.SearchSpec{}, "", false
+			}
+			request.CandidateSnapshotID = cursor.Snapshot
+		}
+	}
+	searchSpec, snapshotID, ok := s.resolveExploreSearch(ctx, w, request)
+	if !ok || !requireCompleteCandidatePool(w, searchSpec) {
+		return exploreCursor{}, query.SearchSpec{}, "", false
+	}
+	if rawCursor != "" && cursor.SearchRevision != exploreResolvedSearchRevision(searchSpec) {
+		writeError(w, http.StatusConflict, "search_revision_changed", "The resolved search index revision changed; restart pagination")
+		return exploreCursor{}, query.SearchSpec{}, "", false
+	}
+	return cursor, searchSpec, snapshotID, true
+}
+
 func (s *Server) resolveExploreSearch(ctx context.Context, w http.ResponseWriter, request ExploreHTTPRequest) (query.SearchSpec, string, bool) {
 	if request.SearchMode == "" {
 		return query.SearchSpec{}, "", true
+	}
+	// Refuse before vector preflight and cached snapshots answer instead.
+	if search.Parse(request.Query).IncludeCold {
+		writeError(w, http.StatusBadRequest, errExploreIncludeColdUnsupported.code, errExploreIncludeColdUnsupported.message)
+		return query.SearchSpec{}, "", false
 	}
 	if request.SearchMode == exploreSearchModeSemantic || request.SearchMode == exploreSearchModeHybrid {
 		return s.resolveExploreVectorSearch(ctx, w, request)
@@ -1273,14 +1504,14 @@ func (s *Server) resolveExploreSearch(ctx context.Context, w http.ResponseWriter
 		writeError(w, http.StatusServiceUnavailable, "lexical_index_unavailable", "The full-text index is unavailable")
 		return query.SearchSpec{}, "", false
 	}
-	parsed := search.Parse(request.Query)
-	if err := parsed.Err(); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_query", err.Error())
-		return query.SearchSpec{}, "", false
-	}
 	filters, err := exploreContext(request.Filters)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_filter", err.Error())
+		return query.SearchSpec{}, "", false
+	}
+	parsed, failure := validateExploreSearchDefinition(request, filters)
+	if failure != nil {
+		writeError(w, http.StatusBadRequest, failure.code, failure.message)
 		return query.SearchSpec{}, "", false
 	}
 	// Candidate resolution must cover the same population the analytical
@@ -1295,25 +1526,11 @@ func (s *Server) resolveExploreSearch(ctx context.Context, w http.ResponseWriter
 		candidateCap = query.MaxExploreCandidateMessageIDs
 	}
 	ids := make([]int64, 0)
-	seen := make(map[int64]struct{})
-	offset := 0
 	var reportedTotal int64
-	for matchable {
-		remainingCapacity := candidateCap - len(ids)
-		if remainingCapacity <= 0 {
-			break
-		}
-		pageLimit := min(exploreMaxLimit, remainingCapacity)
-		var (
-			messages []APIMessage
-			total    int64
-			err      error
-		)
-		if searcher, ok := s.store.(ctxMessageSearcher); ok {
-			messages, total, err = searcher.SearchMessagesQueryContext(ctx, parsed, offset, pageLimit)
-		} else {
-			messages, total, err = s.store.SearchMessagesQuery(parsed, offset, pageLimit)
-		}
+	if matchable {
+		started := time.Now()
+		ids, reportedTotal, err = s.store.SearchMessageIDsQueryContext(ctx, parsed, candidateCap)
+		addExploreTiming(w, "lexical", time.Since(started))
 		if err != nil {
 			if s.writeIfContextError(w, err) {
 				return query.SearchSpec{}, "", false
@@ -1321,21 +1538,9 @@ func (s *Server) resolveExploreSearch(ctx context.Context, w http.ResponseWriter
 			writeError(w, http.StatusServiceUnavailable, "lexical_index_unavailable", "The full-text index could not resolve candidates")
 			return query.SearchSpec{}, "", false
 		}
-		reportedTotal = total
-		for _, message := range messages {
-			if _, ok := seen[message.ID]; ok {
-				continue
-			}
-			seen[message.ID] = struct{}{}
-			ids = append(ids, message.ID)
-		}
-		offset += len(messages)
-		if len(messages) == 0 || int64(offset) >= total {
-			break
-		}
 	}
 	slices.Sort(ids)
-	saturated := reportedTotal > int64(offset)
+	saturated := reportedTotal > int64(len(ids))
 	revision := "fts5:" + hashCanonicalValue(struct {
 		ParsedQuery string  `json:"parsed_query"`
 		IDs         []int64 `json:"ids"`
@@ -1350,7 +1555,8 @@ func (s *Server) resolveExploreSearch(ctx context.Context, w http.ResponseWriter
 
 // applyLexicalFilterPushdown narrows the parsed search query with the
 // request filters the candidate resolvers evaluate natively — source,
-// message_type, after, and before — so the bounded candidate cap applies
+// message_type, mailing_list, after, and before — so the bounded candidate
+// cap applies
 // to the filtered population instead of truncating it before the filters
 // run. Both resolvers share it: the lexical resolver pushes the narrowed
 // query into SQLite FTS5, and the vector resolver builds its backend
@@ -1362,12 +1568,13 @@ func (s *Server) resolveExploreSearch(ctx context.Context, w http.ResponseWriter
 // never widens results).
 //
 // Pushed dimensions intersect with any equivalent operator already present
-// in the query text (in:, message_type:, after:, before:) so the candidate
-// set never grows beyond what the parsed query alone would match. The
+// in the query text (in:, message_type:, list:, after:, before:). The candidate
+// set therefore never grows beyond what the parsed query alone would match. The
 // returned bool is false when such an intersection is empty, meaning the
 // combined predicate can match no messages and the resolver should skip
 // the index entirely.
 func applyLexicalFilterPushdown(parsed *search.Query, filters query.Context) bool {
+	parsed.AccountScopes = append(parsed.AccountScopes, search.CloneAccountScopes(filters.AccountScopes)...)
 	if len(filters.SourceIDs) > 0 {
 		if len(parsed.AccountIDs) == 0 {
 			parsed.AccountIDs = slices.Clone(filters.SourceIDs)
@@ -1387,15 +1594,20 @@ func applyLexicalFilterPushdown(parsed *search.Query, filters query.Context) boo
 		for _, messageType := range filters.MessageTypes {
 			types = append(types, strings.ToLower(messageType))
 		}
-		if len(parsed.MessageTypes) > 0 {
-			types = slices.DeleteFunc(types, func(messageType string) bool {
-				return !slices.Contains(parsed.MessageTypes, messageType)
-			})
-			if len(types) == 0 {
-				return false
-			}
+		types, noMatches := search.IntersectValues(parsed.MessageTypes, types)
+		if noMatches {
+			return false
 		}
 		parsed.MessageTypes = types
+	}
+	appendListGroup := func(values []string) {
+		if len(values) > 0 {
+			parsed.ListIDExactGroups = append(parsed.ListIDExactGroups, slices.Clone(values))
+		}
+	}
+	appendListGroup(filters.MailingLists)
+	for _, group := range filters.AdditionalMailingListGroups {
+		appendListGroup(group)
 	}
 	if filters.After != nil && (parsed.AfterDate == nil || filters.After.After(*parsed.AfterDate)) {
 		bound := *filters.After
@@ -1417,6 +1629,12 @@ func requireCompleteCandidatePool(w http.ResponseWriter, spec query.SearchSpec) 
 }
 
 func (s *Server) resolveExploreVectorSearch(ctx context.Context, w http.ResponseWriter, request ExploreHTTPRequest) (query.SearchSpec, string, bool) {
+	// Gate BEFORE the snapshot branch: a cached candidate snapshot would
+	// otherwise keep serving a wrongly-scoped index after scope drift
+	// without touching any fingerprint check at all.
+	if !s.vectorSearchPreflight(ctx, w) {
+		return query.SearchSpec{}, "", false
+	}
 	requestHash := exploreSnapshotRequestHash(request)
 	state := s.exploreState
 	if state == nil {
@@ -1427,6 +1645,34 @@ func (s *Server) resolveExploreVectorSearch(ctx context.Context, w http.Response
 		snapshot, ok := state.snapshot(request.CandidateSnapshotID, requestHash)
 		if !ok {
 			writeError(w, http.StatusConflict, "candidate_snapshot_expired", "The semantic candidate snapshot is missing, expired, or belongs to another predicate")
+			return query.SearchSpec{}, "", false
+		}
+		// A snapshot pins the generation its candidates were drawn from, so
+		// reusing it must re-run the same active-generation check the
+		// issuing path runs: a one-off scoped rebuild (or any full rebuild)
+		// can activate a NEW generation without changing the configured
+		// scope, leaving the daemon "ready" while the snapshot's generation
+		// is retired — on pgvector its embeddings are already deleted.
+		// Fresh searches would get index_stale; a cached snapshot must not
+		// slip past that. A same-fingerprint swap invalidates the snapshot
+		// too (its candidates reference the retired generation), so the
+		// snapshot must belong to the CURRENT active generation.
+		_, backend, cfg := s.vectorComponents()
+		if backend == nil {
+			writeError(w, http.StatusServiceUnavailable, "vector_not_enabled", "Vector search is not configured")
+			return query.SearchSpec{}, "", false
+		}
+		expectedFingerprint := ""
+		if cfg.Enabled {
+			expectedFingerprint = cfg.GenerationFingerprint()
+		}
+		active, err := vector.ResolveActiveForFingerprint(ctx, backend, expectedFingerprint)
+		if err != nil {
+			s.writeExploreVectorError(ctx, w, err)
+			return query.SearchSpec{}, "", false
+		}
+		if int64(active.ID) != snapshot.Generation {
+			writeError(w, http.StatusConflict, "candidate_snapshot_expired", "The semantic candidate snapshot belongs to a retired vector generation; re-run the search")
 			return query.SearchSpec{}, "", false
 		}
 		generation := snapshot.Generation
@@ -1446,14 +1692,14 @@ func (s *Server) resolveExploreVectorSearch(ctx context.Context, w http.Response
 		writeError(w, http.StatusServiceUnavailable, "vector_not_enabled", "Vector search is not configured")
 		return query.SearchSpec{}, "", false
 	}
-	parsed := search.Parse(request.Query)
-	if err := parsed.Err(); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_query", err.Error())
-		return query.SearchSpec{}, "", false
-	}
 	exploreCtx, err := exploreContext(request.Filters)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_filter", err.Error())
+		return query.SearchSpec{}, "", false
+	}
+	parsed, failure := validateExploreSearchDefinition(request, exploreCtx)
+	if failure != nil {
+		writeError(w, http.StatusBadRequest, failure.code, failure.message)
 		return query.SearchSpec{}, "", false
 	}
 	// Participant and domain filters are absent from the vector filter
@@ -1466,10 +1712,6 @@ func (s *Server) resolveExploreVectorSearch(ctx context.Context, w http.Response
 	// endpoints apply their participant/domain scope over semantic
 	// candidates the same way (see applyIdentityScope in
 	// handleExploreWithScope).
-	if exploreCtx.Deletion == query.DeletionDeleted {
-		writeError(w, http.StatusBadRequest, "semantic_deletion_unsupported", "Semantic and hybrid search cover active messages only; remove the deletion:deleted filter to search")
-		return query.SearchSpec{}, "", false
-	}
 	var lexicalSpec query.SearchSpec
 	if request.SearchMode == exploreSearchModeHybrid {
 		var ok bool
@@ -1482,7 +1724,7 @@ func (s *Server) resolveExploreVectorSearch(ctx context.Context, w http.Response
 		// same population instead of the requested (possibly unrestricted)
 		// scope. deletion:deleted never reaches here — it was rejected above.
 		lexicalSpec, _, ok = s.resolveExploreSearch(ctx, w, ExploreHTTPRequest{
-			Query: request.Query, SearchMode: exploreSearchModeFullText,
+			Query: search.Format(parsed), SearchMode: exploreSearchModeFullText,
 			Filters: withActiveDeletionFilter(request.Filters),
 		})
 		if !ok {
@@ -1490,10 +1732,6 @@ func (s *Server) resolveExploreVectorSearch(ctx context.Context, w http.Response
 		}
 	}
 	freeText := strings.Join(parsed.TextTerms, " ")
-	if freeText == "" {
-		writeError(w, http.StatusBadRequest, "missing_free_text", "Semantic and hybrid exploration require free text")
-		return query.SearchSpec{}, "", false
-	}
 	// Mirror the lexical resolver's pushdown semantics: request source and
 	// message-type filters intersect with equivalent query operators, and
 	// date bounds only tighten. Because the vector backends OR the values
@@ -1525,9 +1763,13 @@ func (s *Server) resolveExploreVectorSearch(ctx context.Context, w http.Response
 		SubjectTerms: subjectTerms,
 	})
 	if err != nil {
-		s.writeExploreVectorError(w, err)
+		s.writeExploreVectorError(ctx, w, err)
 		return query.SearchSpec{}, "", false
 	}
+	addExploreTiming(w, "embedding", meta.QueryEmbeddingDuration)
+	w.Header().Add("Server-Timing", fmt.Sprintf("retrieval;dur=%.3f;desc=%q",
+		float64(meta.RetrievalDuration)/float64(time.Millisecond), meta.Accelerator))
+
 	poolSaturated := meta.PoolSaturated || len(hits) >= exploreMaxLimit || lexicalSpec.CandidatePoolSaturated
 	if len(hits) > exploreMaxLimit {
 		hits = hits[:exploreMaxLimit]
@@ -1597,7 +1839,7 @@ func (s *Server) resolveEmptyVectorCandidates(
 	}
 	active, err := vector.ResolveActiveForFingerprint(ctx, backend, expectedFingerprint)
 	if err != nil {
-		s.writeExploreVectorError(w, err)
+		s.writeExploreVectorError(ctx, w, err)
 		return query.SearchSpec{}, "", false
 	}
 	generation := int64(active.ID)
@@ -1688,6 +1930,13 @@ func exploreSnapshotRequestHash(request ExploreHTTPRequest) string {
 }
 
 func canonicalParsedExploreQuery(parsed *search.Query) string {
+	return hashCanonicalValue(canonicalizeParsedExploreQuery(parsed), false)
+}
+
+func canonicalizeParsedExploreQuery(parsed *search.Query) *search.Query {
+	if parsed == nil {
+		return nil
+	}
 	canonical := *parsed
 	canonicalStrings := func(values []string) []string {
 		values = slices.Clone(values)
@@ -1701,7 +1950,16 @@ func canonicalParsedExploreQuery(parsed *search.Query) string {
 	canonical.BccAddrs = canonicalStrings(parsed.BccAddrs)
 	canonical.SubjectTerms = canonicalStrings(parsed.SubjectTerms)
 	canonical.Labels = canonicalStrings(parsed.Labels)
+	canonical.ListIDExactGroups = make([][]string, len(parsed.ListIDExactGroups))
+	for i, group := range parsed.ListIDExactGroups {
+		canonical.ListIDExactGroups[i] = canonicalStrings(group)
+	}
+	slices.SortFunc(canonical.ListIDExactGroups, slices.Compare)
 	canonical.MessageTypes = canonicalStrings(parsed.MessageTypes)
+	canonical.Alternatives = slices.Clone(parsed.Alternatives)
+	for i, alternative := range parsed.Alternatives {
+		canonical.Alternatives[i] = canonicalizeParsedExploreQuery(alternative)
+	}
 	canonical.AccountIDs = slices.Clone(parsed.AccountIDs)
 	slices.Sort(canonical.AccountIDs)
 	canonical.AccountIDs = slices.Compact(canonical.AccountIDs)
@@ -1711,7 +1969,7 @@ func canonicalParsedExploreQuery(parsed *search.Query) string {
 	canonical.BeforeDate = nil
 	canonical.AfterDate = nil
 	canonical.UnsupportedOperators = nil
-	return hashCanonicalValue(canonical, false)
+	return &canonical
 }
 
 func (s *Server) enrichExploreSemanticRows(rows []query.EntryRow, request ExploreHTTPRequest, snapshotID string) {
@@ -1752,12 +2010,12 @@ func (s *Server) enrichExploreSemanticRows(rows []query.EntryRow, request Explor
 	})
 }
 
-func (s *Server) writeExploreVectorError(w http.ResponseWriter, err error) {
+func (s *Server) writeExploreVectorError(ctx context.Context, w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, vector.ErrNotEnabled):
 		writeError(w, http.StatusServiceUnavailable, "vector_not_enabled", "Vector search is not configured")
 	case errors.Is(err, vector.ErrIndexStale):
-		writeError(w, http.StatusServiceUnavailable, "index_stale", "The vector index does not match the configured model")
+		s.writeIndexStale(ctx, w, err)
 	case errors.Is(err, vector.ErrIndexBuilding):
 		writeError(w, http.StatusServiceUnavailable, "index_building", "The vector index is still being built")
 	case errors.Is(err, vector.ErrEmbeddingTimeout):
@@ -1778,7 +2036,7 @@ func newExploreCursorKey() [32]byte {
 }
 
 func (s *Server) encodeExploreCursor(cursor exploreCursor) string {
-	data, err := json.Marshal(cursor)
+	data, err := json.Marshal(cursor, json.Deterministic(true))
 	if err != nil {
 		panic(fmt.Sprintf("marshal explore cursor: %v", err))
 	}
@@ -1813,27 +2071,27 @@ func (s *Server) decodeExploreCursor(encoded string) (exploreCursor, error) {
 }
 
 func decodeExploreJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(dst); err != nil {
+	decoder := jsontext.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20), json.RejectUnknownMembers(true))
+
+	if err := json.UnmarshalDecode(decoder, dst); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body: "+err.Error())
 		return false
 	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+	if err := json.UnmarshalDecode(decoder, &struct{}{}); !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, "bad_request", "Request body must contain one JSON object")
 		return false
 	}
 	return true
 }
 
-func (s *Server) writeExploreError(w http.ResponseWriter, err error) {
+func (s *Server) writeExploreError(ctx context.Context, w http.ResponseWriter, err error) {
 	var unavailable *query.CacheUnavailableError
 	if errors.As(err, &unavailable) || errors.Is(err, query.ErrCacheUnavailable) {
 		readiness := query.CacheInterrupted
 		if unavailable != nil {
 			readiness = unavailable.Readiness
 		}
-		writeExploreUnavailable(w, readiness)
+		s.writeExploreUnavailable(ctx, w, readiness)
 		return
 	}
 	if errors.Is(err, query.ErrInvalidExploreRequest) {
@@ -1844,19 +2102,62 @@ func (s *Server) writeExploreError(w http.ResponseWriter, err error) {
 		return
 	}
 	s.logger.Error("exploration failed", "error", err)
-	writeError(w, http.StatusInternalServerError, "explore_failed", "Couldn't load results")
+	if duckdbutil.IsOutOfMemory(err) {
+		writeError(w, http.StatusServiceUnavailable, "query_resource_exhausted",
+			"This query ran out of memory or temporary disk space. Try narrowing the results with filters. "+
+				"The person running msgvault can check available resources and increase analytics.query_memory_limit "+
+				"or analytics.query_temp_limit in config.toml, then restart the server.")
+		return
+	}
+	writeError(w, http.StatusInternalServerError, "explore_failed",
+		"Couldn't load results. Try again. If this keeps happening, ask the person running msgvault to check the server logs.")
 }
 
 type ExploreCacheUnavailableResponse struct {
 	Error          string               `json:"error"`
 	Message        string               `json:"message"`
-	Readiness      query.CacheReadiness `json:"readiness" enum:"absent,interrupted,stale_schema,drifted"`
+	Readiness      query.CacheReadiness `json:"readiness" enum:"absent,building,interrupted,stale_schema,drifted"`
 	RecoveryAction string               `json:"recovery_action"`
 }
 
-func writeExploreUnavailable(w http.ResponseWriter, readiness query.CacheReadiness) {
+func (s *Server) writeExploreUnavailable(
+	ctx context.Context,
+	w http.ResponseWriter,
+	readiness query.CacheReadiness,
+) {
+	if s.analyticsCacheInitializingForContext(ctx) {
+		writeJSON(w, http.StatusServiceUnavailable, ExploreCacheUnavailableResponse{
+			Error: "analytical_cache_unavailable", Message: "The analytical cache is being prepared",
+			Readiness: query.CacheReadiness("building"),
+		})
+		return
+	}
 	writeJSON(w, http.StatusServiceUnavailable, ExploreCacheUnavailableResponse{
 		Error: "analytical_cache_unavailable", Message: "The committed analytical cache is unavailable",
 		Readiness: readiness, RecoveryAction: "Run msgvault build-cache --full-rebuild and retry",
 	})
+}
+
+// exploreAccountScope reads one account filter value: a virtual account key
+// from the account catalog, or an exact address matched on every source.
+func exploreAccountScope(value string) (search.AccountScope, error) {
+	if store.IsVirtualAccountKey(value) {
+		sourceID, address, unattributed, err := store.ParseVirtualAccountKey(value)
+		if err != nil {
+			return search.AccountScope{}, err
+		}
+		scope := search.AccountScope{SourceID: &sourceID, Unattributed: unattributed}
+		if !unattributed {
+			if address, err = search.ParseAccountAddress(address); err != nil {
+				return search.AccountScope{}, err
+			}
+			scope.Addresses = []string{address}
+		}
+		return scope, nil
+	}
+	address, err := search.ParseAccountAddress(value)
+	if err != nil {
+		return search.AccountScope{}, fmt.Errorf("account filter: %w", err)
+	}
+	return search.AccountScope{Addresses: []string{address}}, nil
 }

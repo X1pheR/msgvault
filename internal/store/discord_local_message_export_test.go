@@ -1,7 +1,6 @@
 package store_test
 
 import (
-	"context"
 	"database/sql"
 	"testing"
 	"time"
@@ -51,7 +50,7 @@ func TestSDDDLE013DiscordLocalExportKeepsDiscordParentAndAuthorSemantics(t *test
 	}))
 
 	sink := &collectingMessageExportSink{}
-	counts, err := st.ExportMessages(context.Background(), store.MessageExportFilter{
+	counts, err := st.ExportMessages(t.Context(), store.MessageExportFilter{
 		Start:     sentAt.Add(-time.Minute),
 		End:       sentAt.Add(time.Minute),
 		SourceIDs: []int64{source.ID},

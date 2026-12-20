@@ -1,145 +1,471 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-
-  import type { APIClient } from '../../api/client';
-  import type { components } from '../../api/generated/schema';
+  import PeopleCatalogSettings from './PeopleCatalogSettings.svelte';
   import {
-    groupSettings,
-    settingsCatalog,
+    getLocalEmbeddings,
+    enableLocalEmbeddings,
+    getEmbeddingStatus as generatedGetEmbeddingStatus,
+    getSettings as generatedGetSettings,
+    getVisualAttachmentStatus as generatedGetVisualAttachmentStatus,
+    patchSettings as generatedPatchSettings,
+  } from '../../api/generated/api/api';
+  import { Disclosure, SettingsLayout, Toggle, Button, IconButton, EmptyState, type SettingsCategory } from '@kenn-io/kit-ui';
+  import { getContext, onMount, onDestroy, tick, untrack } from 'svelte';
+  import type { APIClient } from '../../api/client';
+  import type {
+    EmbeddingStatus,
+    LocalEmbeddingsStatus,
+    PersonEnrichmentProviderSetting as GeneratedPersonEnrichmentProviderSetting,
+    ProviderCredentialResponse as GeneratedProviderCredentialResponse,
+    SettingUpdate as GeneratedSettingUpdate,
+    SettingsResponse as GeneratedSettingsResponse,
+    Status as VisualStatus,
+  } from '../../api/generated/models';
+  import { createExploreAPI } from '../../explore/api';
+  import { settingsNavigationTarget, type CardDAVSettingsRequest, type SettingsNavigationTarget } from '../../carddav/navigation';
+  import type { SavedAppearance } from '../../theme/preferences.svelte';
+  import { PeopleInferenceController } from '../../settings/people-inference-controller.svelte';
+  import { runOperationAction } from '../../operations/actions';
+  import type { OperationsController } from '../../operations/controller.svelte';
+  import { pendingSecret } from '../../settings/secrets';
+  import { restartAndReconnect } from '../../settings/restart';
+  import { provideUnsavedForms } from '../../settings/unsaved-forms.svelte';
+  import type { SearchCoverageValue } from '../../search/modes';
+  import {
+    isChange,
+    isIncompleteNumber,
+    persistedValue,
+    readOnlyValue,
+    typedValue,
+    valueText,
     type SettingState,
-    type SettingValue
+    type SettingGroupState,
   } from '../../settings/catalog';
+  import { localSearchState, localSearchLabels } from '../../settings/local-embeddings';
+  import { overviewRows, type OverviewAction } from '../../settings/overview';
+  import {
+    LABELS,
+    OPTION_LABELS,
+    RAIL,
+    layoutCategory,
+    type Block,
+    type CategoryID,
+  } from '../../settings/layout';
+  import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
+  import CardDAVSettingsWorkspace from './CardDAVSettingsWorkspace.svelte';
+  import PeopleInferenceSettings from './PeopleInferenceSettings.svelte';
+  import PersonEnrichmentProviderCard from './PersonEnrichmentProviderCard.svelte';
+  import PersonEnrichmentProviderCreator from './PersonEnrichmentProviderCreator.svelte';
+  import SecretField from './SecretField.svelte';
+  import ProviderCredentialControl from './ProviderCredentialControl.svelte';
+  import SettingField from './SettingField.svelte';
+  import type { OperationStatusAuthority } from '../../explore/models';
+  import SettingsOverview from './SettingsOverview.svelte';
+  import InlineNotice from '../common/InlineNotice.svelte';
 
   type SecretUpdate = { action: 'set'; value: string } | { action: 'clear' };
-  type SettingUpdate = components['schemas']['SettingUpdate'];
+  type SettingUpdate = GeneratedSettingUpdate;
+  type ProviderSetting = GeneratedPersonEnrichmentProviderSetting;
+  type CredentialResponse = GeneratedProviderCredentialResponse;
+  type SettingsDocument = GeneratedSettingsResponse;
 
   let {
     client,
+    operationsController,
     plainHTTPWarning = false,
-    onTestConnection
+    cardDAVRequest = undefined,
+    navigationTarget = undefined,
+    category = 'overview',
+    onCategoryChange = () => undefined,
+    onSources = () => undefined,
+    onOpenStatus = () => undefined,
+    onCardDAVRequestConsumed = () => undefined,
+    onAppearanceSaved = () => undefined,
+    onStatusChange = () => undefined,
+    onDirectoryChange,
+    onOpenPerson,
   }: {
     client: APIClient;
+    operationsController: OperationsController;
     plainHTTPWarning?: boolean;
-    onTestConnection?: (key: string) => void | Promise<void>;
+    cardDAVRequest?: CardDAVSettingsRequest;
+    navigationTarget?: SettingsNavigationTarget;
+    category?: string;
+    onSources?: () => void;
+    onOpenStatus?: (authority: OperationStatusAuthority) => void;
+    onCategoryChange?: (categoryID: string) => void;
+    onCardDAVRequestConsumed?: (key: number) => void;
+    onAppearanceSaved?: (saved: SavedAppearance) => void;
+    onStatusChange?: () => void;
+    onDirectoryChange?: () => void | Promise<void>;
+    onOpenPerson?: (personID: number) => void;
   } = $props();
 
   let settings = $state<SettingState[]>([]);
+  let groups = $state<SettingGroupState[]>([]);
+  let providers = $state<ProviderSetting[]>([]);
   let etag = $state('');
+  let credentialETag = $state('');
   let drafts = $state<Record<string, unknown>>({});
   let secretUpdates = $state<Record<string, SecretUpdate>>({});
-  let secretValues = $state<Record<string, string>>({});
+  const inference = new PeopleInferenceController(untrack(() => client), () => loadSettings(true));
+  onDestroy(() => inference.destroy());
   let pendingRestart = $state(false);
+  let restarting = $state(false);
+  let restartError = $state('');
+  const restartController = new AbortController();
+  onDestroy(() => restartController.abort());
+
+  async function restartDaemon() {
+    if (restarting || unsaved) return;
+    restarting = true;
+    restartError = '';
+    try {
+      await restartAndReconnect(client, restartController.signal, async signal => { await loadSettings(true, signal); onStatusChange(); });
+    } catch (cause) {
+      if (!restartController.signal.aborted) restartError = cause instanceof Error ? cause.message : "Couldn't restart msgvault.";
+    } finally {
+      restarting = false;
+    }
+  }
   let loading = $state(true);
+  let loaded = $state(false);
   let saving = $state(false);
   let error = $state('');
-  let confirmAPIKeyRestart = $state(false);
+  let buildError = $state('');
+  let activeCategory = $state(untrack(() => category));
+  let peopleInference = $state<PeopleInferenceSettings>();
+  let root = $state<HTMLElement>();
+  let embeddingStatus = $state<EmbeddingStatus>();
+  let localStatus = $state<LocalEmbeddingsStatus>();
+  let localError = $state('');
+  let localPosting = $state(false);
+  let localTimer: ReturnType<typeof setTimeout> | undefined;
+  const localController = new AbortController();
+  onDestroy(() => { localController.abort(); clearTimeout(localTimer); });
+  async function loadLocalSearch(): Promise<void> {
+    try {
+      const { data, response, error } = await getLocalEmbeddings({ ...client, signal: localController.signal });
+      if (localController.signal.aborted) return;
+      // A rejection with a diagnostic, such as a malformed config, ends what this page can follow.
+      if (!response.ok && error?.message) {
+        if (localStatus) localStatus = { ...localStatus, running: false, phase: 'idle' };
+        localError = error.message;
+      }
+      if (!response.ok || !data) return;
+      const previous = localStatus && (localStatus.running || localStatus.phase !== 'idle');
+      localStatus = data;
+      localError = data.error ?? '';
+      if (data.running || data.phase !== 'idle') {
+        statusRevision += 1;
+      } else if (previous) {
+        await loadSettings(true);
+        refreshFeatureStatus();
+      }
+    } catch { /* Keep observing an active setup after a temporary request failure. */ }
+    finally {
+      clearTimeout(localTimer);
+      if (!localController.signal.aborted && localStatus && (localStatus.running || localStatus.phase !== 'idle')) {
+        localTimer = setTimeout(() => void loadLocalSearch(), 1000);
+      }
+    }
+  }
+  async function turnOnLocalSearch(): Promise<void> {
+    if (localPosting || localStatus?.running || (localStatus && localStatus.phase !== 'idle')) return;
+    localPosting = true;
+    localError = '';
+    try {
+      const { data, response, error } = await enableLocalEmbeddings(client);
+      if (!response.ok || !data) throw new Error(error?.message || 'Could not turn on search by meaning.');
+      localStatus = data;
+      clearTimeout(localTimer);
+      void loadLocalSearch();
+    } catch (cause) { localError = cause instanceof Error ? cause.message : 'Could not turn on search by meaning.'; }
+    finally { localPosting = false; }
+  }
+  let visualStatus = $state<VisualStatus>();
+  const operationStatus = $derived(operationsController.snapshot);
+  const lanes = $derived(operationStatus.statusLanes.flatMap(lane => lane.kinds));
+  let coverage = $state<Pick<SearchCoverageValue, 'status' | 'actions'>>();
+  let building = $state<Record<string, boolean>>({});
+  let consumedCategoryRequestKey: number | undefined;
+  let focusedNavigationSettingKey: string | undefined;
+
+  const categories: SettingsCategory[] = RAIL.map(({ id, label }) => ({ id, label }));
+  const label = $derived(categories.find((candidate) => candidate.id === activeCategory)?.label ?? '');
+  const layout = $derived(layoutCategory(activeCategory as CategoryID, settings, groups));
+  const dirtyCount = $derived(Object.keys(drafts).length + Object.keys(secretUpdates).length);
+  const draftNeedsRestart = $derived(settings.some(setting => setting.restart_required && isDirty(setting.key)));
+  const unsavedForms = provideUnsavedForms();
+  const unsaved = $derived(dirtyCount > 0 || unsavedForms.any);
+  let pendingLeave = $state<{ leave: () => void; stay?: () => void }>();
+  const registerLeave = getContext<((hold?: (leave: () => void, stay?: () => void) => boolean, cancel?: () => void) => void) | undefined>('msgvault:hold-settings-leave');
+  registerLeave?.(
+    // A pending save carries the bar's drafts, but never a self-saving form's edits.
+    (leave, stay) => ((dirtyCount > 0 && !saving) || unsavedForms.any) && (pendingLeave = { leave, stay }, true),
+    () => { pendingLeave = undefined; }
+  );
+  onDestroy(() => registerLeave?.(undefined));
+  function focusStay(node: HTMLElement) {
+    node.querySelector('button')?.focus();
+  }
+  function stay() {
+    pendingLeave?.stay?.();
+    pendingLeave = undefined;
+  }
+  function discardAndLeave() {
+    const leave = pendingLeave?.leave;
+    pendingLeave = undefined;
+    discardChanges();
+    unsavedForms.discard();
+    leave?.();
+  }
+  // An emptied number field is a draft in progress, not a value: it keeps the
+  // row on, cannot be saved, and never stands in for the off value.
+  const incompleteDrafts = $derived(Object.entries(drafts).filter(([key, value]) => isIncompleteNumber(find(key), value)).length);
+  const features = $derived(overviewRows(lanes, embeddingStatus, visualStatus, coverage));
 
   onMount(() => {
     void loadSettings(false);
+    void loadLocalSearch();
   });
 
-  async function loadSettings(retainDrafts: boolean) {
-    loading = true;
+  let followedCategory = untrack(() => category);
+  $effect(() => {
+    if (category === followedCategory) return;
+    followedCategory = category;
+    activeCategory = category;
+  });
+  // Any navigation while a leave is pending cancels it. A rail click stays
+  // first, so an unindexed held entry gets Settings back before the push.
+  $effect(() => {
+    void [category, navigationTarget];
+    untrack(() => { pendingLeave = undefined; });
+  });
+  function selectCategory(categoryID: string): void {
+    stay();
+    onCategoryChange(activeCategory = categoryID);
+  }
+
+  // Refresh index counts when a build starts or ends.
+  let statusRevision = $state(0);
+  $effect(() => {
+    if (activeCategory !== 'overview') return;
+    void [statusRevision, Object.keys(building)];
+    const controller = new AbortController();
+    void createExploreAPI(client).coverage([], controller.signal)
+      .catch(() => ({ status: 'unavailable' as const, actions: [] }))
+      .then(value => { if (!controller.signal.aborted) coverage = value; });
+    void generatedGetEmbeddingStatus(undefined, { ...client, signal: controller.signal })
+      .then(({ data, response }) => {
+        if (!controller.signal.aborted) embeddingStatus = response.ok ? data : undefined;
+      })
+      .catch(() => { if (!controller.signal.aborted) embeddingStatus = undefined; });
+    void generatedGetVisualAttachmentStatus({ ...client, signal: controller.signal })
+      .then(({ data, response }) => {
+        if (!controller.signal.aborted) visualStatus = response.ok ? data : undefined;
+      })
+      .catch(() => { if (!controller.signal.aborted) visualStatus = undefined; });
+    return () => controller.abort();
+  });
+
+  function refreshFeatureStatus(): void {
+    statusRevision += 1;
+    void operationsController.refreshStatus();
+    void loadLocalSearch();
+  }
+
+  async function build(id: string, run: () => Promise<void>): Promise<void> {
+    if (building[id]) return;
+    building[id] = true;
+    buildError = '';
     try {
-      const { data: document, error: responseError, response } = await client.GET('/api/v1/settings');
-      if (!document) throw new Error(apiErrorMessage(responseError, 'Unable to load settings.'));
+      const operation = run();
+      onStatusChange();
+      await operation;
+    } catch (cause) {
+      buildError = cause instanceof Error ? cause.message : "Can't build the index.";
+    } finally {
+      delete building[id];
+      statusRevision += 1;
+      onStatusChange();
+    }
+  }
+
+  async function focusSetting(categoryID: string | undefined, settingKey: string | undefined): Promise<void> {
+    if (categoryID) selectCategory(categoryID);
+    await tick();
+    const field = settingKey
+      ? root?.querySelector<HTMLElement>(`[data-setting-key="${settingKey}"]`)
+      : root?.querySelector<HTMLElement>('#settings-category-heading');
+    field?.closest('details')?.setAttribute('open', '');
+    field?.focus();
+  }
+  function setUp(action: Extract<OverviewAction, { kind: 'settings' }>): void {
+    const target = settingsNavigationTarget(action.target.settingsAuthority);
+    void focusSetting(target?.categoryID ?? action.target.settingsCategory, target?.settingKey);
+  }
+  function startFeature(action: Extract<OverviewAction, { kind: 'start' }>): void {
+    void build(action.id, async () => {
+      if (action.id === 'messages') return createExploreAPI(client).runCoverageAction('build_index', 'initializing');
+      const result = await runOperationAction(action.id, client);
+      if (result.outcome !== 'succeeded') throw new Error(result.message);
+    });
+  }
+
+  $effect(() => {
+    const target = navigationTarget;
+    if (target) {
+      activeCategory = target.categoryID;
+      if (loading || target.settingKey === focusedNavigationSettingKey) return;
+      void focusSetting(undefined, target.settingKey);
+      focusedNavigationSettingKey = target.settingKey;
+      return;
+    }
+    focusedNavigationSettingKey = undefined;
+  });
+
+  $effect(() => {
+    const request = cardDAVRequest;
+    if (!request || request.key === consumedCategoryRequestKey) return;
+    activeCategory = 'carddav';
+    if (request.conflictID === undefined && request.connection === undefined) {
+      consumedCategoryRequestKey = request.key;
+      onCardDAVRequestConsumed(request.key);
+    }
+  });
+
+  async function loadSettings(retainDrafts: boolean, signal?: AbortSignal): Promise<void> {
+    if (!retainDrafts) loading = true;
+    try {
+      const [{ data: document, error: responseError, response }] = await Promise.all([generatedGetSettings({ ...client, signal }), inference.load(signal)]);
+      if (!document) throw new Error(apiErrorMessage(responseError, "Can't load settings."));
+      loaded = true;
       settings = document.settings;
+      groups = document.groups;
+      providers = document.person_enrichment_providers ?? [];
       pendingRestart = document.pending_restart;
       etag = response.headers.get('ETag') ?? '';
-      if (!retainDrafts) {
-        drafts = {};
-        secretUpdates = {};
-        secretValues = {};
-        confirmAPIKeyRestart = false;
-      }
+      credentialETag = response.headers.get('Credential-ETag') ?? document.credential_etag ?? '';
+      if (retainDrafts) pruneSettledDrafts();
+      else discardChanges();
+      error = '';
     } catch (cause) {
-      error = cause instanceof Error ? cause.message : 'Unable to load settings.';
+      if (signal) throw cause;
+      error = cause instanceof Error ? cause.message : "Can't load settings.";
     } finally {
       loading = false;
     }
   }
-
+  function find(key: string): SettingState | undefined {
+    return settings.find((candidate) => candidate.key === key);
+  }
   function currentValue(setting: SettingState): unknown {
-    if (Object.hasOwn(drafts, setting.key)) return drafts[setting.key];
-    const value = setting.value;
-    if (!value) return undefined;
-    if ('string' in value) return value.string;
-    if ('integer' in value) return value.integer;
-    if ('number' in value) return value.number;
-    if ('boolean' in value) return value.boolean;
-    return value.strings;
+    return Object.hasOwn(drafts, setting.key) ? drafts[setting.key] : persistedValue(setting);
   }
-
   function setDraft(key: string, value: unknown) {
-    drafts = { ...drafts, [key]: value };
-  }
-
-  function setSecret(key: string, value: string) {
-    secretValues = { ...secretValues, [key]: value };
-    if (value === '') {
-      const next = { ...secretUpdates };
+    const setting = find(key);
+    if (setting && !isChange(setting, value)) {
+      const next = { ...drafts };
       delete next[key];
-      secretUpdates = next;
+      drafts = next;
       return;
     }
-    secretUpdates = { ...secretUpdates, [key]: { action: 'set', value } };
+    drafts = { ...drafts, [key]: value };
+  }
+  // After a reload that keeps local edits, drop the ones the daemon already
+  // holds: a draft equal to the new persisted value, or a clear for a secret
+  // that is no longer configured.
+  function pruneSettledDrafts() {
+    drafts = Object.fromEntries(Object.entries(drafts).filter(([key, value]) => isChange(find(key), value)));
+    secretUpdates = Object.fromEntries(Object.entries(secretUpdates).filter(([key, update]) => update.action === 'set' || find(key)?.secret?.configured));
+  }
+  function setSecret(setting: SettingState, value: string) {
+    secretUpdates = { ...secretUpdates, [setting.key]: { action: 'set', value } };
+  }
+  // Clearing drops a key that is still waiting, and stages the removal of a stored one.
+  function clearSecret(setting: SettingState) {
+    const configured = setting.secret?.configured;
+    const next = { ...secretUpdates };
+    delete next[setting.key];
+    if (configured) next[setting.key] = { action: 'clear' };
+    secretUpdates = next;
+  }
+  function discardChanges() {
+    drafts = {};
+    secretUpdates = {};
+  }
+  // The save bar takes the focused button with it, so focus moves to the
+  // category heading.
+  async function focusCategoryHeading() {
+    await tick();
+    root?.querySelector<HTMLElement>('#settings-category-heading')?.focus();
+  }
+  function discard() {
+    discardChanges();
+    void focusCategoryHeading();
+  }
+  function isDirty(key: string): boolean {
+    return key in drafts || key in secretUpdates;
   }
 
-  function clearSecret(key: string) {
-    secretValues = { ...secretValues, [key]: '' };
-    secretUpdates = { ...secretUpdates, [key]: { action: 'clear' } };
+  const APPEARANCE_FIELDS: Readonly<Record<string, keyof SavedAppearance>> = {
+    'web.theme': 'theme',
+    'web.density': 'density',
+    'web.default_search_mode': 'defaultSearchMode',
+  };
+  function savedAppearance(saved: readonly SettingState[], keys: ReadonlySet<string>): SavedAppearance | undefined {
+    const result: SavedAppearance = {};
+    for (const setting of saved) {
+      const field = Object.hasOwn(APPEARANCE_FIELDS, setting.key) ? APPEARANCE_FIELDS[setting.key] : undefined;
+      const value = setting.value && 'string' in setting.value ? setting.value.string : undefined;
+      if (field && keys.has(setting.key) && typeof value === 'string') result[field] = value;
+    }
+    return Object.keys(result).length > 0 ? result : undefined;
   }
 
   async function saveSettings() {
+    if (saving || inference.busy || dirtyCount === 0) return;
     const updates: SettingUpdate[] = [
       ...Object.entries(drafts)
-        .filter(([key]) => !settings.find((setting) => setting.key === key)?.read_only)
-        .map(([key, value]) => ({
-          key,
-          value: typedValue(settings.find((setting) => setting.key === key), value)
-        })),
-      ...Object.entries(secretUpdates).map(([key, secret]) => ({ key, secret }))
+        .filter(([key]) => !find(key)?.read_only)
+        .map(([key, value]) => ({ key, value: typedValue(find(key), value) })),
+      ...Object.entries(secretUpdates).map(([key, secret]) => ({ key, secret })),
     ];
-    if (updates.length === 0) return;
-    if (Object.hasOwn(secretUpdates, 'server.api_key') && !confirmAPIKeyRestart) {
-      error = 'You must confirm that the API key changes after restart.';
-      return;
-    }
-
     saving = true;
     error = '';
     try {
-      const { data: result, error: responseError, response } = await client.PATCH('/api/v1/settings', {
-        params: { header: { 'If-Match': etag } },
-        body: {
-          updates,
-          confirm_api_key_restart: confirmAPIKeyRestart
-        }
-      });
+      const {
+        data: result,
+        error: responseError,
+        response,
+      } = await generatedPatchSettings({ updates }, { ...client, headers: { 'If-Match': etag } });
       if (response.status === 412) {
         await loadSettings(true);
-        error = 'The configuration changed on disk. Latest settings were loaded; review your local changes and save again.';
+        error = 'The settings changed on disk. The latest are loaded. Review your changes and save again.';
+        if (dirtyCount === 0) void focusCategoryHeading();
         return;
       }
       if (!result) {
-        error = apiErrorMessage(responseError, 'Unable to save settings.');
+        error = apiErrorMessage(responseError, "Can't save settings.");
         return;
       }
-
       settings = result.settings;
+      providers = result.person_enrichment_providers ?? providers;
       pendingRestart = result.pending_restart;
       etag = response.headers.get('ETag') ?? etag;
-      drafts = {};
-      secretUpdates = {};
-      secretValues = {};
-      confirmAPIKeyRestart = false;
+      credentialETag = response.headers.get('Credential-ETag') ?? result.credential_etag ?? credentialETag;
+      discardChanges();
+      void Promise.all([focusCategoryHeading(), inference.load()]);
+      const appearance = savedAppearance(result.settings, new Set(updates.map(({ key }) => key)));
+      if (appearance) onAppearanceSaved(appearance);
     } catch (cause) {
-      error = cause instanceof Error ? cause.message : 'Unable to save settings.';
+      error = cause instanceof Error ? cause.message : "Can't save settings.";
     } finally {
+      statusRevision += 1;
       saving = false;
+      onStatusChange();
     }
   }
-
   function apiErrorMessage(responseError: unknown, fallback: string): string {
     if (typeof responseError === 'object' && responseError !== null && 'message' in responseError) {
       const message = (responseError as { message?: unknown }).message;
@@ -147,174 +473,542 @@
     }
     return fallback;
   }
-
-  function stringValue(setting: SettingState): string {
-    const value = currentValue(setting);
-    if (Array.isArray(value)) return value.join(', ');
-    return value == null ? '' : String(value);
+  function credentialSaved(response: CredentialResponse, nextETag: string) {
+    credentialETag = nextETag;
+    pendingRestart = pendingRestart || response.pending_restart;
+    settings = settings.map((setting) =>
+      setting.credential_id === response.credential_id ? { ...setting, secret: response.state } : setting,
+    );
+    providers = providers.map((provider) =>
+      provider.credential_id === response.credential_id ? { ...provider, credential: response.state } : provider,
+    );
   }
-
-  function optionValues(setting: SettingState): string[] {
-    return setting.options ?? settingsCatalog[setting.key]?.options ?? [];
+  function credentialDisabledReason(credentialID: string): string {
+    return Object.hasOwn(drafts, `${credentialID}.endpoint`) ? 'Save endpoint settings first before changing this credential.' : '';
   }
-
-  function typedValue(setting: SettingState | undefined, value: unknown): SettingValue {
-    switch (setting?.kind) {
-      case 'boolean': return { boolean: Boolean(value) };
-      case 'integer': return { integer: Number(value) };
-      case 'number': return { number: Number(value) };
-      case 'string_array': return { strings: Array.isArray(value) ? value.map(String) : [] };
-      default: return { string: String(value ?? '') };
+  function providerSaved(document: SettingsDocument, nextETag: string) {
+    settings = document.settings;
+    providers = document.person_enrichment_providers ?? providers;
+    pendingRestart = document.pending_restart;
+    [etag, credentialETag] = [nextETag, document.credential_etag || credentialETag];
+    void inference.load();
+  }
+  function rowLabel(setting: SettingState): string {
+    if (Object.hasOwn(LABELS, setting.key)) return LABELS[setting.key]!;
+    return setting.label || humanizeKey(setting.key);
+  }
+  function humanizeKey(key: string): string {
+    const words = (key.split('.').at(-1) ?? key).replaceAll('_', ' ');
+    return words.charAt(0).toUpperCase() + words.slice(1);
+  }
+  // Rows that only matter once something else is on stay out of the way until then.
+  function visible(setting: SettingState): boolean {
+    if (setting.key.startsWith('vector.people.') && setting.key !== 'vector.people.enabled') {
+      return isDirty(setting.key) || Boolean(currentValue(find('vector.people.enabled') ?? setting));
     }
+    return true;
   }
-
-  function sentenceLabel(label: string): string {
-    return label.charAt(0).toLowerCase() + label.slice(1);
+  function rowFields(row: string | readonly string[]): SettingState[] {
+    return (typeof row === 'string' ? [row] : [...row])
+      .map(find)
+      .filter((setting): setting is SettingState => setting !== undefined && !setting.read_only && visible(setting));
+  }
+  function isSwitch(setting: SettingState): boolean {
+    return setting.kind === 'boolean' && !(setting.options && setting.options.length > 0);
   }
 </script>
 
-<main class="settings" aria-label="Settings">
-  <header>
-    <p class="eyebrow">msgvault</p>
-    <h1>Settings</h1>
-    <p>Changes are written to config.toml and use optimistic concurrency.</p>
-  </header>
+<svelte:window onbeforeunload={(event) => { if (unsaved) event.preventDefault(); }} />
 
-  {#if plainHTTPWarning}
-    <p class="warning" role="alert">
-      This browser session uses plain HTTP, so its cookie cannot use the Secure flag. Prefer HTTPS for remote access.
-    </p>
-  {/if}
-
-  {#if error}
-    <p class="error" role="alert">{error}</p>
-  {/if}
-
-  {#if pendingRestart}
-    <p class="pending" role="status">Changes are pending restart.</p>
-  {/if}
-
-  {#if loading}
-    <p role="status">Loading settings…</p>
+{#snippet settingsFooter()}
+  {#if pendingLeave}
+    <span class="unsaved" role="status">Leave Settings and discard unsaved changes?</span>
+    <span use:focusStay>
+      <Button label="Stay" tone="neutral" surface="outline" onclick={stay} />
+    </span>
+    <Button label="Discard and leave" tone="info" surface="solid" onclick={discardAndLeave} />
   {:else}
-    <form onsubmit={(event) => { event.preventDefault(); void saveSettings(); }}>
-      {#each groupSettings(settings) as group (group.id)}
-        <section aria-labelledby={`settings-${group.id}`}>
-          <h2 id={`settings-${group.id}`}>{group.label}</h2>
-          {#each group.settings as setting (setting.key)}
-            {@const catalog = settingsCatalog[setting.key]}
-            <div class="field">
-              <div class="field-copy">
-                <strong>{catalog.label}</strong>
-                <span>{catalog.description}</span>
-                {#if setting.restart_required}<small>Restart required</small>{/if}
-              </div>
+    <span class="unsaved" role="status">
+      {`${dirtyCount} unsaved ${dirtyCount === 1 ? 'change' : 'changes'}${incompleteDrafts > 0 ? '. Enter a number to save.' : draftNeedsRestart ? '.' : ''}`}
+      {#if draftNeedsRestart}<span>Restart required after saving.</span>{/if}
+    </span>
+    <Button label="Discard" disabled={saving} onclick={discard} />
+    <Button
+      disabled={saving || inference.busy || incompleteDrafts > 0}
+      tone="info"
+      surface="solid"
+      label={saving ? 'Saving…' : 'Save changes'}
+      onclick={() => void saveSettings()}
+    />
+  {/if}
+{/snippet}
 
-              {#if setting.read_only}
-                <div class="readonly-control">
-                  <span>{stringValue(setting) || 'Not set'}</span>
-                  <small>Set via config.toml on the daemon host.</small>
-                </div>
-              {:else if setting.kind === 'secret'}
-                <div class="secret-control">
-                  <span>{setting.secret?.configured ? 'Set' : 'Not set'}</span>
-                  <label>
-                    New {sentenceLabel(catalog.label)}
-                    <input
-                      type="password"
-                      autocomplete="new-password"
-                      value={secretValues[setting.key] ?? ''}
-                      oninput={(event) => setSecret(setting.key, event.currentTarget.value)}
-                    />
-                  </label>
-                  <button type="button" onclick={() => clearSecret(setting.key)}>
-                    Clear {sentenceLabel(catalog.label)}
-                  </button>
-                </div>
-              {:else if optionValues(setting).length > 0}
-                <label>
-                  <span class="sr-only">{catalog.label}</span>
-                  <select
-                    value={stringValue(setting)}
-                    onchange={(event) => setDraft(setting.key, event.currentTarget.value)}
-                  >
-                    {#each optionValues(setting) as option}
-                      <option value={option}>{option}</option>
-                    {/each}
-                  </select>
-                </label>
-              {:else if setting.kind === 'boolean'}
-                <label>
-                  <span class="sr-only">{catalog.label}</span>
-                  <input
-                    type="checkbox"
-                    checked={Boolean(currentValue(setting))}
-                    onchange={(event) => setDraft(setting.key, event.currentTarget.checked)}
-                  />
-                </label>
-              {:else if setting.kind === 'integer' || setting.kind === 'number'}
-                <label>
-                  <span class="sr-only">{catalog.label}</span>
-                  <input
-                    type="number"
-                    value={stringValue(setting)}
-                    step={setting.kind === 'integer' ? '1' : 'any'}
-                    oninput={(event) => setDraft(setting.key, Number(event.currentTarget.value))}
-                  />
-                </label>
-              {:else}
-                <label>
-                  <span class="sr-only">{catalog.label}</span>
-                  <input
-                    type="text"
-                    value={stringValue(setting)}
-                    oninput={(event) =>
-                      setDraft(
-                        setting.key,
-                        setting.kind === 'string_array'
-                          ? event.currentTarget.value.split(',').map((item) => item.trim()).filter(Boolean)
-                          : event.currentTarget.value
-                      )}
-                  />
-                </label>
-              {/if}
+<!-- One setting: a switch, a key, or a labelled field. -->
+{#snippet control(setting: SettingState)}
+  {@const text = rowLabel(setting)}
+  {@const on = Boolean(currentValue(setting))}
+  <div
+    class="setting"
+    class:setting--switch={isSwitch(setting)}
+    class:setting--changed={isDirty(setting.key)}
+    data-setting-key={setting.key}
+    tabindex="-1"
+  >
+    {#if isSwitch(setting)}
+      <Toggle ariaLabel={text} checked={on} onchange={(checked) => setDraft(setting.key, checked)} />
+      <span class="setting__label">{text}</span>
+    {:else}
+      <span class="setting__label">{text}</span>
+      <div class="setting__control">
+        {#if setting.kind === 'secret'}
+          {@const shown = pendingSecret(setting.secret, secretUpdates[setting.key])}
+          {#if setting.credential_id}
+            <ProviderCredentialControl
+              {client}
+              credentialID={setting.credential_id}
+              label={text}
+              credentialState={setting.secret}
+              {credentialETag}
+              disabledReason={credentialDisabledReason(setting.credential_id)}
+              restartRequired={Boolean(setting.restart_required)}
+              onSaved={credentialSaved}
+              onConflict={() => loadSettings(true)}
+            />
+          {:else}
+          <SecretField
+            label={text}
+            configured={shown.configured}
+            hint={shown.hint}
+            source={setting.secret?.source}
+            disabled={setting.secret?.source === 'environment'}
+            onreplace={(value) => {
+              setSecret(setting, value);
+              return true;
+            }}
+            onclear={shown.configured
+              ? () => clearSecret(setting)
+              : undefined}
+          />
+          {/if}
+        {:else}
+          <SettingField
+            {setting}
+            label={text}
+            value={currentValue(setting)}
+            optionLabels={OPTION_LABELS[setting.key]}
+            onchange={(value) => setDraft(setting.key, value)}
+          />
+        {/if}
+      </div>
+      {#if setting.validation?.hint}<small class="setting__hint">{setting.validation.hint}</small>{/if}
+    {/if}
+    {#if isDirty(setting.key)}<span class="kit-sr-only"> (unsaved)</span>{/if}
+  </div>
+{/snippet}
 
-              {#if onTestConnection && (setting.testable || catalog.testable)}
-                <button
-                  type="button"
-                  aria-label={`Test ${sentenceLabel(catalog.label)} connection`}
-                  onclick={() => void onTestConnection(setting.key)}
-                >Test connection</button>
-              {/if}
-            </div>
-          {/each}
-        </section>
-      {/each}
-
-      {#if Object.hasOwn(secretUpdates, 'server.api_key')}
-        <label class="confirmation">
-          <input type="checkbox" bind:checked={confirmAPIKeyRestart} />
-          I understand the API key changes after restart
-        </label>
+{#snippet blocks(list: readonly Block[])}
+  {#each list as block, index (index)}
+    {#if block.description || block.rows.some(row => rowFields(row).length > 0)}
+    <section class="block" aria-label={block.title}>
+      {#if block.title}
+        <div class="block__head">
+          <h3>{block.title}</h3>
+          {#if block.description}<p class="setting__hint">{block.description}</p>{/if}
+        </div>
       {/if}
+      <div class="rows">
+      {#each block.rows as row, rowIndex (rowIndex)}
+        {@const fields = rowFields(row)}
+        {#if fields.length > 0}
+          <div class="row">
+            <div class="fields" class:fields--pair={fields.length > 1}>
+              {#each fields as setting (setting.key)}{@render control(setting)}{/each}
+            </div>
+            <!-- An untitled block's description belongs to the switch that leads it. -->
+            {#if rowIndex === 0 && !block.title && block.description}<p class="setting__hint">{block.description}</p>{/if}
+          </div>
+        {/if}
+      {/each}
+      </div>
+    </section>
+    {/if}
+  {/each}
+{/snippet}
 
-      <button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save settings'}</button>
-    </form>
+<main class="settings" bind:this={root} aria-label="Settings" data-form>
+  <h1 class="kit-sr-only">Settings</h1>
+  {#if loading || !loaded}<h2 class="settings-title">Settings</h2>{/if}
+  {#if loading}
+    <p class="state" role="status">Loading…</p>
+  {:else if !loaded}
+    <EmptyState title="Can't load settings"><Button label="Retry" onclick={() => void loadSettings(false)} /></EmptyState>
+  {:else}
+    <SettingsLayout
+      {categories}
+      bind:active={() => activeCategory, selectCategory}
+      footer={pendingLeave || dirtyCount > 0 ? settingsFooter : undefined}
+    >
+      {#snippet panel(activeId)}
+        <div class="notices">
+          {#if plainHTTPWarning && activeId === 'advanced'}
+            <InlineNotice tone="warning" message="This connection uses plain HTTP. Use HTTPS for remote access." />
+          {/if}
+          {#if error}<p class="notice notice--error" role="alert">{error}</p>{/if}
+          {#if buildError && activeId === 'overview'}<p class="notice notice--error" role="alert">{buildError}</p>{/if}
+          {#if pendingRestart || inference.status?.pending_restart}
+            <div class="restart-notice"><InlineNotice tone="warning" message={unsaved ? 'Restart pending. Save or discard your unsaved changes first, because restarting reloads Settings.' : restarting ? "Restarting msgvault… This page reconnects when it's back. If it doesn't, start msgvault again on its computer." : restartError || 'Restart pending.'} actions={restarting || unsaved ? undefined : [{ label: restartError ? 'Retry' : 'Restart now', onclick: () => void restartDaemon() }]} /></div>
+          {/if}
+        </div>
+
+        <div class="category-heading">
+          <h2 id="settings-category-heading" tabindex="-1">{label}</h2>
+          {#if activeId === 'overview'}
+            <IconButton class="feature-refresh" ariaLabel="Refresh feature status" onclick={refreshFeatureStatus}><RefreshCwIcon size={16} /></IconButton>
+          {/if}
+        </div>
+
+        <fieldset class="settings-fields" disabled={saving || restarting}>
+        {#if activeId === 'overview'}
+          {#if operationStatus.statusError}
+            <EmptyState title="Can't load status"><Button label="Retry" onclick={refreshFeatureStatus} /></EmptyState>
+          {:else if !operationStatus.statusReadable}
+            <p class="state" role="status">Loading…</p>
+          {:else}
+            <SettingsOverview
+              localSearch={localStatus && localStatus.provider !== 'configured' ? localSearchState(localStatus, embeddingStatus) : undefined}
+              localLabels={localStatus ? localSearchLabels(localStatus) : undefined}
+              {localError} onLocalSearch={() => void turnOnLocalSearch()}
+              onDetails={onOpenStatus} {onSources} rows={features} working={building} onSetUp={(action) => void setUp(action)} onStart={startFeature} />
+          {/if}
+        {:else if activeId === 'carddav'}
+          <CardDAVSettingsWorkspace
+            {onStatusChange}
+            {client}
+            {settings}
+            {cardDAVRequest}
+            {onCardDAVRequestConsumed}
+            onSettingsRefresh={async () => {
+              await loadSettings(true);
+              onStatusChange();
+            }}
+          />
+        {:else}
+          {@render blocks(layout.blocks)}
+
+          {#if activeId === 'people_catalog'}
+            <section class="block" aria-label="Providers">
+              <h3>Providers</h3>
+              <div class="provider-list">
+                {#each providers as provider (provider.name)}
+                  <PersonEnrichmentProviderCard
+                    {client}
+                    {provider}
+                    configETag={etag}
+                    {credentialETag}
+                    onSaved={providerSaved}
+                    onConfigConflict={() => loadSettings(true)}
+                    onCredentialSaved={credentialSaved}
+                    onCredentialConflict={() => loadSettings(true)}
+                  />
+                {/each}
+                <div class="provider-add">
+                  {#each ['exa', 'sixtyfour'] as kind (kind)}
+                    <PersonEnrichmentProviderCreator
+                      {client}
+                      kind={kind as ProviderSetting['kind']}
+                      existingNames={providers.map((provider) => provider.name)}
+                      configETag={etag}
+                      onSaved={providerSaved}
+                      onConflict={() => loadSettings(true)}
+                    />
+                  {/each}
+                </div>
+              </div>
+            </section>
+            <PeopleInferenceSettings {client} controller={inference} bind:this={peopleInference} />
+            <PeopleCatalogSettings {client} {onDirectoryChange} {onOpenPerson} onFieldsChanged={saved => peopleInference?.refreshFields(saved)} />
+          {/if}
+
+          {#if layout.advanced.length > 0 || layout.config.length > 0}
+          <div class="disclosures">
+          {#if layout.advanced.length > 0}
+            <Disclosure variant="plain" title="Advanced" class="disclosure">
+              <div class="fields fields--list">
+                {#each layout.advanced as setting (setting.key)}{@render control(setting)}{/each}
+              </div>
+            </Disclosure>
+          {/if}
+
+          {#if layout.config.length > 0}
+            <Disclosure variant="plain" title="Set in config.toml" class="disclosure">
+              <dl class="config">
+                {#each layout.config as setting (setting.key)}
+                  <div data-setting-key={setting.key}>
+                    <dt>{rowLabel(setting)}</dt>
+                    <dd data-mono>{readOnlyValue(setting)}</dd>
+                  </div>
+                {/each}
+              </dl>
+            </Disclosure>
+          {/if}
+          </div>
+          {/if}
+        {/if}
+        </fieldset>
+      {/snippet}
+    </SettingsLayout>
   {/if}
 </main>
 
 <style>
-  .settings { max-width: 72rem; margin: 0 auto; }
-  section { margin-block: 2rem; }
-  .field { display: grid; grid-template-columns: minmax(16rem, 1fr) minmax(14rem, 1fr) auto; gap: 1rem; align-items: center; padding: 1rem 0; border-top: 1px solid var(--border-default); }
-  .field-copy { display: grid; gap: 0.25rem; }
-  .field-copy span, small { color: var(--text-muted); }
-  input:not([type='checkbox']), select { width: 100%; min-height: 2.25rem; }
-  .secret-control { display: grid; gap: 0.5rem; }
-  .readonly-control { display: grid; gap: 0.25rem; }
-  .readonly-control small { color: var(--text-muted); }
-  .warning, .pending { padding: 0.75rem 1rem; border-left: 0.25rem solid var(--status-warning-ink); background: var(--status-warning-bg); color: var(--status-warning-ink); }
-  .error { padding: 0.75rem 1rem; border-left: 0.25rem solid var(--status-error-ink); background: var(--status-error-bg); color: var(--status-error-ink); }
-  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-  .confirmation { display: block; margin-block: 1rem; }
+  .settings-fields {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-7);
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  .settings {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+    width: 100%;
+    background: var(--bg-surface);
+    line-height: 1.45;
+  }
+  .settings-title {
+    padding: var(--space-6);
+    font-size: var(--font-size-lg);
+    font-weight: 650;
+  }
+  .settings :global(.kit-settings) {
+    background: var(--bg-surface);
+  }
+  /* Positioning contains the rows' absolutely positioned screen-reader labels,
+     which otherwise stretch the document past the viewport and add a second
+     scrollbar. */
+  .settings :global(.kit-settings__scroll) {
+    position: relative;
+  }
+  .settings :global(.kit-settings__panel),
+  .settings :global(.kit-settings__footer) {
+    padding: var(--pane-pad-y) var(--pane-pad-x);
+  }
+  @media (max-width: 760px) {
+    .settings :global(.kit-settings__sidebar) {
+      padding-inline: calc(var(--pane-pad-x) - var(--space-4));
+    }
+    .settings :global(.kit-settings__title) {
+      padding-left: var(--space-4);
+    }
+  }
+  .settings :global(.kit-settings__nav-item) {
+    line-height: var(--type-meta-line);
+  }
+  /* A picker's value is field text, Body on its own line height rather than the page's 1.45. */
+  .settings :global(.kit-typeahead__value-text) {
+    line-height: var(--type-body-line);
+  }
+  .settings :global(.kit-settings__nav-item--active),
+  .settings :global(.kit-settings__nav-item--active:hover) {
+    color: color-mix(in srgb, var(--accent-blue) 92%, var(--text-primary));
+  }
+  .state {
+    padding: var(--space-6);
+    color: var(--text-muted);
+  }
+
+  .notices:empty {
+    display: none;
+  }
+  .notices {
+    display: grid;
+    gap: var(--field-gap);
+  }
+  /* A notice is padded 12 (L6) with Meta text. */
+  .notices :global(.kit-notice) {
+    padding: var(--space-box);
+    gap: var(--control-gap);
+  }
+  .restart-notice :global(.kit-notice.kit-notice) {
+    border-color: var(--status-warning-ink);
+  }
+  .notice {
+    margin: 0;
+    padding: var(--space-box);
+    border: 1px solid var(--status-warning-ink);
+    border-radius: var(--radius-md);
+    background: var(--status-warning-bg);
+    color: var(--status-warning-ink);
+    font-size: var(--type-meta-size);
+    line-height: var(--type-meta-line);
+  }
+  .notice--error {
+    border-color: var(--status-error-ink);
+    background: var(--status-error-bg);
+    color: var(--status-error-ink);
+  }
+
+  .category-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--control-gap);
+  }
+  .category-heading :global(.feature-refresh) {
+    --kit-control-height: 44px;
+    margin: -8px;
+  }
+  h2 {
+    margin: 0;
+    line-height: var(--type-page-line);
+    font-size: var(--type-page-size);
+    font-weight: var(--font-weight-semibold);
+    letter-spacing: -0.01em;
+  }
+  h3 {
+    margin: 0;
+    font-size: var(--type-heading-size);
+    line-height: var(--type-heading-line);
+    font-weight: var(--font-weight-semibold);
+  }
+
+  .block {
+    display: grid;
+    gap: var(--space-5);
+    min-width: 0;
+  }
+  .block__head,
+  .row {
+    display: grid;
+    gap: var(--control-gap);
+    min-width: 0;
+  }
+  .rows,
+  .fields {
+    display: grid;
+    gap: var(--section-gap);
+    min-width: 0;
+  }
+  .fields--pair {
+    grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+    gap: var(--section-gap);
+    align-items: start;
+  }
+  .fields--list {
+    gap: var(--section-gap);
+    margin-top: var(--field-gap);
+  }
+
+  /* A switch sits first, then its label and status. Other settings put the
+     label above the field. */
+  /* Label, field, and hint are 4 apart. */
+  .setting {
+    display: grid;
+    gap: var(--space-tight);
+    min-width: 0;
+    border-radius: var(--radius-sm);
+  }
+  .setting:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 4px;
+  }
+  .setting--switch {
+    grid-template-columns: auto 1fr;
+    align-items: center;
+    justify-content: start;
+    gap: var(--control-gap);
+  }
+  .setting__label {
+    color: var(--text-secondary);
+    font-size: var(--type-meta-size);
+    line-height: var(--type-meta-line);
+  }
+  .setting--switch .setting__label {
+    /* Centering the line box leaves the letters looking high beside the switch. */
+    position: relative;
+    top: 1px;
+    color: var(--text-primary);
+    font-size: var(--type-body-size);
+    line-height: var(--type-body-line);
+  }
+  .setting--changed .setting__label::after {
+    content: '';
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    margin-left: var(--space-4);
+    border-radius: 50%;
+    background: var(--accent-amber);
+    vertical-align: middle;
+  }
+  .setting__control {
+    display: flex;
+    align-items: center;
+    gap: var(--control-gap);
+    min-width: 0;
+  }
+  .setting__hint {
+    margin: 0;
+    color: var(--text-muted);
+    font-size: var(--type-small-size);
+    line-height: var(--type-small-line);
+  }
+
+  .disclosures {
+    display: grid;
+    gap: var(--field-gap);
+  }
+  .disclosures :global(.disclosure[open]) {
+    padding-bottom: var(--space-5);
+  }
+  /* A fold row is 28: Meta text, centered by its padding. */
+  .disclosures :global(.disclosure.disclosure > .kit-disclosure__summary) {
+    padding-block: calc((var(--control-h) - var(--type-meta-line)) / 2);
+    color: var(--text-secondary);
+    font-size: var(--type-meta-size);
+    line-height: var(--type-meta-line);
+  }
+  .config {
+    display: grid;
+    gap: var(--field-gap);
+    margin: var(--field-gap) 0 0;
+  }
+  /* Label | value rows on the one label column, like Details. */
+  .config div {
+    display: grid;
+    grid-template-columns: var(--detail-label-width) minmax(0, 1fr);
+    align-items: baseline;
+    gap: var(--space-group);
+  }
+  .config dt {
+    color: var(--text-secondary);
+    font-size: var(--type-meta-size);
+    line-height: var(--type-meta-line);
+  }
+  .config dd {
+    margin: 0;
+    font-size: var(--type-body-size);
+    line-height: var(--type-body-line);
+    overflow-wrap: anywhere;
+    color: var(--text-primary);
+  }
+  .provider-list {
+    display: grid;
+    gap: var(--field-gap);
+  }
+  .provider-add {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--control-gap);
+  }
+  .unsaved {
+    margin-right: auto;
+    color: var(--text-secondary);
+    font-size: var(--type-meta-size);
+    line-height: var(--type-meta-line);
+  }
 </style>

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,13 +19,30 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/query"
+	"go.kenn.io/msgvault/internal/query/querytest"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil"
 	"go.kenn.io/msgvault/internal/vector"
 	"go.kenn.io/msgvault/internal/vector/hybrid"
 )
 
+func TestPeopleFullTextWithSourceAndAccountIdentity(t *testing.T) {
+	fixture := newExploreIdentityAPIFixtureWithStore(t, testutil.NewTestStore(t))
+	for _, tc := range []struct{ direction, participant string }{{"sender", "2"}, {"recipient", "1"}} {
+		predicate := fmt.Sprintf(`{"query":"alpha","search_mode":"full_text","filters":[{"dimension":"source","values":["1"]},{"dimension":"identity","values":["1","bob@members.example",%q]}]}`, tc.direction)
+		for _, path := range []string{"/api/v1/participants/search", "/api/v1/participants/" + tc.participant + "/summary"} {
+			body := predicate
+			if strings.HasSuffix(path, "/search") {
+				body = fmt.Sprintf(`{"predicate":%s}`, predicate)
+			}
+			response := postExploreJSON(t, fixture.server, path, body)
+			assert.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		}
+	}
+}
+
 func TestExploreHTTPUsesCommittedDuckDBReadModel(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	engine := newExploreDuckDBFixture(t)
@@ -51,7 +69,33 @@ func TestExploreHTTPUsesCommittedDuckDBReadModel(t *testing.T) {
 	assertions.Equal("Newest", row["title"])
 }
 
+func TestExploreResourceLimitExplainsRecovery(t *testing.T) {
+	t.Parallel()
+	_, analyticsDir := newExploreDuckDBFixtureWithDir(t)
+	engine, err := query.NewDuckDBEngine(t.Context(), analyticsDir, "", nil, query.DuckDBOptions{
+		MemoryLimit: "1MB",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, engine.Close()) })
+	srv := newTestServerWithEngine(t, engine)
+
+	for _, path := range []string{"/api/v1/explore", "/api/v1/files/search"} {
+		t.Run(path, func(t *testing.T) {
+			assertions := assert.New(t)
+			response := postExploreJSON(t, srv, path, `{ "limit": 100 }`)
+			assertions.Equal(http.StatusServiceUnavailable, response.Code)
+			var body ErrorResponse
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+			assertions.Equal("query_resource_exhausted", body.Error, response.Body.String())
+			assertions.Contains(body.Message, "analytics.query_memory_limit")
+			assertions.Contains(body.Message, "analytics.query_temp_limit")
+			assertions.Contains(body.Message, "restart")
+		})
+	}
+}
+
 func TestExploreGroupsAndFilesUseCompleteDuckDBFacts(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	engine := newExploreDuckDBFixture(t)
@@ -86,6 +130,7 @@ func TestExploreGroupsAndFilesUseCompleteDuckDBFacts(t *testing.T) {
 }
 
 func TestExploreParticipantGroupsResolveDurableLabelsEndToEnd(t *testing.T) {
+	t.Parallel()
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	srv := newTestServerWithEngine(t, newExploreDuckDBFixture(t))
@@ -112,6 +157,7 @@ func TestExploreParticipantGroupsResolveDurableLabelsEndToEnd(t *testing.T) {
 // ranking returns Alice, so the keyed request resolving Bob proves the exact
 // lookup reaches the engine instead of the ranked listing.
 func TestExploreGroupsGroupKeyHydratesLowRankedGroupEndToEnd(t *testing.T) {
+	t.Parallel()
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	srv := newTestServerWithEngine(t, newExploreDuckDBFixture(t))
@@ -143,6 +189,7 @@ func TestExploreGroupsGroupKeyHydratesLowRankedGroupEndToEnd(t *testing.T) {
 }
 
 func TestExplorePreflightPinsRevisionAndExcludesCompletePredicate(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	engine := &rawExploreEngine{DuckDBEngine: newExploreDuckDBFixture(t)}
@@ -218,6 +265,7 @@ func TestExplorePreflightPinsRevisionAndExcludesCompletePredicate(t *testing.T) 
 }
 
 func TestExploreFullTextAndVisibleMatchCountsUseExactCandidates(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	engine := newExploreDuckDBFixture(t)
@@ -255,6 +303,7 @@ func TestExploreFullTextAndVisibleMatchCountsUseExactCandidates(t *testing.T) {
 }
 
 func TestExploreFullTextPaginationRejectsChangedLexicalRevision(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	engine := newExploreDuckDBFixture(t)
@@ -282,6 +331,7 @@ func TestExploreFullTextPaginationRejectsChangedLexicalRevision(t *testing.T) {
 }
 
 func TestExploreSemanticIssuesBoundedSnapshotWithoutInventingTotal(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	engine := newExploreDuckDBFixture(t)
@@ -317,7 +367,65 @@ func TestExploreSemanticIssuesBoundedSnapshotWithoutInventingTotal(t *testing.T)
 	assertions.Equal(exploreMaxLimit, backend.searchLimit)
 }
 
+type exploreClusterStore struct {
+	*fileCatalogStore
+
+	members []int64
+}
+
+func (s *exploreClusterStore) ClusterMembers(id int64) ([]int64, error) {
+	if len(s.members) == 0 {
+		return []int64{id}, nil
+	}
+	return append([]int64(nil), s.members...), nil
+}
+
+func (s *exploreClusterStore) ClusterEdges(int64) ([]store.LinkEdge, error) {
+	return nil, nil
+}
+
+func TestPersonFilesSemanticSearchIntersectsDirectionScopeEndToEnd(t *testing.T) {
+	t.Parallel()
+	requirements := require.New(t)
+	assertions := assert.New(t)
+	engine := newExploreDuckDBFixture(t)
+	backend := &fakeVectorBackend{
+		active:     &vector.Generation{ID: 7, Model: "test", Dimension: 2, Fingerprint: "test:2", State: vector.GenerationActive},
+		searchHits: []vector.Hit{{MessageID: 2, Score: .9, Rank: 1}, {MessageID: 3, Score: .8, Rank: 2}},
+	}
+	hybridEngine := hybrid.NewEngine(backend, nil, realEmbedder{dim: 2}, hybrid.Config{ExpectedFingerprint: "test:2"})
+	messageStore := &mockStore{
+		messages: []APIMessage{{ID: 2, Subject: "Newest"}, {ID: 3, Subject: "Other source"}},
+		total:    2, stats: &StoreStats{},
+	}
+	catalog := &fileCatalogStore{mockStore: messageStore, files: map[int64]store.FileMetadata{
+		12: {ID: 12, MessageID: 2, ConversationID: 102, Filename: "newest.pdf", MimeType: "application/pdf"},
+	}}
+	srv := NewServerWithOptions(ServerOptions{
+		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+		Store:  &exploreClusterStore{fileCatalogStore: catalog, members: []int64{1}}, Engine: engine,
+		HybridEngine: hybridEngine, Backend: backend, Logger: testLogger(),
+	})
+
+	response := postExploreJSON(t, srv, "/api/v1/participants/1/files/search", `{
+		"predicate":{"query":"alpha","search_mode":"semantic"},
+		"directions":["from_person"],
+		"sort":{"field":"occurred_at","direction":"desc"},
+		"limit":10
+	}`)
+	requirements.Equal(http.StatusOK, response.Code, response.Body.String())
+	var body PersonFileSearchHTTPResponse
+	requirements.NoError(json.Unmarshal(response.Body.Bytes(), &body))
+	requirements.Len(body.Files, 1)
+	assertions.Equal("newest.pdf", body.Files[0].Filename)
+	assertions.Equal([]int64{1}, body.Files[0].PersonProvenance.ParticipantIDs)
+	assertions.Equal([]query.PersonFileRole{query.PersonFileRoleFrom}, body.Files[0].PersonProvenance.Roles)
+	assertions.Equal([]query.PersonFileDirection{query.PersonFileFromPerson}, body.Files[0].PersonProvenance.Directions)
+	assertions.NotEmpty(body.CandidateSnapshotID)
+}
+
 func TestExploreSemanticPaginationFollowsSnapshotRankNotArchiveDate(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	engine := newExploreDuckDBFixture(t)
@@ -347,7 +455,70 @@ func TestExploreSemanticPaginationFollowsSnapshotRankNotArchiveDate(t *testing.T
 	assertions.Equal(int64(2), *secondPage.Rows[0].AnchorMessageID)
 }
 
+// TestExploreSnapshotReuseRevalidatesActiveGeneration guards the cached
+// snapshot path against generation swaps: a one-off scoped rebuild (or any
+// full rebuild) can activate a new generation without changing the daemon's
+// configured scope, so the status stays ready and only the snapshot pins
+// the retired generation. Reuse must re-run the issuing path's
+// active-generation check instead of serving retired candidates.
+func TestExploreSnapshotReuseRevalidatesActiveGeneration(t *testing.T) {
+	t.Parallel()
+	vecCfg := vector.Config{
+		Enabled:    true,
+		Embeddings: vector.EmbeddingsConfig{Model: "test", Dimension: 2},
+	}
+	fingerprint := vecCfg.GenerationFingerprint()
+	newSnapshotServer := func(t *testing.T) (*Server, *fakeVectorBackend, string) {
+		t.Helper()
+		engine := newExploreDuckDBFixture(t)
+		backend := &fakeVectorBackend{
+			active:     &vector.Generation{ID: 7, Model: "test", Dimension: 2, Fingerprint: fingerprint, State: vector.GenerationActive},
+			searchHits: []vector.Hit{{MessageID: 1, Score: .9, Rank: 1}, {MessageID: 2, Score: .8, Rank: 2}},
+		}
+		hybridEngine := hybrid.NewEngine(backend, nil, realEmbedder{dim: 2}, hybrid.Config{ExpectedFingerprint: fingerprint})
+		store := &mockStore{messages: []APIMessage{{ID: 1}, {ID: 2}}, total: 2, stats: &StoreStats{}}
+		srv := NewServerWithOptions(ServerOptions{
+			Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}}, Store: store, Engine: engine,
+			HybridEngine: hybridEngine, Backend: backend, VectorCfg: vecCfg, Logger: testLogger(),
+		})
+		first := postExploreJSON(t, srv, "/api/v1/explore", `{"query":"alpha","search_mode":"semantic","limit":1}`)
+		require.Equal(t, http.StatusOK, first.Code, first.Body.String())
+		var firstPage ExploreHTTPResponse
+		require.NoError(t, json.Unmarshal(first.Body.Bytes(), &firstPage))
+		require.NotEmpty(t, firstPage.NextCursor)
+		return srv, backend, firstPage.NextCursor
+	}
+
+	t.Run("same-fingerprint generation swap expires the snapshot", func(t *testing.T) {
+		srv, backend, cursor := newSnapshotServer(t)
+		backend.active = &vector.Generation{ID: 8, Model: "test", Dimension: 2, Fingerprint: fingerprint, State: vector.GenerationActive}
+
+		second := postExploreJSON(t, srv, "/api/v1/explore", fmt.Sprintf(
+			`{"query":"alpha","search_mode":"semantic","limit":1,"cursor":%q}`, cursor))
+		assert.Equal(t, http.StatusConflict, second.Code, second.Body.String())
+		assert.Contains(t, second.Body.String(), "candidate_snapshot_expired")
+	})
+
+	t.Run("fingerprint change returns index_stale", func(t *testing.T) {
+		srv, backend, cursor := newSnapshotServer(t)
+		backend.active = &vector.Generation{ID: 8, Model: "test", Dimension: 2, Fingerprint: fingerprint + ":ssrc-3", State: vector.GenerationActive}
+
+		second := postExploreJSON(t, srv, "/api/v1/explore", fmt.Sprintf(
+			`{"query":"alpha","search_mode":"semantic","limit":1,"cursor":%q}`, cursor))
+		assert.Equal(t, http.StatusServiceUnavailable, second.Code, second.Body.String())
+		assert.Contains(t, second.Body.String(), "index_stale")
+	})
+
+	t.Run("unchanged generation keeps serving the snapshot", func(t *testing.T) {
+		srv, _, cursor := newSnapshotServer(t)
+		second := postExploreJSON(t, srv, "/api/v1/explore", fmt.Sprintf(
+			`{"query":"alpha","search_mode":"semantic","limit":1,"cursor":%q}`, cursor))
+		assert.Equal(t, http.StatusOK, second.Code, second.Body.String())
+	})
+}
+
 func TestExploreSemanticPreflightRequiresAndReusesCandidateSnapshot(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	requirements := require.New(t)
 	engine := newExploreDuckDBFixture(t)
@@ -379,6 +550,7 @@ func TestExploreSemanticPreflightRequiresAndReusesCandidateSnapshot(t *testing.T
 }
 
 func TestExploreIdentityFilterDirectionsAndHydrationAcrossSearchModes(t *testing.T) {
+	t.Parallel()
 	fixture := newExploreIdentityAPIFixture(t)
 	tests := []struct {
 		name string
@@ -461,6 +633,7 @@ func TestExploreIdentityFilterDirectionsAndHydrationAcrossSearchModes(t *testing
 }
 
 func TestExploreIdentityFilterCursorCanonicalizesEmptyDirectionAsAny(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	fixture := newExploreIdentityAPIFixture(t)
@@ -494,6 +667,7 @@ func TestExploreIdentityFilterCursorCanonicalizesEmptyDirectionAsAny(t *testing.
 }
 
 func TestExploreFilesIdentityCursorCanonicalizesEmptyDirectionAsAny(t *testing.T) {
+	t.Parallel()
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	fixture := newExploreIdentityAPIFixture(t)
@@ -536,6 +710,7 @@ func TestExploreFilesIdentityCursorCanonicalizesEmptyDirectionAsAny(t *testing.T
 }
 
 func TestExploreIdentityFilterResolvesForGroupsFilesPreflightAndMatchCounts(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	fixture := newExploreIdentityAPIFixture(t)
@@ -596,6 +771,7 @@ func TestExploreIdentityFilterResolvesForGroupsFilesPreflightAndMatchCounts(t *t
 }
 
 func TestExploreGroupsIdentityFilterPreservesTupleOrderAndNormalizesEmptyDirection(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	fixture := newExploreIdentityAPIFixture(t)
@@ -616,6 +792,7 @@ func TestExploreGroupsIdentityFilterPreservesTupleOrderAndNormalizesEmptyDirecti
 }
 
 func TestExploreHydrationUsesEmptyArraysForRowsWithoutAnchors(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	base := newExploreDuckDBFixture(t)
@@ -647,12 +824,31 @@ func (e *anchorlessExploreEngine) Explore(ctx context.Context, request query.Exp
 	return result, err
 }
 
-type recordingMessageIdentityStore struct {
-	*store.Store
+type recordingMessageIdentityTestStore interface {
+	MessageStore
+	CtxMessageStore
+	ctxMessageSearcher
+	MessageIdentityStore
+	CLIStore
+	ContextCLIStore
+	fileMetadataCatalog
+	visualRevisionSource
+	ClusterLookupStore
+	PersonProfileStore
+	ConversationPolicyRevision(ctx context.Context) (int64, error)
+}
 
+type recordingMessageIdentityStore struct {
+	recordingMessageIdentityTestStore
+
+	Store        *store.Store
 	resolveCalls int
 	matchCalls   int
 	matchIDs     [][]int64
+}
+
+func newRecordingMessageIdentityStore(st *store.Store) *recordingMessageIdentityStore {
+	return &recordingMessageIdentityStore{recordingMessageIdentityTestStore: st, Store: st}
 }
 
 func (s *recordingMessageIdentityStore) ResolveAccountIdentityContext(
@@ -680,17 +876,21 @@ type exploreIdentityAPIFixture struct {
 
 func newExploreIdentityAPIFixture(t *testing.T) exploreIdentityAPIFixture {
 	t.Helper()
+	return newExploreIdentityAPIFixtureWithStore(t, testutil.NewSQLiteTestStore(t))
+}
+
+func newExploreIdentityAPIFixtureWithStore(t *testing.T, st *store.Store) exploreIdentityAPIFixture {
+	t.Helper()
 	requirements := require.New(t)
-	st := testutil.NewSQLiteTestStore(t)
 	sourceA, err := st.GetOrCreateSource("gmail", "archive-a@example.com")
 	requirements.NoError(err)
 	sourceB, err := st.GetOrCreateSource("imap", "archive-b@example.com")
 	requirements.NoError(err)
 	requirements.Equal(int64(1), sourceA.ID)
 	requirements.Equal(int64(2), sourceB.ID)
-	conversationA, err := st.EnsureConversation(sourceA.ID, "thread-a", "Thread A")
+	conversationA, err := st.EnsureConversation(t.Context(), sourceA.ID, "thread-a", "Thread A")
 	requirements.NoError(err)
-	conversationB, err := st.EnsureConversation(sourceB.ID, "thread-b", "Thread B")
+	conversationB, err := st.EnsureConversation(t.Context(), sourceB.ID, "thread-b", "Thread B")
 	requirements.NoError(err)
 	aliceID, err := st.EnsureParticipant("alice@example.com", "Alice", "example.com")
 	requirements.NoError(err)
@@ -724,6 +924,7 @@ func newExploreIdentityAPIFixture(t *testing.T) exploreIdentityAPIFixture {
 	}
 	for i := range 10 {
 		requirements.NoError(st.UpsertAttachment(
+			t.Context(),
 			3,
 			fmt.Sprintf("fixture-padding-%d.bin", i),
 			"application/octet-stream",
@@ -732,8 +933,8 @@ func newExploreIdentityAPIFixture(t *testing.T) exploreIdentityAPIFixture {
 			1,
 		))
 	}
-	requirements.NoError(st.UpsertAttachment(1, "older.txt", "text/plain", "", "", 10))
-	requirements.NoError(st.UpsertAttachment(2, "newest.pdf", "application/pdf", "", "", 20))
+	requirements.NoError(st.UpsertAttachment(t.Context(), 1, "older.txt", "text/plain", "", "", 10))
+	requirements.NoError(st.UpsertAttachment(t.Context(), 2, "newest.pdf", "application/pdf", "", "", 20))
 	requirements.NoError(st.ReplaceMessageRecipients(1, "from", []int64{bobID}, []string{"Bob"}))
 	requirements.NoError(st.ReplaceMessageRecipients(2, "from", []int64{aliceID}, []string{"Alice"}))
 	requirements.NoError(st.ReplaceMessageRecipients(2, "to", []int64{bobID}, []string{"Bob"}))
@@ -766,7 +967,7 @@ func newExploreIdentityAPIFixture(t *testing.T) exploreIdentityAPIFixture {
 		{MessageID: 3, Score: .7, Rank: 3},
 	}
 	hybridEngine := hybrid.NewEngine(backend, nil, realEmbedder{dim: 2}, hybrid.Config{ExpectedFingerprint: "test:2"})
-	recordingStore := &recordingMessageIdentityStore{Store: st}
+	recordingStore := newRecordingMessageIdentityStore(st)
 	srv := NewServerWithOptions(ServerOptions{
 		Config: &config.Config{Server: config.ServerConfig{APIPort: 8080}},
 		Store:  recordingStore, Engine: engine, HybridEngine: hybridEngine, Backend: backend, Logger: testLogger(),
@@ -790,7 +991,7 @@ func exploreIdentityRequest(direction, queryText, searchMode string, limit int) 
 
 func postExploreJSON(t *testing.T, srv *Server, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	srv.Router().ServeHTTP(response, req)
@@ -819,9 +1020,9 @@ func (e *rawExploreEngine) GetMessageRaw(_ context.Context, id int64) ([]byte, e
 
 // exploreFixtureDefaultMessages is the standard messages table for the
 // explore DuckDB fixture: two live messages in source 1 and one in source 2.
-const exploreFixtureDefaultMessages = `(1::BIGINT, 1::BIGINT, 'm1', 101::BIGINT, 'Older', 'alpha match', TIMESTAMP '2026-07-18 10:00:00', 100::BIGINT, true, 1::INTEGER, NULL::TIMESTAMP, NULL::BIGINT, 'email', false, 2026, 7),
-	(2::BIGINT, 1::BIGINT, 'm2', 102::BIGINT, 'Newest', 'alpha beta', TIMESTAMP '2026-07-18 11:00:00', 200::BIGINT, true, 1::INTEGER, NULL::TIMESTAMP, NULL::BIGINT, 'email', false, 2026, 7),
-	(3::BIGINT, 2::BIGINT, 'm3', 103::BIGINT, 'Other source', 'beta', TIMESTAMP '2026-07-18 09:00:00', 300::BIGINT, false, 0::INTEGER, NULL::TIMESTAMP, NULL::BIGINT, 'email', false, 2026, 7)`
+const exploreFixtureDefaultMessages = `(1::BIGINT, 1::BIGINT, 'm1', 101::BIGINT, 'Older', 'alpha match', TIMESTAMP '2026-07-18 10:00:00', 100::BIGINT, true, 1::INTEGER, NULL::TIMESTAMP, NULL::BIGINT, NULL::BIGINT, 'email', NULL::VARCHAR, false, 2026, 7),
+	(2::BIGINT, 1::BIGINT, 'm2', 102::BIGINT, 'Newest', 'alpha beta', TIMESTAMP '2026-07-18 11:00:00', 200::BIGINT, true, 1::INTEGER, NULL::TIMESTAMP, NULL::BIGINT, NULL::BIGINT, 'email', NULL::VARCHAR, false, 2026, 7),
+	(3::BIGINT, 2::BIGINT, 'm3', 103::BIGINT, 'Other source', 'beta', TIMESTAMP '2026-07-18 09:00:00', 300::BIGINT, false, 0::INTEGER, NULL::TIMESTAMP, NULL::BIGINT, NULL::BIGINT, 'email', NULL::VARCHAR, false, 2026, 7)`
 
 const exploreFixtureDefaultRecipients = `(1::BIGINT, 1::BIGINT, 'from', 'Alice'), (2::BIGINT, 1::BIGINT, 'from', 'Alice'), (3::BIGINT, 1::BIGINT, 'from', 'Alice'), (3::BIGINT, 2::BIGINT, 'to', 'Bob')`
 
@@ -852,13 +1053,27 @@ func newExploreDuckDBFixtureWithRecipients(t *testing.T, recipientValues string)
 }
 
 func newExploreDuckDBFixtureWithMessagesAndRecipients(
-	t *testing.T, messageValues, recipientValues string, lastMessageID int64,
+	tb testing.TB, messageValues, recipientValues string, lastMessageID int64,
 ) (*query.DuckDBEngine, string) {
-	t.Helper()
-	analyticsDir := t.TempDir()
+	tb.Helper()
+	return newExploreDuckDBFixtureWithClusters(tb, messageValues, recipientValues, "", lastMessageID, identityCacheFixtureOptions{})
+}
+
+// newExploreDuckDBFixtureWithClusters also commits participant_clusters rows
+// (participant_id, canonical_id); empty clusterValues commits no clusters.
+func newExploreDuckDBFixtureWithClusters(
+	tb testing.TB, messageValues, recipientValues, clusterValues string, lastMessageID int64,
+	options identityCacheFixtureOptions,
+) (*query.DuckDBEngine, string) {
+	tb.Helper()
+	clusters, noClusters := clusterValues, clusterValues == ""
+	if noClusters {
+		clusters = `(0::BIGINT, 0::BIGINT)`
+	}
+	analyticsDir := tb.TempDir()
 	db, err := sql.Open("duckdb", "")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	require.NoError(tb, err)
+	tb.Cleanup(func() { require.NoError(tb, db.Close()) })
 
 	tables := []struct {
 		dir, file, columns, values string
@@ -866,7 +1081,7 @@ func newExploreDuckDBFixtureWithMessagesAndRecipients(
 	}{
 		{
 			dir: "messages/year=2026", file: "messages.parquet",
-			columns: "id, source_id, source_message_id, conversation_id, subject, snippet, sent_at, size_estimate, has_attachments, attachment_count, deleted_from_source_at, sender_id, message_type, is_from_me, year, month",
+			columns: "id, source_id, source_message_id, conversation_id, subject, snippet, sent_at, size_estimate, has_attachments, attachment_count, deleted_from_source_at, sender_id, owner_participant_id, message_type, list_id, is_from_me, year, month",
 			values:  messageValues,
 		},
 		{dir: "sources", file: "sources.parquet", columns: "id, account_email, source_type", values: `(1::BIGINT, 'archive-a@example.com', 'gmail'), (2::BIGINT, 'archive-b@example.com', 'imap')`},
@@ -879,32 +1094,72 @@ func newExploreDuckDBFixtureWithMessagesAndRecipients(
 		{dir: "conversations", file: "conversations.parquet", columns: "id, source_conversation_id, title, conversation_type", values: `(101::BIGINT, 'c1', '', 'email'), (102::BIGINT, 'c2', '', 'email'), (103::BIGINT, 'c3', '', 'email')`},
 		{dir: "conversation_participants", file: "conversation_participants.parquet", columns: "conversation_id, participant_id", values: `(0::BIGINT, 0::BIGINT)`, empty: true},
 		{dir: "owner_participants", file: "owner_participants.parquet", columns: "source_id, participant_id", values: `(0::BIGINT, 0::BIGINT)`, empty: true},
-		{dir: "participant_clusters", file: "participant_clusters.parquet", columns: "participant_id, canonical_id", values: `(0::BIGINT, 0::BIGINT)`, empty: true},
+		{dir: "participant_clusters", file: "participant_clusters.parquet", columns: "participant_id, canonical_id", values: clusters, empty: noClusters},
 	}
 	for _, table := range tables {
 		dir := filepath.Join(analyticsDir, table.dir)
-		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(tb, os.MkdirAll(dir, 0o755))
 		where := ""
 		if table.empty {
 			where = " WHERE false"
 		}
 		path := filepath.ToSlash(filepath.Join(dir, table.file))
-		_, err := db.Exec(fmt.Sprintf("COPY (SELECT * FROM (VALUES %s) AS t(%s)%s) TO '%s' (FORMAT PARQUET)", table.values, table.columns, where, path))
-		require.NoError(t, err, "write %s", table.dir)
+		projection := identityFixtureProjection(table.dir)
+		if strings.HasPrefix(table.dir, "messages/") {
+			projection += ", false AS archive_only"
+		}
+		_, err := db.ExecContext(tb.Context(), fmt.Sprintf("COPY (SELECT %s FROM (VALUES %s) AS t(%s)%s) TO '%s' (FORMAT PARQUET)", projection, table.values, table.columns, where, path))
+		require.NoError(tb, err, "write %s", table.dir)
 	}
-	ensureIdentityCacheFixtureDatasets(t, db, analyticsDir)
+	ensureIdentityCacheFixtureDatasets(tb, db, analyticsDir, options)
 	fingerprint, err := query.CacheDatasetFingerprint(analyticsDir)
-	require.NoError(t, err)
+	require.NoError(tb, err)
 	state, err := json.Marshal(query.CacheSyncState{
 		LastMessageID: lastMessageID, LastSyncAt: time.Date(2026, 7, 18, 12, 0, 0, 0, time.UTC),
 		SchemaVersion: query.CacheSchemaVersion, PublishedAt: time.Date(2026, 7, 18, 12, 1, 0, 0, time.UTC),
 		DatasetFingerprint: fingerprint,
 	})
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(query.CacheStatePath(analyticsDir), state, 0o600))
+	require.NoError(tb, err)
+	require.NoError(tb, os.WriteFile(query.CacheStatePath(analyticsDir), state, 0o600))
 
-	engine, err := query.NewDuckDBEngine(analyticsDir, "", nil)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, engine.Close()) })
+	engine, err := query.NewDuckDBEngine(tb.Context(), analyticsDir, "", nil)
+	require.NoError(tb, err)
+	tb.Cleanup(func() { require.NoError(tb, engine.Close()) })
 	return engine, analyticsDir
+}
+
+func TestExploreGroupsSupportsDailyActivity(t *testing.T) {
+	t.Parallel()
+	engine := &peopleAPIEngine{MockEngine: &querytest.MockEngine{}}
+	srv := newTestServerWithEngine(t, engine)
+	response := postExploreJSON(t, srv, "/api/v1/explore/groups", `{"grouping":["day"],"timezone":"Pacific/Pago_Pago","sent_only":true,"limit":366}`)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	assert.Equal(t, "Pacific/Pago_Pago", engine.groupRequest.Timezone)
+	assert.True(t, engine.groupRequest.Explore.SentOnly)
+}
+
+func TestExploreGroupOverviewSerialization(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	now := time.Date(2024, 5, 1, 12, 0, 0, 0, time.UTC)
+	engine := &peopleAPIEngine{MockEngine: &querytest.MockEngine{}, groupResult: &query.ExploreGroupResponse{
+		Rows: []query.ExploreGroupRow{{Key: "2024-05", TotalItems: 4, LatestAt: now}},
+		Overview: &query.ExploreGroupOverview{
+			FirstAt: now, Activity: []query.ExploreGroupActivity{{Bucket: "2024-05-01", Count: 2}},
+			CoParticipants: []query.ExploreGroupCoParticipant{},
+		},
+	}}
+	srv := newTestServerWithEngine(t, engine)
+	keyed := postExploreJSON(t, srv, "/api/v1/explore/groups", `{"grouping":["month"],"group_key":"2024-05"}`)
+	require.Equal(http.StatusOK, keyed.Code, keyed.Body.String())
+	var detail struct {
+		Rows     []map[string]any `json:"rows"`
+		Overview map[string]any   `json:"overview"`
+	}
+	require.NoError(json.Unmarshal(keyed.Body.Bytes(), &detail))
+	require.NotNil(detail.Overview)
+	assert.Equal("2024-05-01T12:00:00Z", detail.Overview["first_at"])
+	assert.Equal([]any{map[string]any{"bucket": "2024-05-01", "count": float64(2)}}, detail.Overview["activity"])
+	require.Len(detail.Rows, 1)
+	assert.InDelta(4, detail.Rows[0]["total_items"], 0)
 }

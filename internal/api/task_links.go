@@ -4,7 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -64,7 +65,8 @@ type TaskLinkLookupResponse struct {
 }
 
 type TaskSearchResponse struct {
-	Tasks []tasklinks.TaskSummary `json:"tasks"`
+	Truncated bool                    `json:"truncated" doc:"More tasks matched than were returned"`
+	Tasks     []tasklinks.TaskSummary `json:"tasks"`
 }
 
 func (s *Server) registerTaskLinkRoutes(api huma.API) {
@@ -108,7 +110,7 @@ func (s *Server) taskMessage(r *http.Request) (tasklinks.MessageIdentity, *apiHT
 }
 
 func (s *Server) handleCreateOrLinkMessageTask(w http.ResponseWriter, r *http.Request) {
-	browserRequestID := strings.TrimSpace(r.Header.Get("X-Request-Id"))
+	browserRequestID := strings.TrimSpace(r.Header.Get("X-Request-ID"))
 	if browserRequestID == "" {
 		writeError(w, http.StatusBadRequest, "request_id_required", "X-Request-Id is required")
 		return
@@ -124,18 +126,17 @@ func (s *Server) handleCreateOrLinkMessageTask(w http.ResponseWriter, r *http.Re
 	}
 	var request TaskLinkMutationRequest
 	r.Body = http.MaxBytesReader(w, r.Body, MaxTaskLinkRequestBytes)
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
+	decoder := jsontext.NewDecoder(r.Body, json.RejectUnknownMembers(true))
+
+	if err := json.UnmarshalDecode(decoder, &request); err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "Task request is too large")
 			return
 		}
 		writeError(w, http.StatusBadRequest, "invalid_request", "Invalid task request")
 		return
 	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+	if err := json.UnmarshalDecode(decoder, &struct{}{}); !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "Task request must contain exactly one JSON value")
 		return
 	}
@@ -169,7 +170,7 @@ func (s *Server) handleListMessageTasks(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if s.taskLinkOperations == nil {
-		writeJSON(w, http.StatusOK, taskLinkLookupResponse(identity, tasklinks.LookupResult{IndexStatus: tasklinks.IndexStatus{State: tasklinks.StateUnavailable, Complete: false, Reason: tasklinks.ReasonUnavailable}, Tasks: []tasklinks.TaskSummary{}}))
+		writeJSON(w, http.StatusOK, taskLinkLookupResponse(identity, tasklinks.LookupResult{State: tasklinks.StateUnavailable, Complete: false, Reason: tasklinks.ReasonUnavailable, Tasks: []tasklinks.TaskSummary{}}))
 		return
 	}
 	writeJSON(w, http.StatusOK, taskLinkLookupResponse(identity, s.taskLinkOperations.Lookup(r.Context(), identity)))
@@ -190,11 +191,11 @@ func (s *Server) handleSearchIntegrationTasks(w http.ResponseWriter, r *http.Req
 		return
 	}
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
-	if query == "" || len(query) > maxTaskSearchQueryLength {
-		writeError(w, http.StatusBadRequest, "invalid_query", "Task search query is required and must be at most 256 bytes")
+	if len(query) > maxTaskSearchQueryLength {
+		writeError(w, http.StatusBadRequest, "invalid_query", "Task search query must be at most 256 bytes")
 		return
 	}
-	tasks, err := s.taskLinkOperations.Search(r.Context(), query)
+	tasks, truncated, err := s.taskLinkOperations.Search(r.Context(), query)
 	if err != nil {
 		writeTaskLinkError(w, err)
 		return
@@ -202,7 +203,7 @@ func (s *Server) handleSearchIntegrationTasks(w http.ResponseWriter, r *http.Req
 	if tasks == nil {
 		tasks = []tasklinks.TaskSummary{}
 	}
-	writeJSON(w, http.StatusOK, TaskSearchResponse{Tasks: tasks})
+	writeJSON(w, http.StatusOK, TaskSearchResponse{Tasks: tasks, Truncated: truncated})
 }
 
 func (s *Server) handleUnlinkMessageTask(w http.ResponseWriter, r *http.Request) {
@@ -255,21 +256,12 @@ func writeTaskLinkError(w http.ResponseWriter, err error) {
 	}
 }
 
-type archiveUIDReader interface {
-	ArchiveUID() (string, error)
-	ArchiveRevision() (string, error)
-}
-
-func (s *Server) resolveTaskMessageIdentity(_ context.Context, message *APIMessage) (tasklinks.MessageIdentity, error) {
-	archive, ok := s.store.(archiveUIDReader)
+func (s *Server) resolveTaskMessageIdentity(ctx context.Context, message *APIMessage) (tasklinks.MessageIdentity, error) {
+	archive, ok := s.store.(ArchiveIdentifier)
 	if !ok {
 		return tasklinks.MessageIdentity{}, errors.New("archive identity unavailable")
 	}
-	uid, err := archive.ArchiveUID()
-	if err != nil {
-		return tasklinks.MessageIdentity{}, err
-	}
-	revision, err := archive.ArchiveRevision()
+	uid, err := archive.ArchiveUIDContext(ctx)
 	if err != nil {
 		return tasklinks.MessageIdentity{}, err
 	}
@@ -291,9 +283,7 @@ func (s *Server) resolveTaskMessageIdentity(_ context.Context, message *APIMessa
 	if sourceType == "" {
 		return tasklinks.MessageIdentity{}, fmt.Errorf("source %d not found", message.SourceID)
 	}
-	return tasklinks.MessageIdentity{ArchiveUID: uid, ArchiveRevision: revision, MessageID: message.ID, ConversationID: message.ConversationID,
+	return tasklinks.MessageIdentity{ArchiveUID: uid, ArchiveRevision: store.ArchiveRevisionV1, MessageID: message.ID, ConversationID: message.ConversationID,
 		Subject: message.Subject, From: message.From, SentAt: message.SentAt, SourceType: sourceType,
 		SourceIdentifier: identifier, SourceMessageID: message.SourceMessageID}, nil
 }
-
-var _ archiveUIDReader = (*store.Store)(nil)

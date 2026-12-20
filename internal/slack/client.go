@@ -2,18 +2,21 @@ package slack
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"go.kenn.io/msgvault/internal/httpretry"
 	"golang.org/x/time/rate"
+
+	"go.kenn.io/msgvault/internal/httpretry"
+	"go.kenn.io/msgvault/internal/textutil"
 )
 
 const (
@@ -40,6 +43,7 @@ var methodTiers = map[string]int{
 	"auth.test":             4,
 	"users.list":            2,
 	"users.conversations":   3,
+	"conversations.list":    2,
 	"conversations.history": 3,
 	"conversations.replies": 3,
 	"conversations.members": 4,
@@ -48,6 +52,13 @@ var methodTiers = map[string]int{
 
 // ErrNotFound reports a channel/thread/user that no longer exists.
 var ErrNotFound = errors.New("not found")
+
+// ErrChannelNotFound is the ErrNotFound for a conversation that is gone or
+// unreadable, as distinct from one missing thread or message inside it.
+var ErrChannelNotFound = fmt.Errorf("channel %w", ErrNotFound)
+
+// ErrNotInChannel reports that the token cannot access a channel it has not joined.
+var ErrNotInChannel = errors.New("not in channel")
 
 // ErrAssetTooLarge reports a file exceeding the caller's size cap; the cap is
 // enforced while reading so oversized bodies are never fully buffered.
@@ -92,7 +103,10 @@ var authAPIErrors = map[string]bool{
 type Client struct {
 	baseURL string
 	token   string
+	cookie  string // optional d cookie, paired with an xoxc browser token
 	http    *http.Client
+	// scopes is refreshed from Slack's X-OAuth-Scopes response header.
+	scopes []string
 	// limiters holds one token bucket per rate tier (see methodTiers).
 	limiters map[int]*rate.Limiter
 	// mediaTransport overrides the file-download transport (tests only; the
@@ -112,7 +126,14 @@ func NewClient(baseURL, token string) *Client {
 	return &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		token:   token,
-		http:    &http.Client{Timeout: 60 * time.Second},
+		http: &http.Client{
+			Timeout: 60 * time.Second,
+			// API methods have no legitimate redirects. Refuse them before
+			// bearer credentials or browser cookies can leave the API host.
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		limiters: map[int]*rate.Limiter{
 			2: perMinute(18),
 			3: perMinute(45),
@@ -120,6 +141,11 @@ func NewClient(baseURL, token string) *Client {
 		},
 	}
 }
+
+// Scopes returns the granted scopes from the most recent successful response.
+// Call AuthTest first. An absent header yields no scopes, so a caller with a
+// scope policy can reject unverifiable credentials.
+func (c *Client) Scopes() []string { return slices.Clone(c.scopes) }
 
 // disableRateLimits removes the per-tier pacing (tests only).
 func (c *Client) disableRateLimits() {
@@ -140,6 +166,9 @@ func (c *Client) call(ctx context.Context, method string, params url.Values, out
 	if !ok {
 		return fmt.Errorf("slack client: method %q is not allowlisted", method)
 	}
+	if err := (Credentials{Token: c.token, Cookie: c.cookie}).Validate(); err != nil {
+		return err
+	}
 	reqURL := c.baseURL + "/" + method
 	body := params.Encode()
 	for attempt := range maxRetries {
@@ -154,7 +183,7 @@ func (c *Client) call(ctx context.Context, method string, params url.Values, out
 		if err != nil {
 			return err
 		}
-		req.Header.Set("Authorization", "Bearer "+c.token)
+		c.authenticate(req)
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		resp, err := c.http.Do(req) // #nosec G704 -- see reqURL above
 		if err != nil {
@@ -191,6 +220,9 @@ func (c *Client) call(ctx context.Context, method string, params url.Values, out
 		if !envelope.OK {
 			return apiError(method, &envelope)
 		}
+		c.scopes = strings.FieldsFunc(resp.Header.Get("X-Oauth-Scopes"), func(r rune) bool {
+			return r == ',' || r == ' '
+		})
 		if out != nil {
 			if err := json.Unmarshal(data, out); err != nil {
 				return fmt.Errorf("slack %s: decode response: %w", method, err)
@@ -204,6 +236,10 @@ func (c *Client) call(ctx context.Context, method string, params url.Values, out
 // apiError maps a Slack method-level error string to a typed error.
 func apiError(method string, envelope *apiResponse) error {
 	switch {
+	case envelope.Error == "not_in_channel":
+		return fmt.Errorf("slack %s: %s: %w", method, envelope.Error, ErrNotInChannel)
+	case envelope.Error == "channel_not_found":
+		return fmt.Errorf("slack %s: %s: %w", method, envelope.Error, ErrChannelNotFound)
 	case notFoundAPIErrors[envelope.Error]:
 		return fmt.Errorf("slack %s: %s: %w", method, envelope.Error, ErrNotFound)
 	case envelope.Error == "invalid_cursor":
@@ -224,7 +260,7 @@ func truncate(b []byte, n int) string {
 	if len(b) <= n {
 		return string(b)
 	}
-	return string(b[:n]) + "…"
+	return textutil.PrefixBytes(string(b), n) + "…"
 }
 
 // AuthTest validates the token and identifies its workspace and user.
@@ -239,13 +275,30 @@ func (c *Client) AuthTest(ctx context.Context) (*AuthTestResult, error) {
 	return &out.AuthTestResult, nil
 }
 
-// AllConversations pages through the user's conversation memberships of all
-// four types, invoking fn per conversation.
+// AllConversations enumerates the conversation types the token can read.
+// A public-channel-only token lists all public channels, including unjoined
+// ones; broader tokens retain the user's membership-based archive scope.
 func (c *Client) AllConversations(ctx context.Context, fn func(Conversation) error) error {
+	var types []string
+	for _, scope := range []struct{ read, kind string }{
+		{"channels:read", "public_channel"}, {"groups:read", "private_channel"},
+		{"mpim:read", "mpim"}, {"im:read", "im"},
+	} {
+		if c.canRead(scope.read) {
+			types = append(types, scope.kind)
+		}
+	}
+	if len(types) == 0 {
+		return fmt.Errorf("slack token has no conversation read scopes: %w", ErrAuth)
+	}
+	method := "users.conversations"
+	if len(types) == 1 && types[0] == "public_channel" {
+		method = "conversations.list"
+	}
 	cursor := ""
 	for {
 		params := url.Values{
-			"types":            {"public_channel,private_channel,mpim,im"},
+			"types":            {strings.Join(types, ",")},
 			"limit":            {strconv.Itoa(listPageLimit)},
 			"exclude_archived": {"false"},
 		}
@@ -257,7 +310,7 @@ func (c *Client) AllConversations(ctx context.Context, fn func(Conversation) err
 
 			Channels []Conversation `json:"channels"`
 		}
-		if err := c.call(ctx, "users.conversations", params, &out); err != nil {
+		if err := c.call(ctx, method, params, &out); err != nil {
 			return err
 		}
 		for i := range out.Channels {
@@ -487,20 +540,6 @@ func (c *Client) SearchMessagesPage(ctx context.Context, query string, page int)
 		})
 	}
 	return sp, nil
-}
-
-// ValidateSearchScope verifies the token can call search.messages (user
-// scope search:read), which the reply sweep depends on. Run at add-slack
-// time so an under-scoped token fails setup with instructions instead of
-// failing every future sync's sweep.
-func (c *Client) ValidateSearchScope(ctx context.Context) error {
-	if _, err := c.SearchMessagesPage(ctx, "msgvault scope check", 1); err != nil {
-		if errors.Is(err, ErrAuth) {
-			return fmt.Errorf("token cannot use search.messages, which reply archiving requires — add the search:read user scope, reinstall the app, and retry with the new token: %w", err)
-		}
-		return fmt.Errorf("verify search.messages access: %w", err)
-	}
-	return nil
 }
 
 // permalinkThreadTS extracts the thread_ts query parameter from a message

@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
@@ -25,6 +24,7 @@ import (
 	"go.kenn.io/msgvault/internal/backupapp"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/testutil"
 )
 
 func TestBackupRestorePackedTargetSelection(t *testing.T) {
@@ -44,6 +44,8 @@ func TestBackupRestorePackedTargetSelection(t *testing.T) {
 }
 
 func TestBackupRestoreTargetCoordinatorMatchesConfiguredDatabasePath(t *testing.T) {
+	cfg := testConfigValue()
+
 	require := require.New(t)
 	assert := assert.New(t)
 	lockDir := t.TempDir()
@@ -55,7 +57,9 @@ func TestBackupRestoreTargetCoordinatorMatchesConfiguredDatabasePath(t *testing.
 		DataDir:     lockDir,
 		DatabaseURL: "file:" + filepath.Join(target, "msgvault.db"),
 	}}
-	coordinator, coordinated, err := backupRestoreTargetCoordinator(target, true)
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
+	coordinator, coordinated, err := backupRestoreTargetCoordinator(target, true, cfg)
 	require.NoError(err, "select restore coordination by configured database path")
 	require.True(coordinated, "restoring the configured database requires ownership coordination")
 	require.NotNil(coordinator, "configured database target receives a coordinator")
@@ -63,7 +67,7 @@ func TestBackupRestoreTargetCoordinatorMatchesConfiguredDatabasePath(t *testing.
 	root, err := os.OpenRoot(target)
 	require.NoError(err, "pin restore target")
 	t.Cleanup(func() { require.NoError(root.Close(), "close restore target root") })
-	lease, err := coordinator.AcquireRestoreTarget(context.Background(), root)
+	lease, err := coordinator.AcquireRestoreTarget(testCtx, root)
 	require.NoError(err, "acquire configured database restore coordination")
 	t.Cleanup(func() { require.NoError(lease.Release(), "release restore coordination") })
 
@@ -80,7 +84,29 @@ func TestBackupRestoreTargetCoordinatorMatchesConfiguredDatabasePath(t *testing.
 		"separate database target must not receive the write lock artifact")
 }
 
+func TestBackupRestoreTargetCoordinatorRejectsPrimaryDatabaseAsVectorBackend(t *testing.T) {
+	cfg := testConfigValue()
+
+	require := require.New(t)
+	target := t.TempDir()
+
+	savedCfg := cfg
+	t.Cleanup(func() { cfg = savedCfg })
+	cfg = &config.Config{Data: config.DataConfig{DataDir: target}}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
+	_ = testCtx
+	cfg.Vector.DBPath = filepath.Join(target, "msgvault.db")
+
+	coordinator, coordinated, err := backupRestoreTargetCoordinator(target, true, cfg)
+	require.ErrorContains(err, "vector database path resolves to the restored archive database")
+	require.Nil(coordinator)
+	require.False(coordinated)
+}
+
 func TestBackupRestoreTargetCoordinatorDefersMissingCaseVariantMatch(t *testing.T) {
+	cfg := testConfigValue()
+
 	require := require.New(t)
 	parent := t.TempDir()
 	probe := filepath.Join(parent, "CaseProbe")
@@ -99,8 +125,10 @@ func TestBackupRestoreTargetCoordinatorDefersMissingCaseVariantMatch(t *testing.
 	savedCfg := cfg
 	t.Cleanup(func() { cfg = savedCfg })
 	cfg = &config.Config{Data: config.DataConfig{DataDir: configuredDataDir}}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 
-	coordinator, coordinated, err := backupRestoreTargetCoordinator(target, false)
+	coordinator, coordinated, err := backupRestoreTargetCoordinator(target, false, cfg)
 	require.NoError(err, "select conditional restore coordination")
 	require.True(coordinated,
 		"missing case variants require comparison after Kit pins the target")
@@ -111,7 +139,7 @@ func TestBackupRestoreTargetCoordinatorDefersMissingCaseVariantMatch(t *testing.
 	root, err := os.OpenRoot(target)
 	require.NoError(err, "pin folded restore target")
 	t.Cleanup(func() { require.NoError(root.Close(), "close folded restore target root") })
-	lease, err := coordinator.AcquireRestoreTarget(context.Background(), root)
+	lease, err := coordinator.AcquireRestoreTarget(testCtx, root)
 	require.NoError(err, "acquire folded restore target coordination")
 	t.Cleanup(func() { require.NoError(lease.Release(), "release folded restore coordination") })
 
@@ -125,18 +153,17 @@ func TestBackupRestoreTargetCoordinatorDefersMissingCaseVariantMatch(t *testing.
 }
 
 func TestRunBackupRestorePackedDefaultAndExplicitLooseCleanup(t *testing.T) {
+	cfg := testConfigValue()
+
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	dataDir := t.TempDir()
 	dbPath := filepath.Join(dataDir, "msgvault.db")
-	st, err := store.OpenForTest(dbPath)
-	require.NoError(err)
-	t.Cleanup(func() { _ = st.Close() })
-	require.NoError(st.InitSchema())
+	st := testutil.NewSQLiteTestStoreAt(t, dbPath)
 	source, err := st.GetOrCreateSource("gmail", "restore-cli@example.com")
 	require.NoError(err)
-	conversationID, err := st.EnsureConversation(source.ID, "restore-cli-thread", "Restore CLI")
+	conversationID, err := st.EnsureConversation(t.Context(), source.ID, "restore-cli-thread", "Restore CLI")
 	require.NoError(err)
 	messageID, err := st.UpsertMessage(&store.Message{
 		ConversationID: conversationID, SourceID: source.ID,
@@ -150,7 +177,7 @@ func TestRunBackupRestorePackedDefaultAndExplicitLooseCleanup(t *testing.T) {
 	loosePath := filepath.Join(attachmentsDir, hash[:2], hash)
 	require.NoError(os.MkdirAll(filepath.Dir(loosePath), 0o700))
 	require.NoError(os.WriteFile(loosePath, content, 0o600))
-	require.NoError(st.UpsertAttachment(messageID, "restore-cli.bin", "application/octet-stream",
+	require.NoError(st.UpsertAttachment(t.Context(), messageID, "restore-cli.bin", "application/octet-stream",
 		hash[:2]+"/"+hash, hash, len(content)))
 	layout, err := packstore.NewLayout(attachmentsDir, packstore.LayoutOptions{
 		Staging: packstore.StagingSameDirectory,
@@ -191,6 +218,8 @@ func TestRunBackupRestorePackedDefaultAndExplicitLooseCleanup(t *testing.T) {
 		backupRestoreIntegrityCheck = savedIntegrityCheck
 	})
 	cfg = &config.Config{Data: config.DataConfig{DataDir: filepath.Join(t.TempDir(), "live")}}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 	backupRestoreRepo = repoPath
 	backupRestoreOverwrite = false
 	backupRestoreForceUnlock = false
@@ -201,7 +230,7 @@ func TestRunBackupRestorePackedDefaultAndExplicitLooseCleanup(t *testing.T) {
 	backupRestoreIntegrityCheck = false
 	var packedOutput bytes.Buffer
 	packedCmd := &cobra.Command{Use: "restore"}
-	packedCmd.SetContext(ctx)
+	packedCmd.SetContext(testCtx)
 	packedCmd.SetOut(&packedOutput)
 	require.NoError(runBackupRestore(packedCmd, nil))
 	assert.Contains(packedOutput.String(), "1 packed in 1 pack(s), 0 loose")
@@ -210,27 +239,32 @@ func TestRunBackupRestorePackedDefaultAndExplicitLooseCleanup(t *testing.T) {
 	assertRestoredCLIBlob(t, backupRestoreTarget, hash, content, true)
 
 	backupRestoreTarget = filepath.Join(t.TempDir(), "loose-target")
+	require.NoError(os.MkdirAll(backupRestoreTarget, 0o700))
+	staleVectorPath := filepath.Join(backupRestoreTarget, "vectors.db")
+	require.NoError(os.WriteFile(staleVectorPath, []byte("stale derived vectors"), 0o600))
+	backupRestoreOverwrite = true
 	backupRestoreLooseAttachments = true
 	backupRestoreIntegrityCheck = true
 	var looseOutput bytes.Buffer
 	looseCmd := &cobra.Command{Use: "restore"}
-	looseCmd.SetContext(ctx)
+	looseCmd.SetContext(testCtx)
 	looseCmd.SetOut(&looseOutput)
 	require.NoError(runBackupRestore(looseCmd, nil))
 	assert.Contains(looseOutput.String(), "Pack metadata cleared")
 	assert.Contains(looseOutput.String(), "SQLite integrity_check ok")
 	assertRestoredCLIBlob(t, backupRestoreTarget, hash, content, false)
+	assert.NoFileExists(staleVectorPath, "overwrite restore removes the excluded derived vector backend")
 }
 
 func TestRunBackupRestoreIntoNonexistentConfiguredDataDir(t *testing.T) {
+	cfg := testConfigValue()
+
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	sourceDir := t.TempDir()
 	dbPath := filepath.Join(sourceDir, "msgvault.db")
-	st, err := store.OpenForTest(dbPath)
-	require.NoError(err, "open source store")
-	require.NoError(st.InitSchema(), "initialize source schema")
+	st := testutil.NewSQLiteTestStoreAt(t, dbPath)
 	require.NoError(st.Close(), "close source store")
 	attachmentsDir := filepath.Join(sourceDir, "attachments")
 	require.NoError(os.MkdirAll(attachmentsDir, 0o700), "create source attachments")
@@ -263,6 +297,8 @@ func TestRunBackupRestoreIntoNonexistentConfiguredDataDir(t *testing.T) {
 	})
 	target := filepath.Join(t.TempDir(), "fresh-archive")
 	cfg = &config.Config{Data: config.DataConfig{DataDir: target}}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 	backupRestoreRepo = repoPath
 	backupRestoreTarget = target
 	backupRestoreOverwrite = false
@@ -273,7 +309,7 @@ func TestRunBackupRestoreIntoNonexistentConfiguredDataDir(t *testing.T) {
 	assert.NoDirExists(target, "restore target starts absent")
 
 	cmd := &cobra.Command{Use: "restore"}
-	cmd.SetContext(ctx)
+	cmd.SetContext(testCtx)
 	cmd.SetOut(io.Discard)
 	require.NoError(runBackupRestore(cmd, nil), "restore into fresh configured archive home")
 	assert.FileExists(filepath.Join(target, "msgvault.db"), "restored database")
@@ -284,14 +320,14 @@ func TestRunBackupRestoreIntoNonexistentConfiguredDataDir(t *testing.T) {
 }
 
 func TestRunBackupRestoreRejectsDaemonClaimAfterPreflight(t *testing.T) {
+	cfg := testConfigValue()
+
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	sourceDir := t.TempDir()
 	dbPath := filepath.Join(sourceDir, "msgvault.db")
-	st, err := store.OpenForTest(dbPath)
-	require.NoError(err, "open source store")
-	require.NoError(st.InitSchema(), "initialize source schema")
+	st := testutil.NewSQLiteTestStoreAt(t, dbPath)
 	require.NoError(st.Close(), "close source store")
 	attachmentsDir := filepath.Join(sourceDir, "attachments")
 	require.NoError(os.MkdirAll(attachmentsDir, 0o700), "create source attachments")
@@ -329,6 +365,8 @@ func TestRunBackupRestoreRejectsDaemonClaimAfterPreflight(t *testing.T) {
 	require.NoError(os.WriteFile(filepath.Join(target, "msgvault.db"), liveDatabase, 0o600),
 		"seed live target database")
 	cfg = &config.Config{Data: config.DataConfig{DataDir: target}}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 	backupRestoreRepo = repoPath
 	backupRestoreTarget = target
 	backupRestoreOverwrite = true
@@ -348,7 +386,7 @@ func TestRunBackupRestoreRejectsDaemonClaimAfterPreflight(t *testing.T) {
 	})
 
 	cmd := &cobra.Command{Use: "restore"}
-	cmd.SetContext(ctx)
+	cmd.SetContext(testCtx)
 	cmd.SetOut(io.Discard)
 	err = runBackupRestore(cmd, nil)
 	require.ErrorContains(err, "daemon is already running",
@@ -359,13 +397,14 @@ func TestRunBackupRestoreRejectsDaemonClaimAfterPreflight(t *testing.T) {
 }
 
 func TestDaemonRestoreTargetCoordinatorHoldsDaemonAndWriteLeasesThroughoutRestore(t *testing.T) {
+	cfg := testConfigValue()
+
 	require := require.New(t)
-	ctx := context.Background()
+	assert := assert.New(t)
+	ctx := t.Context()
 	sourceDir := t.TempDir()
 	dbPath := filepath.Join(sourceDir, "msgvault.db")
-	st, err := store.OpenForTest(dbPath)
-	require.NoError(err, "open source store")
-	require.NoError(st.InitSchema(), "initialize source schema")
+	st := testutil.NewSQLiteTestStoreAt(t, dbPath)
 	require.NoError(st.Close(), "close source store")
 	attachmentsDir := filepath.Join(sourceDir, "attachments")
 	require.NoError(os.MkdirAll(attachmentsDir, 0o700), "create source attachments")
@@ -378,7 +417,26 @@ func TestDaemonRestoreTargetCoordinatorHoldsDaemonAndWriteLeasesThroughoutRestor
 	require.NoError(err, "create source snapshot")
 
 	target := t.TempDir()
-	coordinator := newDaemonRestoreTargetCoordinator(target, true)
+	customVectorPath := filepath.Join(t.TempDir(), "custom-vectors.db")
+	for _, path := range []string{
+		customVectorPath,
+		customVectorPath + "-wal",
+		customVectorPath + "-shm",
+		customVectorPath + "-journal",
+	} {
+		require.NoError(os.WriteFile(path, []byte("stale vector backend"), 0o600),
+			"seed excluded custom vector backend")
+	}
+	savedCfg := cfg
+	t.Cleanup(func() { cfg = savedCfg })
+	cfg = &config.Config{Data: config.DataConfig{DataDir: target}}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
+	cfg.Vector.DBPath = customVectorPath
+	coordinator, coordinated, err := backupRestoreTargetCoordinator(target, true, cfg)
+	require.NoError(err, "select configured restore coordination")
+	require.True(coordinated, "configured archive restore requires ownership coordination")
+	require.NotNil(coordinator, "configured archive restore receives a coordinator")
 	checkedDuringRestore := false
 	_, err = backup.Restore(ctx, repo, backupapp.New("test"), backup.RestoreOptions{
 		TargetDir:         target,
@@ -407,6 +465,11 @@ func TestDaemonRestoreTargetCoordinatorHoldsDaemonAndWriteLeasesThroughoutRestor
 	})
 	require.NoError(err, "restore with daemon target coordination")
 	require.True(checkedDuringRestore, "ownership was checked during restore")
+	assert.NoFileExists(customVectorPath,
+		"restore lease removes the configured vector backend before releasing ownership")
+	assert.NoFileExists(customVectorPath+"-wal", "restore lease removes the vector WAL")
+	assert.NoFileExists(customVectorPath+"-shm", "restore lease removes the vector shared-memory file")
+	assert.NoFileExists(customVectorPath+"-journal", "restore lease removes the vector journal")
 	owner, err := tryAcquireDaemonOwnerLock(target)
 	require.NoError(err, "target coordination releases after restore")
 	require.NoError(owner.Close(), "release post-restore ownership")
@@ -415,14 +478,75 @@ func TestDaemonRestoreTargetCoordinatorHoldsDaemonAndWriteLeasesThroughoutRestor
 	require.NoError(writer.Close(), "release post-restore direct-writer ownership")
 }
 
-func TestDaemonRestoreTargetCoordinatorCanonicalizesMissingSymlinkedParent(t *testing.T) {
+func TestDaemonRestoreTargetCoordinatorPreservesVectorsWithoutPublication(t *testing.T) {
+	cfg := testConfigValue()
+
 	require := require.New(t)
-	ctx := context.Background()
+	assert := assert.New(t)
+	target := t.TempDir()
+	databasePath := filepath.Join(target, "msgvault.db")
+	require.NoError(os.WriteFile(databasePath, []byte("current database"), 0o600),
+		"seed current database")
+	customVectorPath := filepath.Join(t.TempDir(), "custom-vectors.db")
+	require.NoError(os.WriteFile(customVectorPath, []byte("current vectors"), 0o600),
+		"seed current vector backend")
+
+	savedCfg := cfg
+	t.Cleanup(func() { cfg = savedCfg })
+	cfg = &config.Config{Data: config.DataConfig{DataDir: target}}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
+	cfg.Vector.DBPath = customVectorPath
+	coordinator, coordinated, err := backupRestoreTargetCoordinator(target, true, cfg)
+	require.NoError(err, "select configured restore coordination")
+	require.True(coordinated, "configured archive restore requires ownership coordination")
+
+	root, err := os.OpenRoot(target)
+	require.NoError(err, "pin restore target")
+	t.Cleanup(func() { require.NoError(root.Close(), "close restore target root") })
+	lease, err := coordinator.AcquireRestoreTarget(testCtx, root)
+	require.NoError(err, "acquire restore coordination")
+	require.NoError(lease.Release(), "release without publishing a restored database")
+
+	assert.FileExists(customVectorPath,
+		"a failed restore must preserve the vector backend for the unchanged database")
+}
+
+func TestDaemonRestoreTargetLeaseRefusesToRemovePublishedDatabase(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	target := t.TempDir()
+	databasePath := filepath.Join(target, "msgvault.db")
+	require.NoError(os.WriteFile(databasePath, []byte("current database"), 0o600),
+		"seed current database")
+
+	root, err := os.OpenRoot(target)
+	require.NoError(err, "pin restore target")
+	t.Cleanup(func() { require.NoError(root.Close(), "close restore target root") })
+	coordinator := &daemonRestoreTargetCoordinator{
+		overwrite:            true,
+		configuredVectorPath: databasePath,
+	}
+	lease, err := coordinator.newRestoreTargetLease(root, pinnedRestoreTargetDataDir)
+	require.NoError(err, "capture pre-restore database identity")
+	replacementPath := filepath.Join(target, "replacement.db")
+	require.NoError(os.WriteFile(replacementPath, []byte("restored database"), 0o600),
+		"write replacement database")
+	require.NoError(os.Rename(replacementPath, databasePath), "publish replacement database")
+
+	err = lease.Release()
+	require.ErrorContains(err, "vector database path resolves to the restored archive database")
+	assert.FileExists(databasePath, "vector cleanup must not remove the published archive database")
+}
+
+func TestDaemonRestoreTargetCoordinatorCanonicalizesMissingSymlinkedParent(t *testing.T) {
+	cfg := testConfigValue()
+
+	require := require.New(t)
+	ctx := t.Context()
 	sourceDir := t.TempDir()
 	dbPath := filepath.Join(sourceDir, "msgvault.db")
-	st, err := store.OpenForTest(dbPath)
-	require.NoError(err, "open source store")
-	require.NoError(st.InitSchema(), "initialize source schema")
+	st := testutil.NewSQLiteTestStoreAt(t, dbPath)
 	require.NoError(st.Close(), "close source store")
 	attachmentsDir := filepath.Join(sourceDir, "attachments")
 	require.NoError(os.MkdirAll(attachmentsDir, 0o700), "create source attachments")
@@ -449,7 +573,9 @@ func TestDaemonRestoreTargetCoordinatorCanonicalizesMissingSymlinkedParent(t *te
 	savedCfg := cfg
 	t.Cleanup(func() { cfg = savedCfg })
 	cfg = &config.Config{Data: config.DataConfig{DataDir: configuredDataDir}}
-	coordinator, coordinated, err := backupRestoreTargetCoordinator(target, false)
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
+	coordinator, coordinated, err := backupRestoreTargetCoordinator(target, false, cfg)
 	require.NoError(err, "select restore target coordination")
 	require.True(coordinated,
 		"resolved target must match an absent configured archive beneath a symlinked parent")
@@ -486,10 +612,10 @@ func assertRestoredCLIBlob(t *testing.T, target, hash string, want []byte, packe
 	t.Helper()
 	require := require.New(t)
 	assert := assert.New(t)
-	restored, err := store.OpenForTest(filepath.Join(target, "msgvault.db"))
+	restored, err := store.OpenForTest(t.Context(), filepath.Join(target, "msgvault.db"))
 	require.NoError(err)
 	defer func() { require.NoError(restored.Close()) }()
-	records, err := restored.ListPackRecords()
+	records, err := restored.ListPackRecordsContext(t.Context())
 	require.NoError(err)
 	indexed, err := restored.ListIndexedBlobHashes()
 	require.NoError(err)
@@ -504,7 +630,7 @@ func assertRestoredCLIBlob(t *testing.T, target, hash string, want []byte, packe
 	}
 	blobs, err := attachmentstore.New(store.NewPackCatalog(restored), filepath.Join(target, "attachments"))
 	require.NoError(err)
-	reader, size, err := blobs.Open(hash)
+	reader, size, err := blobs.Open(t.Context(), hash)
 	require.NoError(err)
 	got, err := io.ReadAll(reader)
 	require.NoError(err)
@@ -578,6 +704,8 @@ func TestPrintBackupRestoreSummaryReportsPackedMixedAndLooseLayouts(t *testing.T
 const restorePackAForOutput = "01hzy3v7q8r9s0t1a2v3w4x5y6"
 
 func TestResolveBackupRepoPrecedence(t *testing.T) {
+	cfg := testConfigValue()
+
 	savedCfg := cfg
 	defer func() { cfg = savedCfg }()
 
@@ -616,7 +744,7 @@ func TestResolveBackupRepoPrecedence(t *testing.T) {
 			assert := assert.New(t)
 			cfg = &config.Config{Backup: config.BackupConfig{Repo: tt.configRepo}}
 
-			repo, err := resolveBackupRepo(tt.flagValue)
+			repo, err := resolveBackupRepo(tt.flagValue, cfg)
 
 			if tt.wantErr {
 				require.Error(err)
@@ -635,6 +763,8 @@ func TestResolveBackupRepoPrecedence(t *testing.T) {
 // the compatible-runtime lookup, yet it still owns the archive's SQLite
 // database, so restoring into its home must be refused all the same.
 func TestRefuseRestoreIntoLiveDaemonHomeBlocksIncompatibleDaemon(t *testing.T) {
+	cfg := testConfigValue()
+
 	require := require.New(t)
 	dataDir := t.TempDir()
 	server := httptest.NewServer(daemon.NewPingHandler(daemon.PingHandlerOptions{
@@ -660,7 +790,7 @@ func TestRefuseRestoreIntoLiveDaemonHomeBlocksIncompatibleDaemon(t *testing.T) {
 	})
 	require.NoError(err, "write runtime record")
 
-	require.Nil(findDaemonRuntime(dataDir),
+	require.Nil(findDaemonRuntime(t.Context(), dataDir),
 		"precondition: the daemon must read as incompatible to this client")
 	require.NotNil(findAnyDaemonRuntime(dataDir),
 		"the incompatible daemon still responds and must be discoverable")
@@ -668,11 +798,13 @@ func TestRefuseRestoreIntoLiveDaemonHomeBlocksIncompatibleDaemon(t *testing.T) {
 	savedCfg := cfg
 	defer func() { cfg = savedCfg }()
 	cfg = &config.Config{Data: config.DataConfig{DataDir: dataDir}}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 
-	err = refuseRestoreIntoLiveDaemonHome(dataDir)
+	err = refuseRestoreIntoLiveDaemonHome(dataDir, cfg)
 	require.ErrorContains(err, "running daemon",
 		"restore into the live archive home must be refused even when the daemon is incompatible")
-	require.NoError(refuseRestoreIntoLiveDaemonHome(t.TempDir()),
+	require.NoError(refuseRestoreIntoLiveDaemonHome(t.TempDir(), cfg),
 		"a target outside the archive home stays allowed")
 
 	// The guard compares filesystem identity, not path strings, so an
@@ -682,11 +814,13 @@ func TestRefuseRestoreIntoLiveDaemonHomeBlocksIncompatibleDaemon(t *testing.T) {
 	if err := os.Symlink(dataDir, alias); err != nil {
 		t.Skip("symlinks not supported on this platform")
 	}
-	require.ErrorContains(refuseRestoreIntoLiveDaemonHome(alias), "running daemon",
+	require.ErrorContains(refuseRestoreIntoLiveDaemonHome(alias, cfg), "running daemon",
 		"an aliased path to the archive home must be refused")
 }
 
 func TestRefuseRestoreIntoLiveDaemonHomeBlocksUnverifiableDaemonOwner(t *testing.T) {
+	cfg := testConfigValue()
+
 	require := require.New(t)
 	dataDir := t.TempDir()
 	owner, err := tryAcquireDaemonOwnerLock(dataDir)
@@ -708,13 +842,17 @@ func TestRefuseRestoreIntoLiveDaemonHomeBlocksUnverifiableDaemonOwner(t *testing
 	savedCfg := cfg
 	t.Cleanup(func() { cfg = savedCfg })
 	cfg = &config.Config{Data: config.DataConfig{DataDir: dataDir}}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 
-	err = refuseRestoreIntoLiveDaemonHome(dataDir)
+	err = refuseRestoreIntoLiveDaemonHome(dataDir, cfg)
 	require.ErrorContains(err, "running daemon",
 		"held daemon ownership must block restore even when endpoint identity is unverifiable")
 }
 
 func TestRefuseRestoreIntoLiveDaemonHomeFailsClosedWhenLockCannotBeProbed(t *testing.T) {
+	cfg := testConfigValue()
+
 	require := require.New(t)
 	dataDir := t.TempDir()
 	require.NoError(os.Mkdir(daemonOwnerLockPath(dataDir), 0o700),
@@ -723,18 +861,22 @@ func TestRefuseRestoreIntoLiveDaemonHomeFailsClosedWhenLockCannotBeProbed(t *tes
 	savedCfg := cfg
 	t.Cleanup(func() { cfg = savedCfg })
 	cfg = &config.Config{Data: config.DataConfig{DataDir: dataDir}}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
 
-	err := refuseRestoreIntoLiveDaemonHome(dataDir)
+	err := refuseRestoreIntoLiveDaemonHome(dataDir, cfg)
 	require.ErrorContains(err, "inspect daemon ownership",
 		"restore must fail closed when daemon ownership cannot be determined")
 }
 
 func TestResolveBackupRepoNilConfig(t *testing.T) {
+	cfg := testConfigValue()
+
 	savedCfg := cfg
 	defer func() { cfg = savedCfg }()
 	cfg = nil
 
-	repo, err := resolveBackupRepo("/flag/repo")
+	repo, err := resolveBackupRepo("/flag/repo", cfg)
 
 	require.NoError(t, err)
 	assert.Equal(t, "/flag/repo", repo)

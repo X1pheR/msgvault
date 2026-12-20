@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -14,6 +15,48 @@ import (
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/vector"
 )
+
+func TestSemanticCoverageContextNarrowsSources(t *testing.T) {
+	t.Parallel()
+	scope := vector.NewBuildScope(nil, []int64{3, 7})
+
+	t.Run("unfiltered context adopts the scope sources", func(t *testing.T) {
+		got := semanticCoverageContext(query.Context{}, scope)
+		assert.Equal(t, []int64{3, 7}, got.SourceIDs)
+	})
+
+	t.Run("account filter intersects the scope", func(t *testing.T) {
+		got := semanticCoverageContext(query.Context{SourceIDs: []int64{3, 9}}, scope)
+		assert.Equal(t, []int64{3}, got.SourceIDs)
+	})
+
+	t.Run("disjoint account filter keeps zero eligibility", func(t *testing.T) {
+		got := semanticCoverageContext(query.Context{SourceIDs: []int64{9}}, scope)
+		assert.Equal(t, []int64{9}, got.SourceIDs,
+			"the source predicate must stay untouched so an identity pairing remains valid")
+		assert.Equal(t, []string{noSemanticEligibleMessageType}, got.MessageTypes,
+			"the sentinel keeps the eligible set empty instead of widening to all sources")
+	})
+
+	t.Run("unscoped generation leaves sources alone", func(t *testing.T) {
+		got := semanticCoverageContext(query.Context{SourceIDs: []int64{9}}, vector.BuildScope{})
+		assert.Equal(t, []int64{9}, got.SourceIDs)
+	})
+
+	t.Run("sources-only scope leaves message types alone", func(t *testing.T) {
+		got := semanticCoverageContext(query.Context{MessageTypes: []string{"email"}}, scope)
+		assert.Equal(t, []string{"email"}, got.MessageTypes)
+	})
+
+	t.Run("message types and sources narrow together", func(t *testing.T) {
+		combined := vector.NewBuildScope([]string{"sms"}, []int64{3})
+		got := semanticCoverageContext(
+			query.Context{MessageTypes: []string{"email", "sms"}, SourceIDs: []int64{3, 9}},
+			combined)
+		assert.Equal(t, []string{"sms"}, got.MessageTypes)
+		assert.Equal(t, []int64{3}, got.SourceIDs)
+	})
+}
 
 type filteredCoverageBackend struct {
 	vector.Backend
@@ -135,6 +178,7 @@ func getSearchCoverage(t *testing.T, srv *Server, body string) SearchCoverageRes
 }
 
 func TestSearchCoverageReportsEveryNamedStateInFilteredContext(t *testing.T) {
+	t.Parallel()
 	generation := vector.Generation{
 		ID: 7, Model: "test", Dimension: 2, Fingerprint: "test:2", State: vector.GenerationActive,
 	}
@@ -218,6 +262,7 @@ func TestSearchCoverageReportsEveryNamedStateInFilteredContext(t *testing.T) {
 }
 
 func TestSameCoverageGenerationRejectsInPlaceTopUp(t *testing.T) {
+	t.Parallel()
 	want := vector.Generation{
 		ID: 7, State: vector.GenerationActive, Fingerprint: "test:2", MessageCount: 10,
 	}
@@ -228,6 +273,7 @@ func TestSameCoverageGenerationRejectsInPlaceTopUp(t *testing.T) {
 }
 
 func TestSearchCoverageIntersectsCanonicalContextWithEmbeddingScope(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	engine := newExploreDuckDBFixture(t)
 	generation := vector.Generation{ID: 9, Fingerprint: "test:2", State: vector.GenerationActive}
@@ -252,6 +298,7 @@ func TestSearchCoverageIntersectsCanonicalContextWithEmbeddingScope(t *testing.T
 }
 
 func TestSearchCoverageResolvesIdentityFilterOnce(t *testing.T) {
+	t.Parallel()
 	assertions := assert.New(t)
 	fixture := newExploreIdentityAPIFixture(t)
 	backend := &filteredCoverageBackend{
@@ -277,7 +324,41 @@ func TestSearchCoverageResolvesIdentityFilterOnce(t *testing.T) {
 	assertions.Equal(1, fixture.store.resolveCalls)
 }
 
+// TestSearchCoverageReportsZeroForIdentityOutsideEmbedScope guards the
+// identity/source pairing: an identity filter pins Identity.SourceID to the
+// selected source, so a disjoint embed scope must report zero eligibility
+// rather than rewrite the source predicate into something the query
+// validator rejects.
+func TestSearchCoverageReportsZeroForIdentityOutsideEmbedScope(t *testing.T) {
+	t.Parallel()
+	assertions := assert.New(t)
+	fixture := newExploreIdentityAPIFixture(t)
+	backend := &filteredCoverageBackend{
+		active: vector.Generation{
+			ID: 7, Fingerprint: "model:2", State: vector.GenerationActive,
+		},
+		embeddedIDs: map[int64]struct{}{2: {}},
+	}
+	cfg := &config.Config{Server: config.ServerConfig{APIPort: 8080}}
+	cfg.Vector.Embed.Scope.SourceIDs = []int64{2}
+	srv := NewServerWithOptions(ServerOptions{
+		Config: cfg, Store: fixture.store, Engine: fixture.server.QueryEngine(), Backend: backend,
+		VectorCfg: cfg.Vector, VectorStatus: VectorStatusReady, Logger: testLogger(),
+	})
+
+	body := getSearchCoverage(t, srv, `{"filters":[
+		{"dimension":"source","values":["1"]},
+		{"dimension":"identity","values":["1","BOB@MEMBERS.EXAMPLE","recipient"]}
+	]}`)
+
+	assertions.Equal(SearchCoverageReady, body.Status)
+	assertions.Zero(body.EligibleCount)
+	assertions.Zero(body.EmbeddedCount)
+	assertions.InDelta(100.0, body.Percentage, 0.001)
+}
+
 func TestSearchCoverageOpenAPIContract(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	require := require.New(t)
 	doc := OpenAPIDocument()
@@ -287,6 +368,12 @@ func TestSearchCoverageOpenAPIContract(t *testing.T) {
 	for _, status := range []string{"200", "400", "503"} {
 		assert.Contains(op.Responses, status)
 	}
+	unavailable := op.Responses["503"].Content[applicationJSONMediaType].Schema
+	require.Len(unavailable.AnyOf, 2)
+	assert.ElementsMatch([]string{
+		"#/components/schemas/ExploreCacheUnavailableResponse",
+		"#/components/schemas/ErrorResponse",
+	}, []string{unavailable.AnyOf[0].Ref, unavailable.AnyOf[1].Ref})
 	schema := doc.Components.Schemas.Map()["SearchCoverageResponse"]
 	require.NotNil(schema)
 	assert.ElementsMatch(
@@ -298,6 +385,7 @@ func TestSearchCoverageOpenAPIContract(t *testing.T) {
 }
 
 func TestSearchCoverageComputesCountsInOneScanWithBoundedBatches(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	const total = 700
@@ -321,6 +409,7 @@ func TestSearchCoverageComputesCountsInOneScanWithBoundedBatches(t *testing.T) {
 }
 
 func TestSearchCoverageSkipsArchiveScanWithoutUsableGeneration(t *testing.T) {
+	t.Parallel()
 	vectorCfg := vector.Config{
 		Enabled: true,
 		Embeddings: vector.EmbeddingsConfig{
@@ -376,6 +465,7 @@ func TestSearchCoverageSkipsArchiveScanWithoutUsableGeneration(t *testing.T) {
 }
 
 func TestSearchCoverageServesCachedCountsUntilRevisionOrGenerationChanges(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	engine := &coverageScanEngine{revision: "cache:one", total: 700}
@@ -408,6 +498,7 @@ func TestSearchCoverageServesCachedCountsUntilRevisionOrGenerationChanges(t *tes
 }
 
 func TestSearchCoverageCachesPerFilterContext(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	engine := newExploreDuckDBFixture(t)
 	backend := &filteredCoverageBackend{
@@ -424,6 +515,7 @@ func TestSearchCoverageCachesPerFilterContext(t *testing.T) {
 }
 
 func TestSearchCoverageCacheSeparatesResolvedIdentitiesAndDirections(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	fixture := newExploreIdentityAPIFixture(t)
 	require.NoError(fixture.store.AddAccountIdentity(1, "alice@example.com", "manual"))
@@ -460,6 +552,7 @@ func TestSearchCoverageCacheSeparatesResolvedIdentitiesAndDirections(t *testing.
 // the same participant set after a merge, yet envelope-first filtering makes
 // their predicates select different populations.
 func TestSearchCoverageContextHashSeparatesEmailIdentifier(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	identity := func(emailIdentifier string) query.Context {
 		return query.Context{Identity: &query.IdentityPredicate{
@@ -478,7 +571,36 @@ func TestSearchCoverageContextHashSeparatesEmailIdentifier(t *testing.T) {
 		"aliases resolving to the same participants must not share a cache key")
 }
 
+// TestSearchCoverageDetectsScopeDrift pins the coverage endpoint's drift
+// detection: the UI polls coverage, so it must be able to be the event that
+// re-resolves the embedding scope and report stale — otherwise a daemon
+// with no embed schedule keeps reporting ready coverage computed from
+// obsolete startup source IDs until some vector search fires the preflight.
+func TestSearchCoverageDetectsScopeDrift(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	engine := &coverageScanEngine{revision: "cache:test", total: 3}
+	backend := &filteredCoverageBackend{
+		active:   vector.Generation{ID: 7, Fingerprint: "", State: vector.GenerationActive},
+		countAll: true,
+	}
+	srv := newCoverageScanServer(t, engine, backend)
+	checks := 0
+	srv.SetVectorScopeCheck(func(context.Context) (string, error) {
+		checks++
+		return "configured embedding scope now resolves to \"src-9\" but vector search was initialized with \"src-7\"", nil
+	})
+
+	body := getSearchCoverage(t, srv, `{}`)
+
+	assert.Equal(SearchCoverageStale, body.Status,
+		"drifted scope must surface as stale, not ready")
+	assert.Contains(body.Detail, "src-9")
+	assert.Equal(1, checks, "the coverage request runs the drift check")
+}
+
 func TestSearchCoverageRejectsGenerationActivationDuringScan(t *testing.T) {
+	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
 	backend := &filteredCoverageBackend{
@@ -520,6 +642,7 @@ func TestSearchCoverageRejectsGenerationActivationDuringScan(t *testing.T) {
 }
 
 func TestSearchCoverageStopsOnScanErrorAndCancellation(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		err  error
@@ -554,6 +677,7 @@ func TestSearchCoverageStopsOnScanErrorAndCancellation(t *testing.T) {
 }
 
 func TestSearchCoverageReportsUnavailableWhenIntersectionFails(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	engine := &coverageScanEngine{revision: "cache:test", total: 700}
 	backend := &filteredCoverageBackend{
@@ -572,6 +696,7 @@ func TestSearchCoverageReportsUnavailableWhenIntersectionFails(t *testing.T) {
 }
 
 func TestSearchCoverageRetryDoesNotRequireCLIRunner(t *testing.T) {
+	t.Parallel()
 	assert := assert.New(t)
 	engine := newExploreDuckDBFixture(t)
 	readOnlyStore := struct{ MessageStore }{MessageStore: &mockStore{stats: &StoreStats{}}}
@@ -588,6 +713,7 @@ func TestSearchCoverageRetryDoesNotRequireCLIRunner(t *testing.T) {
 }
 
 func TestSearchCoverageResolvesGenerationStateAndRefreshesStale(t *testing.T) {
+	t.Parallel()
 	vectorCfg := vector.Config{
 		Enabled: true,
 		Embeddings: vector.EmbeddingsConfig{
@@ -679,6 +805,8 @@ func TestSearchCoverageResolvesGenerationStateAndRefreshesStale(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			assert := assert.New(t)
 			cfg := &config.Config{Server: config.ServerConfig{APIPort: 8080}, Vector: vectorCfg}
+			// Local setup publishes enabled settings while startup settings stay pending.
+			cfg.Vector.Enabled = false
 			srv := NewServerWithOptions(ServerOptions{
 				Config: cfg, Store: &mockStore{stats: &StoreStats{}}, Engine: newExploreDuckDBFixture(t),
 				Backend: tt.backend, VectorCfg: vectorCfg, VectorStatus: tt.status, Logger: testLogger(),
@@ -692,4 +820,42 @@ func TestSearchCoverageResolvesGenerationStateAndRefreshesStale(t *testing.T) {
 			assert.ElementsMatch(tt.wantAction, body.Actions)
 		})
 	}
+}
+
+func TestSearchCoverageStaleRestartAdvice(t *testing.T) {
+	t.Parallel()
+	cfg := vector.Config{Enabled: true}
+	backend := &filteredCoverageBackend{active: vector.Generation{ID: 1, Fingerprint: cfg.GenerationFingerprint()}}
+	srv := NewServerWithOptions(ServerOptions{
+		Config: &config.Config{Vector: cfg}, Store: &mockStore{stats: &StoreStats{}},
+		Engine: newExploreDuckDBFixture(t), Backend: backend, VectorCfg: cfg, Logger: testLogger(),
+	})
+	srv.SetVectorRestartFingerprint(func(context.Context) (string, error) {
+		return "model-b", nil
+	})
+	backend.active = vector.Generation{ID: 2, Fingerprint: "model-b"}
+	body := getSearchCoverage(t, srv, `{}`)
+	{
+		assert := assert.New(t)
+		assert.Equal(SearchCoverageStale, body.Status)
+		assert.Equal("model-b", body.VectorFingerprint)
+		assert.Contains(body.Detail, "msgvault daemon restart")
+		assert.NotContains(body.Actions, SearchCoverageActionBuildIndex)
+	}
+
+	t.Run("timeout", func(t *testing.T) {
+		backend := &filteredCoverageBackend{active: vector.Generation{ID: 2, Fingerprint: "model-b"}}
+		srv := NewServerWithOptions(ServerOptions{
+			Config: &config.Config{Vector: cfg}, Store: &mockStore{stats: &StoreStats{}},
+			Engine: newExploreDuckDBFixture(t), Backend: backend, VectorCfg: cfg, Logger: testLogger(),
+		})
+		srv.SetVectorRestartFingerprint(func(ctx context.Context) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		})
+		synctest.Test(t, func(t *testing.T) {
+			body := getSearchCoverage(t, srv, `{}`)
+			assert.Equal(t, []SearchCoverageAction{SearchCoverageActionRetry}, body.Actions)
+		})
+	})
 }

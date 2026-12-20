@@ -41,7 +41,7 @@ func (m Model) handleMeetingKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch msg.String() {
-	case keyNameEsc, "backspace":
+	case keyNameEsc, keyNameBackspace:
 		if m.meetingState.searchQuery != "" {
 			m.meetingState.searchQuery = ""
 			m.meetingState.searchInput.SetValue("")
@@ -180,24 +180,24 @@ func (m *Model) maybeLoadMoreMeetings() tea.Cmd {
 
 func (m Model) handleMeetingDetailKeys(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
-	case keyNameEsc, "backspace":
+	case keyNameEsc, keyNameBackspace:
 		m.meetingState.level = meetingLevelList
 		m.meetingState.detailScroll = 0
 		m.meetingState.detailRequestID++
 		m.meetingState.detailLoading = false
 		m.updateMeetingLoading()
 		return m, nil
-	case "up", "k":
+	case "up", "k", keyNameCtrlP:
 		m.meetingState.detailScroll = max(m.meetingState.detailScroll-1, 0)
-	case keyNameDown, "j":
+	case keyNameDown, "j", keyNameCtrlN:
 		m.meetingState.detailScroll++
-	case "pgup", "ctrl+u":
+	case keyNamePageUp, keyNameCtrlU:
 		m.meetingState.detailScroll = max(m.meetingState.detailScroll-m.visibleRows(), 0)
-	case "pgdown", "ctrl+d":
+	case keyNamePageDown, keyNameCtrlD:
 		m.meetingState.detailScroll += m.visibleRows()
 	case "left", "h":
 		return m.changeMeetingDetail(-1)
-	case "right", "l":
+	case keyNameRight, "l":
 		return m.changeMeetingDetail(1)
 	case "/":
 		m.meetingState.detailSearchActive = true
@@ -227,7 +227,7 @@ func (m Model) handleMeetingDetailSearchInput(msg tea.KeyPressMsg) (tea.Model, t
 		m.meetingState.detailSearchActive = false
 		m.meetingState.detailSearchInput.Blur()
 		return m, nil
-	case "ctrl+c":
+	case keyNameCtrlC:
 		m.quitting = true
 		return m, tea.Quit
 	default:
@@ -313,6 +313,7 @@ func (m Model) handleMeetingSearchInput(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 			m.restoreMeetingListPagination()
 			return m, nil
 		}
+		m.submittedQuery = queryString
 		m.invalidateMeetingListForSearch()
 		if !m.meetingState.searchSnapshotInvalid && m.meetingState.preSearch == nil {
 			m.meetingState.preSearch = append([]query.MessageSummary(nil), m.meetingState.messages...)
@@ -327,7 +328,7 @@ func (m Model) handleMeetingSearchInput(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 		m.meetingState.searchInput.Blur()
 		m.meetingState.searchInput.SetValue(m.meetingState.searchQuery)
 		return m, nil
-	case "ctrl+c":
+	case keyNameCtrlC:
 		m.quitting = true
 		return m, tea.Quit
 	default:
@@ -341,27 +342,27 @@ func (m *Model) navigateMeetingList(key string) bool {
 	count := len(m.meetingState.messages)
 	changed := false
 	switch key {
-	case "up", "k":
+	case "up", "k", keyNameCtrlP:
 		if m.meetingState.cursor > 0 {
 			m.meetingState.cursor--
 			changed = true
 		}
-	case keyNameDown, "j":
+	case keyNameDown, "j", keyNameCtrlN:
 		if m.meetingState.cursor < count-1 {
 			m.meetingState.cursor++
 			changed = true
 		}
-	case "home":
+	case keyNameHome:
 		m.meetingState.cursor = 0
 		m.meetingState.scrollOffset = 0
 		return true
-	case "end", "G":
+	case keyNameEnd, "G":
 		m.meetingState.cursor = max(count-1, 0)
 		changed = true
-	case "pgup", "ctrl+u":
+	case keyNamePageUp, keyNameCtrlU:
 		m.meetingState.cursor = max(m.meetingState.cursor-m.visibleRows(), 0)
 		changed = true
-	case "pgdown", "ctrl+d":
+	case keyNamePageDown, keyNameCtrlD:
 		m.meetingState.cursor = min(m.meetingState.cursor+m.visibleRows(), max(count-1, 0))
 		changed = true
 	default:

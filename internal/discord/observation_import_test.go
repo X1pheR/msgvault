@@ -70,7 +70,7 @@ func TestSDDDLE001LocalObservationSourceTypeAndMessageType(t *testing.T) {
 	require.NoError(err)
 
 	var sourceType, messageType string
-	require.NoError(st.DB().QueryRow(st.Rebind("SELECT s.source_type, m.message_type FROM messages m JOIN sources s ON s.id = m.source_id WHERE s.identifier = ? AND m.source_message_id = ?"), "700", "900").Scan(&sourceType, &messageType))
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind("SELECT s.source_type, m.message_type FROM messages m JOIN sources s ON s.id = m.source_id WHERE s.identifier = ? AND m.source_message_id = ?"), "700", "900").Scan(&sourceType, &messageType))
 	assert.Equal("discord_local", sourceType)
 	assert.Equal("discord", messageType)
 }
@@ -163,7 +163,7 @@ func TestImportObservationsArchivesLocalDiscordFactsWithoutProviderAPI(t *testin
 	require.NoError(err)
 
 	var messageCount int
-	require.NoError(st.DB().QueryRow(
+	require.NoError(st.DB().QueryRowContext(t.Context(),
 		st.Rebind("SELECT COUNT(*) FROM messages WHERE source_id = ?"),
 		source.ID,
 	).Scan(&messageCount))
@@ -177,14 +177,14 @@ func TestImportObservationsArchivesLocalDiscordFactsWithoutProviderAPI(t *testin
 	}
 	for sourceConversationID, wantType := range wantConversationTypes {
 		var got string
-		require.NoError(st.DB().QueryRow(st.Rebind(
+		require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(
 			"SELECT conversation_type FROM conversations WHERE source_id = ? AND source_conversation_id = ?",
 		), source.ID, sourceConversationID).Scan(&got))
 		assert.Equal(wantType, got, sourceConversationID)
 	}
 
 	var forumPostMetadata string
-	require.NoError(st.DB().QueryRow(st.Rebind(
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(
 		"SELECT metadata FROM conversations WHERE source_id = ? AND source_conversation_id = ?",
 	), source.ID, forumPost.ID).Scan(&forumPostMetadata))
 	assert.Contains(forumPostMetadata, `"parent_channel_id":"302"`)
@@ -197,7 +197,7 @@ func TestImportObservationsArchivesLocalDiscordFactsWithoutProviderAPI(t *testin
 	}
 
 	var attachmentCount int
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT COUNT(*)
 		FROM attachments a
 		JOIN messages m ON m.id = a.message_id
@@ -216,7 +216,7 @@ func TestImportObservationsArchivesLocalDiscordFactsWithoutProviderAPI(t *testin
 	importObservationsForTest(t, NewImporter(st, nil), "200", update)
 
 	var missingStillActive int
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT COUNT(*) FROM messages
 		WHERE source_id = ? AND source_message_id = ? AND deleted_from_source_at IS NULL
 	`), source.ID, threadMessage.ID).Scan(&missingStillActive))
@@ -228,7 +228,7 @@ func TestImportObservationsArchivesLocalDiscordFactsWithoutProviderAPI(t *testin
 	assert.Len(results, 1)
 
 	var editedStored bool
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT is_edited FROM messages WHERE source_id = ? AND source_message_id = ?
 	`), source.ID, guildMessage.ID).Scan(&editedStored))
 	assert.True(editedStored)
@@ -240,7 +240,7 @@ func TestImportObservationsArchivesLocalDiscordFactsWithoutProviderAPI(t *testin
 	importObservationsForTest(t, NewImporter(st, nil), "200", deletion)
 
 	var deleted bool
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT deleted_from_source_at IS NOT NULL
 		FROM messages WHERE source_id = ? AND source_message_id = ?
 	`), source.ID, guildMessage.ID).Scan(&deleted))
@@ -282,14 +282,14 @@ func TestSDDDLE005AccountScopedDMAndGroupDMConversationTypes(t *testing.T) {
 		groupDM.ID: "group_chat",
 	} {
 		var got string
-		require.NoError(st.DB().QueryRow(st.Rebind(
+		require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(
 			"SELECT conversation_type FROM conversations WHERE source_id = ? AND source_conversation_id = ?",
 		), source.ID, sourceConversationID).Scan(&got))
 		assert.Equal(wantType, got)
 	}
 
 	var replyTarget string
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT target.source_message_id
 		FROM messages reply
 		JOIN messages target ON target.id = reply.reply_to_message_id
@@ -338,7 +338,7 @@ func TestImportObservationsInterruptedReplayConverges(t *testing.T) {
 	require.NoError(err)
 
 	var partialCount int
-	require.NoError(st.DB().QueryRow(
+	require.NoError(st.DB().QueryRowContext(t.Context(),
 		st.Rebind("SELECT COUNT(*) FROM messages WHERE source_id = ?"),
 		source.ID,
 	).Scan(&partialCount))
@@ -351,7 +351,7 @@ func TestImportObservationsInterruptedReplayConverges(t *testing.T) {
 	require.NoError(err)
 
 	var finalCount int
-	require.NoError(st.DB().QueryRow(
+	require.NoError(st.DB().QueryRowContext(t.Context(),
 		st.Rebind("SELECT COUNT(*) FROM messages WHERE source_id = ?"),
 		source.ID,
 	).Scan(&finalCount))
@@ -446,7 +446,7 @@ func TestImportObservationsPreservesOptionalMirrorProvenance(t *testing.T) {
 	require.NoError(err)
 
 	var messageMetadata string
-	require.NoError(st.DB().QueryRow(st.Rebind(
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(
 		"SELECT metadata FROM messages WHERE source_message_id = ?",
 	), message.ID).Scan(&messageMetadata))
 	assert.Contains(messageMetadata, `"mirror_provenance"`)
@@ -455,7 +455,7 @@ func TestImportObservationsPreservesOptionalMirrorProvenance(t *testing.T) {
 	assert.Contains(messageMetadata, `"lifecycle_authority":"append_only_snapshot_no_edit_delete_authority"`)
 
 	var versionMetadata string
-	require.NoError(st.DB().QueryRow(st.Rebind(
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(
 		"SELECT metadata FROM discord_local_versions WHERE source_message_id = ? ORDER BY rowid DESC LIMIT 1",
 	), message.ID).Scan(&versionMetadata))
 	assert.Contains(versionMetadata, `"mirror_provenance"`)
@@ -470,7 +470,7 @@ func TestImportObservationsPreservesOptionalMirrorProvenance(t *testing.T) {
 	require.NoError(err)
 
 	var count int
-	require.NoError(st.DB().QueryRow(st.Rebind(
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(
 		"SELECT COUNT(*) FROM messages WHERE source_message_id = ?",
 	), message.ID).Scan(&count))
 	assert.Equal(1, count)

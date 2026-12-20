@@ -34,36 +34,61 @@ type pgEngine struct {
 }
 
 var _ MessageBodySearcher = (*pgEngine)(nil)
+var _ DeletionTargetSearchResolver = (*pgEngine)(nil)
+var _ BoundedDeletionTargetSearchResolver = (*pgEngine)(nil)
+var _ DeletionTargetAggregateSearchResolver = (*pgEngine)(nil)
 
-type gmailIDsByMessageIDsResolver interface {
-	GetGmailIDsByMessageIDs(ctx context.Context, ids []int64) ([]string, error)
+type deletionTargetsByMessageIDsResolver interface {
+	GetDeletionTargetsByMessageIDs(ctx context.Context, ids []int64) ([]DeletionTarget, error)
 }
 
-type accountsByGmailIDsResolver interface {
-	GetAccountsByGmailIDs(ctx context.Context, gmailIDs []string) ([]string, error)
-}
-
-// GetGmailIDsByMessageIDs forwards the optional deletion-staging resolver
-// capability through the PostgreSQL wrapper. pgEngine intentionally embeds only
-// Engine to hide SQLite-only TextEngine methods, so optional methods that are
-// valid on PostgreSQL need explicit forwarding.
-func (e *pgEngine) GetGmailIDsByMessageIDs(ctx context.Context, ids []int64) ([]string, error) {
-	resolver, ok := e.Engine.(gmailIDsByMessageIDsResolver)
+func (e *pgEngine) GetDeletionTargetsByMessageIDs(ctx context.Context, ids []int64) ([]DeletionTarget, error) {
+	resolver, ok := e.Engine.(deletionTargetsByMessageIDsResolver)
 	if !ok {
 		return nil, ErrNotImplemented
 	}
-	return resolver.GetGmailIDsByMessageIDs(ctx, ids)
+	return resolver.GetDeletionTargetsByMessageIDs(ctx, ids)
 }
 
-// GetAccountsByGmailIDs forwards the optional deletion-staging account
-// resolver capability through the PostgreSQL wrapper, for the same reason
-// as GetGmailIDsByMessageIDs above.
-func (e *pgEngine) GetAccountsByGmailIDs(ctx context.Context, gmailIDs []string) ([]string, error) {
-	resolver, ok := e.Engine.(accountsByGmailIDsResolver)
+func (e *pgEngine) GetDeletionTargetsBySearch(
+	ctx context.Context,
+	searchQuery *search.Query,
+	filter MessageFilter,
+	mode DeletionSearchMode,
+) ([]DeletionTarget, error) {
+	resolver, ok := e.Engine.(DeletionTargetSearchResolver)
 	if !ok {
 		return nil, ErrNotImplemented
 	}
-	return resolver.GetAccountsByGmailIDs(ctx, gmailIDs)
+	return resolver.GetDeletionTargetsBySearch(ctx, searchQuery, filter, mode)
+}
+
+func (e *pgEngine) GetDeletionTargetsBySearchBounded(
+	ctx context.Context,
+	searchQuery *search.Query,
+	filter MessageFilter,
+	mode DeletionSearchMode,
+	maxResults int,
+) ([]DeletionTarget, int, error) {
+	resolver, ok := e.Engine.(BoundedDeletionTargetSearchResolver)
+	if !ok {
+		return nil, 0, ErrNotImplemented
+	}
+	return resolver.GetDeletionTargetsBySearchBounded(ctx, searchQuery, filter, mode, maxResults)
+}
+
+func (e *pgEngine) GetDeletionTargetsByAggregateSearch(
+	ctx context.Context,
+	searchQuery string,
+	filter MessageFilter,
+	groupBy ViewType,
+	key string,
+) ([]DeletionTarget, error) {
+	resolver, ok := e.Engine.(DeletionTargetAggregateSearchResolver)
+	if !ok {
+		return nil, ErrNotImplemented
+	}
+	return resolver.GetDeletionTargetsByAggregateSearch(ctx, searchQuery, filter, groupBy, key)
 }
 
 // SearchMessageBodies forwards exact body-only search through the PostgreSQL
@@ -72,7 +97,7 @@ func (e *pgEngine) GetAccountsByGmailIDs(ctx context.Context, gmailIDs []string)
 // explicitly.
 func (e *pgEngine) SearchMessageBodies(
 	ctx context.Context, q *search.Query, limit, offset int,
-) ([]MessageSummary, error) {
+) (*SearchFastResult, error) {
 	bodySearcher, ok := e.Engine.(MessageBodySearcher)
 	if !ok {
 		return nil, ErrMessageBodySearchUnavailable
@@ -103,4 +128,34 @@ func NewEngine(db *sql.DB, isPostgres bool) Engine {
 		return NewPostgreSQLEngine(db)
 	}
 	return NewSQLiteEngine(db)
+}
+
+var _ OriginalMessageReader = (*pgEngine)(nil)
+
+// ReadOriginalMessage forwards to the dialect-parameterized engine; its SQL
+// is portable across SQLite and PostgreSQL.
+func (e *pgEngine) ReadOriginalMessage(ctx context.Context, ref MessageRef, maxBytes int64) (*OriginalMessage, error) {
+	reader, ok := e.Engine.(OriginalMessageReader)
+	if !ok {
+		return nil, ErrOriginalExportUnsupported
+	}
+	return reader.ReadOriginalMessage(ctx, ref, maxBytes)
+}
+
+// ResolveMessageID forwards to the dialect-parameterized engine.
+func (e *pgEngine) ResolveMessageID(ctx context.Context, ref string) (int64, string, error) {
+	resolver, ok := e.Engine.(MessageIDResolver)
+	if !ok {
+		return 0, "", ErrOriginalExportUnsupported
+	}
+	return resolver.ResolveMessageID(ctx, ref)
+}
+
+// ListThread forwards to the dialect-parameterized engine.
+func (e *pgEngine) ListThread(ctx context.Context, q ThreadQuery) (*ThreadPage, error) {
+	reader, ok := e.Engine.(OriginalMessageReader)
+	if !ok {
+		return nil, ErrOriginalExportUnsupported
+	}
+	return reader.ListThread(ctx, q)
 }

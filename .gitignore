@@ -1,5 +1,6 @@
 # Go binaries
 /msgvault
+/msgvault-codex-bridge
 /msgvault.exe
 /mimeshootout
 
@@ -25,6 +26,8 @@ oauth_client*.json
 .beads/
 .mcp.json
 .worktrees/
+/tmp/
+/web/tmp/
 
 # Python
 __pycache__/
@@ -41,6 +44,9 @@ __pycache__/
 .gocache/
 .gopath/
 
+# Test events gotestsum records for CI artifacts
+/gotestsum/
+
 # IDE
 .idea/
 .vscode/
@@ -48,15 +54,17 @@ __pycache__/
 *.swo
 .projects/
 
-# Nix
+# direnv
 .direnv/
-result
 
 # Claude Code
 .claude/
 
 # Testify migration coverage baseline
 .testify-coverage/
+
+# Hegel property-test examples
+.hegel/
 
 # Docs build, tool state, and hydrated assets
 docs/.venv/
@@ -69,5 +77,10 @@ docs/.zensical-build.*
 docs/assets/static/
 docs/assets/generated/
 docs/screenshots/demo-data/
+docs/screenshots/web-capture.*/
 .docs-fixture-staging/
 .kata.local.toml
+/contextual-retrieval-eval
+
+# rapid property-test failure files
+**/testdata/rapid/

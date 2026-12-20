@@ -1,14 +1,18 @@
 package cmd
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+	"go.kenn.io/msgvault/internal/api"
+	"go.kenn.io/msgvault/internal/clirun"
 	"go.kenn.io/msgvault/internal/daemonclient"
 )
 
@@ -16,19 +20,6 @@ const (
 	cliStreamStdout = "stdout"
 	cliStreamStderr = "stderr"
 )
-
-// loggingPassthroughFlags are root persistent flags whose values express
-// per-invocation logging intent (verbosity, SQL tracing). Every other root
-// persistent flag is stripped from CLIRunRequest.Args because the daemon
-// re-resolves configuration from its own environment; these must instead
-// survive into the request so an explicit `msgvault --log-level debug <cmd>`
-// on the client is honored by the daemon-spawned CLI subprocess.
-var loggingPassthroughFlags = map[string]bool{
-	"log-level":       true,
-	"verbose":         true,
-	"log-sql":         true,
-	"log-sql-slow-ms": true,
-}
 
 func runDaemonCLICommandHTTPFromCobra(cmd *cobra.Command, args []string) error {
 	return runDaemonCLICommandHTTPFromCobraWithEnv(cmd, args, nil)
@@ -39,40 +30,83 @@ func runDaemonCLICommandHTTPFromCobraWithEnv(cmd *cobra.Command, args []string, 
 	if err != nil {
 		return err
 	}
-	return runDaemonCLICommandHTTPWithEnv(cmd, runArgs, env)
+	return runDaemonCLICommandHTTPWithEnv(cmd, runArgs, env, false, false)
 }
 
-func runDaemonCLICommandHTTPWithEnv(cmd *cobra.Command, args []string, env map[string]string) error {
+func runDaemonCLICommandHTTPFromCobraWithGrantDecision(
+	cmd *cobra.Command,
+	args []string,
+	grantDecided bool,
+) error {
+	runArgs, err := daemonCLIArgsFromCobra(cmd, args)
+	if err != nil {
+		return err
+	}
+	return runDaemonCLICommandHTTPWithEnv(cmd, runArgs, nil, false, grantDecided)
+}
+
+func runDaemonCLICommandHTTPFromCobraWithLocalFiles(cmd *cobra.Command, args []string) error {
+	runArgs, err := daemonCLIArgsFromCobra(cmd, args)
+	if err != nil {
+		return err
+	}
+	return runDaemonCLICommandHTTPWithEnv(cmd, runArgs, nil, true, false)
+}
+
+func runDaemonCLICommandHTTPWithEnv(
+	cmd *cobra.Command,
+	args []string,
+	env map[string]string,
+	requiresLocalFiles bool,
+	grantDecided bool,
+) error {
 	st, info, err := OpenHTTPStore(cmd.Context())
 	if err != nil {
 		return err
 	}
 	defer func() { _ = st.Close() }()
 
-	cwd, err := daemonCLIRunCwd(info)
+	cwd, err := daemonCLIRunCwd(info, requiresLocalFiles)
 	if err != nil {
 		return err
 	}
+	if api.IsCLIRunDraftCreate(args) || api.IsCLIRunDraftLifecycle(args) || api.IsCLIRunDraftSendAs(args) {
+		cwd = ""
+	}
 
-	runErr := st.RunCLICommand(cmd.Context(), daemonclient.CLIRunRequest{Args: args, Env: env, Cwd: cwd}, func(stream, data string) error {
+	var draftFailureReported, paused bool
+	stderr := &childStderr{w: cmd.ErrOrStderr()}
+	runErr := st.RunCLICommand(cmd.Context(), daemonclient.CLIRunRequest{
+		Args: args, Env: env, Cwd: cwd, GrantDecided: grantDecided,
+	}, func(stream, data string) error {
 		switch stream {
+		case "outcome":
+			paused = paused || data == "paused"
 		case cliStreamStdout:
 			if _, err := fmt.Fprint(cmd.OutOrStdout(), data); err != nil {
 				return fmt.Errorf("write CLI stdout: %w", err)
 			}
 		case cliStreamStderr:
-			if _, err := fmt.Fprint(cmd.ErrOrStderr(), data); err != nil {
+			if _, err := fmt.Fprint(stderr, data); err != nil {
 				return fmt.Errorf("write CLI stderr: %w", err)
 			}
+			draftFailureReported = (api.IsCLIRunDraftCreate(args) || api.IsCLIRunDraftLifecycle(args) || api.IsCLIRunDraftSendAs(args)) && data != ""
 		}
 		return nil
 	})
+	if runErr != nil && draftFailureReported {
+		// Draft stderr already contains the failure result or fixed code.
+		cmd.SilenceErrors = true
+	}
 	if runErr != nil && strings.Contains(runErr.Error(), cliSubprocessExitSentinel) {
 		// The daemon subprocess already streamed its real error to our
 		// stderr and exited non-zero. Propagate a non-zero exit without
 		// letting cobra print a second, redundant error line.
 		cmd.SilenceErrors = true
-		return errCLISubprocessProxied
+		return proxiedChildError{stderr: stderr}
+	}
+	if runErr == nil && !paused && manualSyncCLICommand(args) {
+		reportCLISyncFinished(cmd, st)
 	}
 	return runErr
 }
@@ -82,8 +116,45 @@ func runDaemonCLICommandHTTPWithEnv(cmd *cobra.Command, args []string, env map[s
 // callers exit non-zero without printing anything further.
 var errCLISubprocessProxied = errors.New("cli subprocess failed")
 
-func daemonCLIRunCwd(info HTTPStoreInfo) (string, error) {
+// childStderrTail bounds the proxied child stderr kept in memory. The child
+// prints its final error last, so the tail holds it.
+const childStderrTail = 64 << 10
+
+// childStderr forwards a proxied child's stderr and keeps its tail.
+type childStderr struct {
+	w    io.Writer
+	tail []byte
+}
+
+func (s *childStderr) Write(p []byte) (int, error) {
+	s.tail = append(s.tail, p...)
+	if over := len(s.tail) - childStderrTail; over > 0 {
+		s.tail = s.tail[over:]
+	}
+	return s.w.Write(p)
+}
+
+// proxiedChildError is errCLISubprocessProxied plus the stderr the child
+// streamed, so the parent can tell which errors the child already showed.
+type proxiedChildError struct{ stderr *childStderr }
+
+func (e proxiedChildError) Error() string { return errCLISubprocessProxied.Error() }
+
+func (e proxiedChildError) Unwrap() error { return errCLISubprocessProxied }
+
+// reported reports whether the child's streamed stderr named err's setting.
+// It matches only the text before the first ": ", which names the setting,
+// because an older daemon's child may word the cause differently.
+func (e proxiedChildError) reported(err error) bool {
+	setting, _, _ := strings.Cut(err.Error(), ": ")
+	return bytes.Contains(e.stderr.tail, []byte(setting))
+}
+
+func daemonCLIRunCwd(info HTTPStoreInfo, requiresLocalFiles bool) (string, error) {
 	if info.Kind != HTTPStoreLocalDaemon {
+		if requiresLocalFiles {
+			return "", errors.New("this command uses local files and cannot run through a configured remote daemon; run it on the daemon host with --local")
+		}
 		return "", nil
 	}
 	cwd, err := os.Getwd()
@@ -94,14 +165,40 @@ func daemonCLIRunCwd(info HTTPStoreInfo) (string, error) {
 }
 
 func daemonCLIArgsFromCobra(cmd *cobra.Command, args []string) ([]string, error) {
+	return cobraCommandArgs(cmd, args, false)
+}
+
+func cobraCommandArgs(cmd *cobra.Command, args []string, includeRoot bool) ([]string, error) {
 	if cmd == nil {
 		return nil, errors.New("missing command")
 	}
-	runArgs := daemonCLICommandPath(cmd)
+	var runArgs []string
+	if includeRoot {
+		cmd.Root().PersistentFlags().VisitAll(func(flag *pflag.Flag) {
+			if flag.Changed {
+				runArgs = appendDaemonCLIFlag(runArgs, flag)
+			}
+		})
+	}
+	runArgs = append(runArgs, daemonCLICommandPath(cmd)...)
 
 	flags := make([]*pflag.Flag, 0)
 	cmd.Flags().Visit(func(flag *pflag.Flag) {
-		if isRootPersistentFlag(cmd, flag) && !loggingPassthroughFlags[flag.Name] {
+		if !flag.Changed {
+			return
+		}
+		if flag.Name == addAccountGrantDecidedFlag {
+			return
+		}
+		if includeRoot && isRootPersistentFlag(cmd, flag) {
+			return
+		}
+		// Forwarding strips root persistent flags except the logging flags,
+		// because the daemon re-resolves configuration from its own
+		// environment. The logging flags express per-invocation intent, so
+		// an explicit `msgvault --log-level debug <cmd>` reaches the
+		// daemon-spawned CLI subprocess.
+		if !includeRoot && isRootPersistentFlag(cmd, flag) && !clirun.IsLoggingFlag(flag.Name) {
 			return
 		}
 		flags = append(flags, flag)
@@ -113,6 +210,10 @@ func daemonCLIArgsFromCobra(cmd *cobra.Command, args []string) ([]string, error)
 		runArgs = appendDaemonCLIFlag(runArgs, flag)
 	}
 
+	if n := cmd.ArgsLenAtDash(); n >= 0 {
+		runArgs = append(append(runArgs, args[:n]...), "--")
+		args = args[n:]
+	}
 	runArgs = append(runArgs, args...)
 	return runArgs, nil
 }

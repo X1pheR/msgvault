@@ -39,7 +39,7 @@ func (meetingModeTextEngine) ListConversationMessages(
 }
 
 func (meetingModeTextEngine) TextSearch(
-	context.Context, string, int, int,
+	context.Context, string, *int64, int, int,
 ) ([]query.MessageSummary, error) {
 	return []query.MessageSummary{{ID: 99, Subject: "Old search result"}}, nil
 }
@@ -50,16 +50,29 @@ func (meetingModeTextEngine) GetTextStats(
 	return &query.TotalStats{MessageCount: 1}, nil
 }
 
+type restoredTimelineTextEngine struct {
+	meetingModeTextEngine
+
+	loads int
+}
+
+func (e *restoredTimelineTextEngine) ListConversationMessages(
+	context.Context, int64, query.TextFilter,
+) ([]query.MessageSummary, error) {
+	e.loads++
+	return []query.MessageSummary{{ID: 42, ConversationID: 701}}, nil
+}
+
 func TestNextModeCyclesThroughMeetings(t *testing.T) {
 	t.Run("with texts available", func(t *testing.T) {
-		assert.Equal(t, modeTexts, nextMode(modeEmail, true))
-		assert.Equal(t, modeMeetings, nextMode(modeTexts, true))
-		assert.Equal(t, modeEmail, nextMode(modeMeetings, true))
+		assert.Equal(t, modeTexts, nextMode(modeEmail, true, false))
+		assert.Equal(t, modeMeetings, nextMode(modeTexts, true, false))
+		assert.Equal(t, modeEmail, nextMode(modeMeetings, true, false))
 	})
 
 	t.Run("without texts available", func(t *testing.T) {
-		assert.Equal(t, modeMeetings, nextMode(modeEmail, false))
-		assert.Equal(t, modeEmail, nextMode(modeMeetings, false))
+		assert.Equal(t, modeMeetings, nextMode(modeEmail, false, false))
+		assert.Equal(t, modeEmail, nextMode(modeMeetings, false, false))
 	})
 }
 
@@ -79,22 +92,30 @@ func TestMeetingMessageFilter(t *testing.T) {
 }
 
 func TestMeetingAccountsExcludeUnrelatedSources(t *testing.T) {
+	assert := assert.New(t)
 	model := NewBuilder().WithAccounts(
 		query.AccountInfo{ID: 1, SourceType: "gmail", Identifier: "user@example.com"},
 		query.AccountInfo{ID: 2, SourceType: meetingSourceGranola, Identifier: "work-notes"},
 		query.AccountInfo{ID: 3, SourceType: meetingSourceCircleback, Identifier: "team-meetings"},
 		query.AccountInfo{ID: 4, SourceType: "teams", Identifier: "team-chat"},
 		query.AccountInfo{ID: 5, SourceType: meetingSourceImported, Identifier: "local-meetings"},
+		query.AccountInfo{ID: 6, SourceType: meetingSourceNotion, Identifier: "notion-notes"},
+		query.AccountInfo{ID: 7, SourceType: "muesli", Identifier: "mac"},
+		query.AccountInfo{ID: 8, SourceType: "twilio", Identifier: "twilio-calls"},
+		query.AccountInfo{ID: 9, SourceType: "chatwoot", Identifier: "https://chatwoot.example.com/accounts/3/inboxes/7", DisplayName: "Support inbox"},
+		query.AccountInfo{ID: 10, SourceType: "bland", Identifier: "bland-calls"},
 	).Build()
 
 	accounts := model.meetingAccounts()
 
-	require.Len(t, accounts, 3)
-	assert.Equal(t, []string{"work-notes", "team-meetings", "local-meetings"}, []string{
-		accounts[0].Identifier,
-		accounts[1].Identifier,
-		accounts[2].Identifier,
-	})
+	identifiers := make([]string, 0, len(accounts))
+	for _, account := range accounts {
+		identifiers = append(identifiers, account.Identifier)
+	}
+	assert.Equal([]string{"work-notes", "team-meetings", "local-meetings", "notion-notes", "mac", "twilio-calls", "https://chatwoot.example.com/accounts/3/inboxes/7", "bland-calls"}, identifiers)
+	assert.Equal("Twilio", model.meetingSourceLabel(8))
+	assert.Equal("Support inbox", model.meetingSourceLabel(9))
+	assert.Equal("Bland", model.meetingSourceLabel(10))
 }
 
 func TestMeetingImportedSourceLabelUsesDisplayNameAndFallbacks(t *testing.T) {
@@ -107,6 +128,20 @@ func TestMeetingImportedSourceLabelUsesDisplayNameAndFallbacks(t *testing.T) {
 	assert.Equal(t, "Imported Interviews", model.meetingSourceLabel(5))
 	assert.Equal(t, "second-stream", model.meetingSourceLabel(6))
 	assert.Equal(t, "Imported", model.meetingSourceLabel(7))
+}
+
+func TestPlaudMeetingSourceIsSelectableAndLabeled(t *testing.T) {
+	assert := assert.New(t)
+	account := query.AccountInfo{ID: 8, SourceType: "plaud", Identifier: "personal"}
+	model := NewBuilder().WithAccounts(account).WithSize(100, 24).Build()
+	model.mode = modeMeetings
+	model.loading = false
+
+	assert.Equal([]query.AccountInfo{account}, model.selectableAccounts())
+	assert.Equal("Plaud", model.meetingSourceLabel(account.ID))
+	assert.NotContains(stripANSI(model.renderView()), "No meeting sources configured")
+	model.openAccountSelector()
+	assert.Contains(stripANSI(model.renderAccountSelectorModal()), "personal")
 }
 
 func TestMeetingAccountSelectorUsesMeetingSources(t *testing.T) {
@@ -140,7 +175,7 @@ func TestMeetingAccountSelectionDoesNotReplaceEmailFilter(t *testing.T) {
 		query.AccountInfo{ID: 2, SourceType: meetingSourceGranola, Identifier: "work-notes"},
 	).Build()
 	model.mode = modeMeetings
-	model.accountFilter = &emailID
+	model.sourceScope = accountSourceScope(&emailID)
 	model.modal = modalAccountSelector
 	model.modalCursor = 1
 
@@ -148,8 +183,8 @@ func TestMeetingAccountSelectionDoesNotReplaceEmailFilter(t *testing.T) {
 
 	require.NotNil(updatedModel.meetingState.sourceID)
 	assert.Equal(int64(2), *updatedModel.meetingState.sourceID)
-	require.NotNil(updatedModel.accountFilter)
-	assert.Equal(emailID, *updatedModel.accountFilter)
+	require.NotNil(updatedModel.sourceScope.accountID)
+	assert.Equal(emailID, *updatedModel.sourceScope.accountID)
 }
 
 func TestMeetingAccountSelectionRerunsActiveSearchForNewSource(t *testing.T) {
@@ -491,6 +526,104 @@ func TestTextKeyTransitionKeepsRequestOwnerOnReturnedModel(t *testing.T) {
 	assert.False(updated.loading, "the real key transition completion must settle loading")
 }
 
+func TestReturningToTextsReloadsPreservedTimeline(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	textEngine := &restoredTimelineTextEngine{}
+	model := NewBuilder().Build()
+	model.mode = modeTexts
+	model.textEngine = textEngine
+	model.textState.level = textLevelTimeline
+	model.textState.selectedConvID = 701
+
+	pending := model.loadTextMessages()
+	model, _, _ = model.handleGlobalKeys(key('m'))
+	model = sendMsg(t, model, pending())
+	assert.Empty(model.textState.messages, "the completion from the parked generation is discarded")
+
+	var restore tea.Cmd
+	for range 2 {
+		var handled bool
+		model, restore, handled = model.handleGlobalKeys(key('m'))
+		require.True(handled)
+	}
+	require.Equal(modeTexts, model.mode)
+	for _, msg := range runBatchCommand(t, restore) {
+		model = sendMsg(t, model, msg)
+	}
+
+	require.Len(model.textState.messages, 1)
+	assert.Equal(int64(42), model.textState.messages[0].ID)
+	assert.Equal(2, textEngine.loads)
+}
+
+func TestReturningToTextsPreservesGlobalSearchTimeline(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	textEngine := &restoredTimelineTextEngine{}
+	model := NewBuilder().Build()
+	model.mode = modeTexts
+	model.textEngine = textEngine
+	model.textState.level = textLevelTimeline
+	model.textState.selectedConvID = 701
+	model.textState.globalSearchTimeline = true
+	model.textState.messages = []query.MessageSummary{{ID: 99, Subject: "Global result"}}
+
+	var restore tea.Cmd
+	for range 3 {
+		var handled bool
+		model, restore, handled = model.handleGlobalKeys(key('m'))
+		require.True(handled)
+	}
+	require.Equal(modeTexts, model.mode)
+	if restore != nil {
+		for _, msg := range runBatchCommand(t, restore) {
+			model = sendMsg(t, model, msg)
+		}
+	}
+
+	require.Len(model.textState.messages, 1)
+	assert.Equal(int64(99), model.textState.messages[0].ID)
+	assert.True(model.textState.globalSearchTimeline)
+	assert.Zero(textEngine.loads)
+}
+
+func TestReturningToTextsReloadsIncompleteDetail(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	requested := make([]int64, 0, 2)
+	engine := &querytest.MockEngine{}
+	engine.GetMessageFunc = func(_ context.Context, id int64) (*query.MessageDetail, error) {
+		requested = append(requested, id)
+		return &query.MessageDetail{ID: id, ConversationID: 701}, nil
+	}
+	model := New(engine, Options{TextEngine: meetingModeTextEngine{}})
+	model.mode = modeTexts
+	model.textState.level = textLevelDetail
+	model.textState.selectedConvID = 701
+	model.textState.selectedMessageID = 42
+
+	pending := model.loadTextMessage(42)
+	model, _, _ = model.handleGlobalKeys(key('m'))
+	model = sendMsg(t, model, pending())
+	assert.Nil(model.messageDetail, "the completion from the parked generation is discarded")
+
+	var restore tea.Cmd
+	for range 2 {
+		var handled bool
+		model, restore, handled = model.handleGlobalKeys(key('m'))
+		require.True(handled)
+	}
+	require.Equal(modeTexts, model.mode)
+	for _, msg := range runBatchCommand(t, restore) {
+		model = sendMsg(t, model, msg)
+	}
+
+	require.NotNil(model.messageDetail)
+	assert.Equal(int64(42), model.messageDetail.ID)
+	assert.Equal([]int64{42, 42}, requested)
+}
+
 func runBatchCommand(t *testing.T, cmd tea.Cmd) []tea.Msg {
 	t.Helper()
 	require.NotNil(t, cmd)
@@ -751,7 +884,7 @@ func TestModeSwitchScopesPreviousModeCompletions(t *testing.T) {
 		message func(Model) tea.Msg
 	}{
 		{
-			name: "email",
+			name: emailMessageType,
 			mode: modeEmail,
 			message: func(model Model) tea.Msg {
 				return dataLoadedMsg{
@@ -1281,4 +1414,16 @@ func TestModeKeyReachesMeetings(t *testing.T) {
 		assert.True(t, handled)
 		assert.Equal(t, modeMeetings, updated.mode)
 	})
+}
+
+func TestOmiMeetingAccounts(t *testing.T) {
+	assert := assert.New(t)
+	model := NewBuilder().WithAccounts(query.AccountInfo{ID: 11, SourceType: "omi", Identifier: "omi-work"}).WithSize(100, 24).Build()
+	accounts := model.meetingAccounts()
+	require.Len(t, accounts, 1)
+	assert.Equal("omi-work", accounts[0].Identifier)
+	assert.Equal("Omi", model.meetingSourceLabel(11))
+	sourceID := int64(11)
+	model.meetingState.sourceID = &sourceID
+	assert.Contains(stripANSI(model.meetingHeaderView()), "[Meetings] - Omi")
 }

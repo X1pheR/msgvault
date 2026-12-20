@@ -5,14 +5,20 @@ package sqlitevec
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"math"
 	"sort"
 	"strings"
+	"time"
 
+	"go.kenn.io/kit/search/rrf"
+
+	"go.kenn.io/msgvault/internal/identityindex"
 	"go.kenn.io/msgvault/internal/query"
+	"go.kenn.io/msgvault/internal/search"
+	"go.kenn.io/msgvault/internal/sqliteutil"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/vector"
 )
@@ -20,7 +26,140 @@ import (
 // Compile-time check that *Backend satisfies vector.FusingBackend.
 var _ vector.FusingBackend = (*Backend)(nil)
 
-// FusedSearch runs the single-query hybrid CTE (spec §5.3) by opening a
+// FusedSearch uses the bounded accelerator path when a ready Vec1 index is
+// available, otherwise it retains the exact fused query.
+func (b *Backend) FusedSearch(ctx context.Context, req vector.FusedRequest) ([]vector.FusedHit, vector.SearchMetadata, error) {
+	release, err := b.acquirePolicyPublication(ctx, nil)
+	if err != nil {
+		return nil, vector.SearchMetadata{}, err
+	}
+	defer release()
+
+	metadata := vector.SearchMetadata{}
+	if len(req.QueryVec) > 0 {
+		vectorHits, searchMeta, err := b.searchAccelerator(
+			ctx, req.Generation, req.QueryVec, req.KPerSignal+1, req.Filter,
+		)
+		if err != nil {
+			return nil, searchMeta, normalizeContextErr(ctx, err)
+		}
+		metadata = searchMeta
+		if metadata.Accelerator == acceleratorKind || metadata.Accelerator == "exact-filter" {
+			return b.fuseSignals(ctx, req, vectorHits, metadata)
+		}
+		if metadata.Accelerator == "" {
+			metadata.Accelerator = "exact"
+		}
+		if req.Filter.IsEmpty() && req.KPerSignal > 0 {
+			// Exact vector search already handles chunk collapse and deleted
+			// messages using bounded hit lookups. Reuse it rather than build
+			// the entire live-message population inside the fused SQL query.
+			vectorHits, err = b.searchExact(ctx, req.Generation, req.QueryVec, req.KPerSignal+1, req.Filter)
+			if err != nil {
+				return nil, metadata, normalizeContextErr(ctx, err)
+			}
+			return b.fuseSignals(ctx, req, vectorHits, metadata)
+		}
+	}
+	omission := candidateOmission{requestedLimit: req.Limit}
+	hits, saturated, err := b.fusedSearchExact(ctx, req, &omission)
+	metadata.PoolSaturated = saturated
+	metadata.CandidatePoolOmitted = omission.omitted
+	return hits, metadata, normalizeContextErr(ctx, err)
+}
+
+func (b *Backend) fuseSignals(
+	ctx context.Context,
+	req vector.FusedRequest,
+	vectorHits []vector.Hit,
+	metadata vector.SearchMetadata,
+) ([]vector.FusedHit, vector.SearchMetadata, error) {
+	poolLimit := max(req.KPerSignal, 0)
+	vectorOverflow := len(vectorHits) > poolLimit
+	vectorSaturated := metadata.PoolSaturated || vectorOverflow
+	if vectorOverflow {
+		vectorHits = vectorHits[:poolLimit]
+	}
+
+	omission := candidateOmission{vectorOverflow: vectorOverflow, requestedLimit: req.Limit}
+	for _, hit := range vectorHits {
+		omission.vectorIDs = append(omission.vectorIDs, hit.MessageID)
+	}
+	var bm25Hits []vector.FusedHit
+	bm25Saturated := false
+	if len(req.FTSTerms) > 0 {
+		bm25Request := req
+		bm25Request.QueryVec = nil
+		bm25Request.Limit = poolLimit
+		bm25Request.SubjectBoost = 1
+		bm25Request.SubjectTerms = nil
+		var err error
+		bm25Hits, bm25Saturated, err = b.fusedSearchExact(ctx, bm25Request, &omission)
+		if err != nil {
+			return nil, vector.SearchMetadata{}, err
+		}
+	}
+
+	byMessage := make(map[int64]vector.FusedHit, len(bm25Hits)+len(vectorHits))
+	lexicalKeys := make([]int64, len(bm25Hits))
+	semanticKeys := make([]int64, len(vectorHits))
+	for i, hit := range bm25Hits {
+		lexicalKeys[i] = hit.MessageID
+		hit.VectorScore = math.NaN()
+		byMessage[hit.MessageID] = hit
+	}
+	for i, vectorHit := range vectorHits {
+		semanticKeys[i] = vectorHit.MessageID
+		hit, exists := byMessage[vectorHit.MessageID]
+		if !exists {
+			hit = vector.FusedHit{MessageID: vectorHit.MessageID, BM25Score: math.NaN()}
+		}
+		hit.VectorScore = vectorHit.Score
+		byMessage[vectorHit.MessageID] = hit
+	}
+	// Kit receives only identities. NaN means a missing signal in MsgVault's
+	// result contract, and must not become a shared fusion score or key.
+	fused, err := rrf.Fuse(float64(req.RRFK), []rrf.Leg[int64]{
+		{Name: "lexical", Weight: 1, Keys: lexicalKeys},
+		{Name: "semantic", Weight: 1, Keys: semanticKeys},
+	})
+	if err != nil {
+		return nil, vector.SearchMetadata{}, fmt.Errorf("fuse search signals: %w", err)
+	}
+	hits := make([]vector.FusedHit, len(fused))
+	for i, result := range fused {
+		hit := byMessage[result.Key]
+		hit.RRFScore = result.Score
+		hits[i] = hit
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].RRFScore != hits[j].RRFScore {
+			return hits[i].RRFScore > hits[j].RRFScore
+		}
+		return hits[i].MessageID < hits[j].MessageID
+	})
+	if req.SubjectBoost > 1 && len(req.SubjectTerms) > 0 {
+		b.applySubjectBoost(ctx, hits, req.SubjectTerms, req.SubjectBoost)
+	}
+	if len(hits) > req.Limit {
+		hits = hits[:req.Limit]
+	}
+	metadata.CandidatePoolOmitted = omission.omitted
+	if len(req.FTSTerms) == 0 {
+		metadata.CandidatePoolOmitted = vectorOverflow && req.Limit >= len(vectorHits)
+	}
+	metadata.PoolSaturated = bm25Saturated || vectorSaturated
+	return hits, metadata, nil
+}
+
+type candidateOmission struct {
+	vectorIDs      []int64
+	vectorOverflow bool
+	requestedLimit int
+	omitted        bool
+}
+
+// fusedSearchExact runs the single-query hybrid CTE (spec §5.3) by opening a
 // fresh connection to the main msgvault.db with vectors.db ATTACHed.
 // Filters resolve at the Go layer.
 //
@@ -29,7 +168,10 @@ var _ vector.FusingBackend = (*Backend)(nil)
 // (BM25 via LIMIT KPerSignal+1, ANN via k=KPerSignal+1) and trimmed to
 // KPerSignal before fusion. The extra "probe" row exists only so the
 // outer query can report whether the pool was full on either side.
-func (b *Backend) FusedSearch(ctx context.Context, req vector.FusedRequest) ([]vector.FusedHit, bool, error) {
+func (b *Backend) fusedSearchExact(ctx context.Context, req vector.FusedRequest, omission *candidateOmission) ([]vector.FusedHit, bool, error) {
+	if err := vector.ValidateFilter(req.Filter); err != nil {
+		return nil, false, err
+	}
 	if req.QueryVec == nil && len(req.FTSTerms) == 0 {
 		return nil, false, errors.New("FusedSearch: neither vector nor FTS query provided")
 	}
@@ -58,18 +200,58 @@ func (b *Backend) FusedSearch(ctx context.Context, req vector.FusedRequest) ([]v
 	if err != nil {
 		return nil, false, err
 	}
+	hasListID := false
+	if len(req.Filter.ListIDSubstrings) > 0 || len(req.Filter.ListIDExactGroups) > 0 || req.Filter.ListID != "" {
+		hasListID, err = sqliteColumnExists(ctx, conn, "messages", "list_id")
+		if err != nil {
+			return nil, false, err
+		}
+		if !hasListID {
+			return nil, false, errors.New(listIDSchemaRequiredErrorText)
+		}
+	}
 
+	messageIDs, err := idsToJSON(req.Filter.MessageIDs)
+	if err != nil {
+		return nil, false, fmt.Errorf("encode message_ids: %w", err)
+	}
 	sourceIDs, err := idsToJSON(req.Filter.SourceIDs)
 	if err != nil {
 		return nil, false, fmt.Errorf("encode source_ids: %w", err)
 	}
-	messageTypes, err := stringsToJSON(req.Filter.MessageTypes)
+	var conversationIDs sql.NullString
+	conversationSQL := ""
+	if len(req.Filter.ConversationIDs) > 0 {
+		conversationIDs, err = idsToJSON(req.Filter.ConversationIDs)
+		if err != nil {
+			return nil, false, fmt.Errorf("encode conversation_ids: %w", err)
+		}
+		conversationSQL = `AND m.conversation_id IN (SELECT value FROM json_each(:conversation_ids))`
+	}
+	var exactMessageTypes []string
+	includeLegacyEmail := false
+	for _, value := range req.Filter.MessageTypes {
+		if strings.EqualFold(value, "email") {
+			includeLegacyEmail = true
+		} else {
+			exactMessageTypes = append(exactMessageTypes, value)
+		}
+	}
+	messageTypes, err := stringsToJSON(exactMessageTypes)
 	if err != nil {
 		return nil, false, fmt.Errorf("encode message_types: %w", err)
 	}
 	senderGroupSQL, senderGroupArgs, err := senderGroupClauses(req.Filter.SenderGroups)
 	if err != nil {
 		return nil, false, fmt.Errorf("encode sender_groups: %w", err)
+	}
+	senderExactGroupSQL, senderExactGroupArgs, err := senderExactGroupClauses(req.Filter.SenderExactGroups)
+	if err != nil {
+		return nil, false, fmt.Errorf("encode sender_exact_groups: %w", err)
+	}
+	recipientAnyGroupSQL, recipientAnyGroupArgs, err := recipientAnyGroupClauses(req.Filter.RecipientAnyGroups)
+	if err != nil {
+		return nil, false, fmt.Errorf("encode recipient_any_groups: %w", err)
 	}
 	toGroupSQL, toGroupArgs, err := recipientGroupClauses("to", req.Filter.ToGroups)
 	if err != nil {
@@ -91,15 +273,12 @@ func (b *Backend) FusedSearch(ctx context.Context, req vector.FusedRequest) ([]v
 	if req.Filter.HasAttachment != nil {
 		hasAttachment = sql.NullBool{Valid: true, Bool: *req.Filter.HasAttachment}
 	}
-	// Format date bounds with the canonical SQLite datetime layout used
-	// elsewhere in the repo so boundary comparisons on the text sent_at
-	// column agree with the existing SQLite query paths.
 	var after, before sql.NullString
 	if req.Filter.After != nil {
-		after = sql.NullString{Valid: true, String: req.Filter.After.Format(sqliteDatetimeFormat)}
+		after = sql.NullString{Valid: true, String: req.Filter.After.UTC().Format(time.RFC3339Nano)}
 	}
 	if req.Filter.Before != nil {
-		before = sql.NullString{Valid: true, String: req.Filter.Before.Format(sqliteDatetimeFormat)}
+		before = sql.NullString{Valid: true, String: req.Filter.Before.UTC().Format(time.RFC3339Nano)}
 	}
 	var largerThan, smallerThan sql.NullInt64
 	if req.Filter.LargerThan != nil {
@@ -117,11 +296,35 @@ func (b *Backend) FusedSearch(ctx context.Context, req vector.FusedRequest) ([]v
 		for i, term := range req.Filter.SubjectSubstrings {
 			patterns[i] = "%" + escapeLikeSubject(term) + "%"
 		}
-		buf, err := json.Marshal(patterns)
+		buf, err := json.Marshal(patterns, json.Deterministic(true))
 		if err != nil {
 			return nil, false, fmt.Errorf("encode subject patterns: %w", err)
 		}
 		subjectPatterns = sql.NullString{Valid: true, String: string(buf)}
+	}
+	var listIDPatterns sql.NullString
+	if len(req.Filter.ListIDSubstrings) > 0 {
+		patterns := make([]string, len(req.Filter.ListIDSubstrings))
+		for i, term := range req.Filter.ListIDSubstrings {
+			patterns[i] = "%" + escapeLikeSubject(term) + "%"
+		}
+		buf, err := json.Marshal(patterns, json.Deterministic(true))
+		if err != nil {
+			return nil, false, fmt.Errorf("encode list id patterns: %w", err)
+		}
+		listIDPatterns = sql.NullString{Valid: true, String: string(buf)}
+	}
+	var exactListID sql.NullString
+	if req.Filter.ListID != "" {
+		exactListID = sql.NullString{Valid: true, String: req.Filter.ListID}
+	}
+	var exactListIDGroups sql.NullString
+	if len(req.Filter.ListIDExactGroups) > 0 {
+		buf, err := json.Marshal(req.Filter.ListIDExactGroups, json.Deterministic(true))
+		if err != nil {
+			return nil, false, fmt.Errorf("encode exact list id groups: %w", err)
+		}
+		exactListIDGroups = sql.NullString{Valid: true, String: string(buf)}
 	}
 
 	vecTable := "vec." + VectorTableName(dim)
@@ -143,41 +346,144 @@ func (b *Backend) FusedSearch(ctx context.Context, req vector.FusedRequest) ([]v
 	//     this further when the initial multiplier under-shoots.
 	//   - K+1 probe: the trailing +1 (kPlus1) lets ann_used report
 	//     saturation when the pool runs full, identical to the BM25 side.
-	chunkK := kPlus1 * chunkOverfetchFactor
+	knnLimit := b.vec0KNNLimit()
+	chunkK := min(kPlus1*chunkOverfetchFactor, knnLimit)
 
 	// filterWhere is the WHERE clause shared by both the chunk-ceiling
 	// pre-query and the `filtered` CTE inside the fused query: this
 	// guarantees the ceiling's "is this message included" predicate
 	// stays bit-for-bit aligned with the live one without forcing
 	// callers (or the test suite) to keep two copies in sync.
-	messageTypeSQL := `AND (:message_types IS NULL OR 0)`
+	messageTypeSQL := `AND (:message_type_filter = 0 OR :include_legacy_email = 1)`
 	if hasMessageType {
-		messageTypeSQL = `AND (:message_types IS NULL OR m.message_type IN (SELECT value FROM json_each(:message_types)))`
+		messageTypeSQL = `AND (
+			:message_type_filter = 0
+			OR m.message_type IN (SELECT value FROM json_each(:message_types))
+			OR (:include_legacy_email = 1 AND (m.message_type = 'email' OR m.message_type IS NULL OR m.message_type = ''))
+		)`
+	}
+	listIDSQL := ""
+	if hasListID {
+		listIDSQL = fmt.Sprintf(`AND (:list_id IS NULL OR %s(m.list_id) = %s(:list_id))
+		AND (:list_id_patterns IS NULL OR NOT EXISTS (
+			SELECT 1 FROM json_each(:list_id_patterns) lp
+			 WHERE m.list_id IS NULL OR %s(m.list_id) NOT LIKE %s(lp.value) ESCAPE '\'))
+		AND (:list_id_exact_groups IS NULL OR NOT EXISTS (
+			SELECT 1 FROM json_each(:list_id_exact_groups) lg
+			 WHERE NOT EXISTS (
+				SELECT 1 FROM json_each(lg.value) lv
+				 WHERE %s(m.list_id) = %s(lv.value))))`,
+			sqliteutil.UnicodeLowerFunction, sqliteutil.UnicodeLowerFunction,
+			sqliteutil.UnicodeLowerFunction, sqliteutil.UnicodeLowerFunction,
+			sqliteutil.UnicodeLowerFunction, sqliteutil.UnicodeLowerFunction)
+	}
+
+	filenameSQL := ""
+	var filenamePatterns string
+	if len(req.Filter.FilenameSubstrings) > 0 {
+		patterns := make([]string, len(req.Filter.FilenameSubstrings))
+		for i, term := range req.Filter.FilenameSubstrings {
+			patterns[i] = "%" + escapeLikeSubject(term) + "%"
+		}
+		buf, err := json.Marshal(patterns, json.Deterministic(true))
+		if err != nil {
+			return nil, false, fmt.Errorf("encode filename filters: %w", err)
+		}
+		filenamePatterns = string(buf)
+		filenameSQL = fmt.Sprintf(`AND NOT EXISTS (SELECT 1 FROM json_each(:filename_patterns) fp WHERE NOT EXISTS (SELECT 1 FROM attachments fa WHERE fa.message_id = m.id AND %s(fa.filename) LIKE %s(fp.value) ESCAPE '\'))`, sqliteutil.UnicodeLowerFunction, sqliteutil.UnicodeLowerFunction)
 	}
 
 	filterWhere := fmt.Sprintf(`%s
+       AND (:message_ids IS NULL OR m.id IN (SELECT value FROM json_each(:message_ids)))
        AND (:source_ids IS NULL OR m.source_id IN (SELECT value FROM json_each(:source_ids)))
+	   %s
        %s
        %s
        %s
        %s
        %s
+	   %s
+	   %s
        AND (:has_attachment IS NULL OR m.has_attachments = :has_attachment)
-       AND (:after IS NULL OR m.sent_at >= :after)
-       AND (:before IS NULL OR m.sent_at < :before)
+       AND (:after IS NULL OR julianday(m.sent_at) >= julianday(:after))
+       AND (:before IS NULL OR julianday(m.sent_at) < julianday(:before))
        AND (:larger_than IS NULL OR m.size_estimate > :larger_than)
        AND (:smaller_than IS NULL OR m.size_estimate < :smaller_than)
        AND (:subject_patterns IS NULL OR NOT EXISTS (
              SELECT 1 FROM json_each(:subject_patterns) sp
               WHERE m.subject IS NULL OR m.subject NOT LIKE sp.value ESCAPE '\'))
-       %s`,
-		store.LiveMessagesWhere("m", true), messageTypeSQL, senderGroupSQL, toGroupSQL, ccGroupSQL, bccGroupSQL, labelGroupSQL)
+	   %s
+	   %s`,
+		b.liveMessageWhere("m"), conversationSQL, messageTypeSQL, senderGroupSQL, senderExactGroupSQL,
+		recipientAnyGroupSQL, toGroupSQL, ccGroupSQL, bccGroupSQL, labelGroupSQL, listIDSQL+"\n"+filenameSQL)
+	var senderArgs []any
+	var senderSQL strings.Builder
+	for _, term := range req.Filter.SenderTerms {
+		predicate, _, args := search.SenderLookup(term, (&store.SQLiteDialect{}).UnicodeLowerExpression, "messages", "message_recipients", "participants", "m")
+		for _, arg := range args {
+			name := fmt.Sprintf("sender_term_%d", len(senderArgs))
+			senderArgs = append(senderArgs, sql.Named(name, arg))
+			predicate = strings.Replace(predicate, "?", ":"+name, 1)
+		}
+		senderSQL.WriteString(" AND " + predicate)
+	}
+	filterWhere += senderSQL.String()
+	if req.Filter.SenderDomain != "" {
+		filterWhere += " AND " + search.SenderDomainCondition(":sender_domain")
+		senderArgs = append(senderArgs, sql.Named("sender_domain", req.Filter.SenderDomain))
+	}
+	embeddingFreshSQL := ""
+	if b.policyStore != nil {
+		embeddingFreshSQL = `AND EXISTS (
+			SELECT 1 FROM messages m
+			 WHERE m.id = ve.message_id
+			   AND ve.embedding_revision = m.embedding_revision
+		)`
+	}
+	var accountArgs []any
+	if clauses := search.AccountScopeConditionsBound(req.Filter.AccountScopes, "m", func(v any) string {
+		name := fmt.Sprintf("account_scope_%d", len(accountArgs))
+		accountArgs = append(accountArgs, sql.Named(name, v))
+		return ":" + name
+	}); len(clauses) > 0 {
+		filterWhere += " AND " + strings.Join(clauses, " AND ")
+	}
 
-	// buildQuery interpolates a fresh query string for a given chunkK,
-	// so the widening loop below can re-issue the fused CTE with a
-	// growing ANN over-fetch when the first pass collapses to fewer
-	// than KPerSignal distinct messages after GROUP BY.
-	buildQuery := func(currentChunkK int) string {
+	// buildQuery interpolates a fresh query string for a given chunkK (or
+	// exact direct L2 scoring when directDistance is true), so the widening
+	// loop below can re-issue the fused CTE with a growing ANN over-fetch
+	// and fall back to exact direct scoring when vec0's KNN chunk cap leaves
+	// the requested ANN message pool incomplete.
+	buildQuery := func(currentChunkK int, directDistance bool) string {
+		annChunksCTE := fmt.Sprintf(`
+    SELECT ve.message_id, MIN(v.distance) AS vec_dist
+      FROM %s v
+      JOIN vec.embeddings ve ON ve.embedding_id = v.embedding_id
+     WHERE :query_vec IS NOT NULL
+       AND v.generation_id = :gen
+       AND v.embedding_id IN (
+            SELECT ve.embedding_id FROM vec.embeddings ve
+             WHERE ve.generation_id = :gen
+               AND ve.message_id IN (SELECT id FROM filtered)
+               %s
+       )
+       AND v.embedding MATCH :query_vec
+       AND k = %d
+     GROUP BY ve.message_id`, vecTable, embeddingFreshSQL, currentChunkK)
+		if directDistance {
+			annChunksCTE = fmt.Sprintf(`
+    SELECT ve.message_id, MIN(vec_distance_L2(v.embedding, :query_vec)) AS vec_dist
+      FROM vec.embeddings ve
+      JOIN %s v ON v.embedding_id = ve.embedding_id
+     WHERE :query_vec IS NOT NULL
+       AND ve.generation_id = :gen
+       AND v.generation_id = :gen
+       AND ve.message_id IN (SELECT id FROM filtered)
+       %s
+     GROUP BY ve.message_id
+     ORDER BY vec_dist ASC, ve.message_id ASC
+     LIMIT %d`, vecTable, embeddingFreshSQL, kPlus1)
+		}
 		return fmt.Sprintf(`
 WITH
   filtered AS (
@@ -198,24 +504,11 @@ WITH
   bm25_used AS (
     SELECT * FROM bm25 WHERE rnk <= %d
   ),
-  ann_chunks AS (
-    SELECT ve.message_id, MIN(v.distance) AS vec_dist
-      FROM %s v
-      JOIN vec.embeddings ve ON ve.embedding_id = v.embedding_id
-     WHERE :query_vec IS NOT NULL
-       AND v.generation_id = :gen
-       AND v.embedding_id IN (
-            SELECT embedding_id FROM vec.embeddings
-             WHERE generation_id = :gen
-               AND message_id IN (SELECT id FROM filtered)
-       )
-       AND v.embedding MATCH :query_vec
-       AND k = %d
-     GROUP BY ve.message_id
+  ann_chunks AS (%s
   ),
   ann AS (
     SELECT message_id, vec_dist,
-           ROW_NUMBER() OVER (ORDER BY vec_dist) AS rnk
+           ROW_NUMBER() OVER (ORDER BY vec_dist, message_id) AS rnk
       FROM ann_chunks
   ),
   ann_used AS (
@@ -229,14 +522,29 @@ WITH
            CASE WHEN v.vec_dist IS NULL THEN NULL ELSE 1.0 - v.vec_dist END AS vector_score
       FROM bm25_used b
       FULL OUTER JOIN ann_used v USING (message_id)
+  ),
+  retained AS (
+    SELECT message_id FROM fused
+    UNION SELECT value FROM json_each(:retained_vector_ids)
   )
 SELECT message_id, rrf_score, bm25_score, vector_score,
        (SELECT COUNT(*) FROM bm25) AS bm25_pool_size,
-       (SELECT COUNT(*) FROM ann)  AS ann_pool_size
-  FROM fused
+       (SELECT COUNT(*) FROM ann)  AS ann_pool_size,
+       CASE WHEN :requested_limit >= (SELECT COUNT(*) FROM retained) THEN
+         (CASE WHEN (SELECT COUNT(*) FROM bm25) > %d THEN EXISTS (
+           SELECT 1 FROM messages_fts fts JOIN filtered f ON f.id = fts.rowid
+            WHERE :fts_query IS NOT NULL AND messages_fts MATCH :fts_query
+              AND fts.rowid NOT IN (SELECT message_id FROM retained)
+         ) ELSE 0 END) OR (CASE WHEN (SELECT COUNT(*) FROM ann) > %d OR :vector_overflow THEN EXISTS (
+           SELECT 1 FROM vec.embeddings e
+            WHERE e.generation_id = :gen AND e.message_id IN (SELECT id FROM filtered)
+              AND e.message_id NOT IN (SELECT message_id FROM retained)
+         ) ELSE 0 END)
+       ELSE 0 END AS candidate_omitted
+  FROM (SELECT 1) LEFT JOIN fused ON TRUE
  ORDER BY rrf_score DESC, message_id ASC
  LIMIT :limit
-`, filterWhere, kPlus1, req.KPerSignal, vecTable, currentChunkK, req.KPerSignal)
+`, filterWhere, kPlus1, req.KPerSignal, annChunksCTE, req.KPerSignal, req.KPerSignal, req.KPerSignal)
 	}
 
 	var queryVecArg any
@@ -276,8 +584,18 @@ SELECT message_id, rrf_score, bm25_score, vector_score,
 	// which it references) — the go-sqlite3 driver rejects extra
 	// named binds when its placeholder count check fails.
 	filterArgs := []any{
+		sql.Named("message_ids", messageIDs),
 		sql.Named("source_ids", sourceIDs),
-		sql.Named("message_types", messageTypes),
+	}
+	if conversationIDs.Valid {
+		filterArgs = append(filterArgs, sql.Named("conversation_ids", conversationIDs))
+	}
+	if hasMessageType {
+		filterArgs = append(filterArgs, sql.Named("message_types", messageTypes))
+	}
+	filterArgs = append(filterArgs,
+		sql.Named("message_type_filter", len(req.Filter.MessageTypes) > 0),
+		sql.Named("include_legacy_email", includeLegacyEmail),
 		sql.Named("has_attachment", hasAttachment),
 		sql.Named("after", after),
 		sql.Named("before", before),
@@ -285,12 +603,27 @@ SELECT message_id, rrf_score, bm25_score, vector_score,
 		sql.Named("smaller_than", smallerThan),
 		sql.Named("subject_patterns", subjectPatterns),
 		sql.Named("gen", int64(req.Generation)),
+	)
+	if hasListID {
+		filterArgs = append(filterArgs,
+			sql.Named("list_id", exactListID),
+			sql.Named("list_id_patterns", listIDPatterns),
+			sql.Named("list_id_exact_groups", exactListIDGroups),
+		)
 	}
+	if filenameSQL != "" {
+		filterArgs = append(filterArgs, sql.Named("filename_patterns", filenamePatterns))
+	}
+
 	filterArgs = append(filterArgs, senderGroupArgs...)
+	filterArgs = append(filterArgs, senderArgs...)
+	filterArgs = append(filterArgs, senderExactGroupArgs...)
+	filterArgs = append(filterArgs, recipientAnyGroupArgs...)
 	filterArgs = append(filterArgs, toGroupArgs...)
 	filterArgs = append(filterArgs, ccGroupArgs...)
 	filterArgs = append(filterArgs, bccGroupArgs...)
 	filterArgs = append(filterArgs, labelGroupArgs...)
+	filterArgs = append(filterArgs, accountArgs...)
 
 	// Two ceilings bound the widening loop. The generation-wide
 	// chunkCeiling is the hard upper bound on currentChunkK so the
@@ -325,13 +658,20 @@ SELECT message_id, rrf_score, bm25_score, vector_score,
 	// Query-specific named args: only the main fused query
 	// references these. Concatenated onto filterArgs at the end so
 	// both args slices share storage for the filter-side names.
-	args := make([]any, 0, len(filterArgs)+4)
+	retainedIDs, err := idsToJSON(omission.vectorIDs)
+	if err != nil {
+		return nil, false, fmt.Errorf("encode retained vector IDs: %w", err)
+	}
+	args := make([]any, 0, len(filterArgs)+7)
 	args = append(args, filterArgs...)
 	args = append(args,
 		sql.Named("fts_query", ftsArg),
 		sql.Named("query_vec", queryVecArg),
 		sql.Named("rrf_k", req.RRFK),
 		sql.Named("limit", sqlLimit),
+		sql.Named("retained_vector_ids", retainedIDs),
+		sql.Named("vector_overflow", omission.vectorOverflow),
+		sql.Named("requested_limit", omission.requestedLimit),
 	)
 
 	// Loop the fused query with growing chunkK until either the ANN
@@ -353,8 +693,8 @@ SELECT message_id, rrf_score, bm25_score, vector_score,
 	// that `defer rows.Close()` runs at the end of each iteration rather
 	// than accumulating until FusedSearch returns (the loop reuses a
 	// fresh *sql.Rows on every pass).
-	runFusedQuery := func() error {
-		query := buildQuery(chunkK)
+	runFusedQuery := func(directDistance bool) error {
+		query := buildQuery(chunkK, directDistance)
 		rows, err := conn.QueryContext(ctx, query, args...)
 		if err != nil {
 			return fmt.Errorf("fused query: %w", err)
@@ -365,16 +705,17 @@ SELECT message_id, rrf_score, bm25_score, vector_score,
 		// bm25_pool_size and ann_pool_size are correlated subqueries
 		// that evaluate to the same value on every row of the result.
 		// We only need them once, so capture from the first row.
-		// When the result set is empty, both pools are empty by
-		// construction (fused = bm25_used FULL OUTER JOIN ann_used,
-		// both capped at KPerSignal), so default-zero is correct.
+		// A metadata-only row preserves omission evidence when the lexical
+		// leg is empty and fuseSignals supplied retained vector identities.
 		bm25PoolSize, annPoolSize = 0, 0
 		poolSizeRead := false
 		for rows.Next() {
 			var h vector.FusedHit
+			var messageID sql.NullInt64
+			var rrfScore sql.NullFloat64
 			var bm, vec sql.NullFloat64
 			var bmPool, annPool int
-			if err := rows.Scan(&h.MessageID, &h.RRFScore, &bm, &vec, &bmPool, &annPool); err != nil {
+			if err := rows.Scan(&messageID, &rrfScore, &bm, &vec, &bmPool, &annPool, &omission.omitted); err != nil {
 				return fmt.Errorf("scan fused hit: %w", err)
 			}
 			if !poolSizeRead {
@@ -382,6 +723,10 @@ SELECT message_id, rrf_score, bm25_score, vector_score,
 				annPoolSize = annPool
 				poolSizeRead = true
 			}
+			if !messageID.Valid {
+				continue
+			}
+			h.MessageID, h.RRFScore = messageID.Int64, rrfScore.Float64
 			h.BM25Score = math.NaN()
 			if bm.Valid {
 				h.BM25Score = bm.Float64
@@ -398,9 +743,16 @@ SELECT message_id, rrf_score, bm25_score, vector_score,
 		return nil
 	}
 
+	useDirectDistance := req.QueryVec != nil && kPlus1 > knnLimit && filteredMessageCeiling > knnLimit
 	for {
-		if err := runFusedQuery(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return nil, false, err
+		}
+		if err := runFusedQuery(useDirectDistance); err != nil {
+			return nil, false, err
+		}
+		if useDirectDistance {
+			break
 		}
 
 		// Decide whether to widen. Only the ANN side benefits — the
@@ -417,9 +769,18 @@ SELECT message_id, rrf_score, bm25_score, vector_score,
 			chunkK >= chunkCeiling {
 			break
 		}
-		next := min(chunkK*2, chunkCeiling)
+		if chunkK >= knnLimit {
+			// vec0 KNN cannot fetch more than knnLimit chunks, yet the ANN
+			// pool is still incomplete. Fall back to exact direct L2 scoring
+			// over the filtered embeddings so RRF ranking, pagination,
+			// saturation, and candidate-omission reporting stay exact.
+			useDirectDistance = true
+			continue
+		}
+		next := min(chunkK*2, chunkCeiling, knnLimit)
 		if next == chunkK {
-			break
+			useDirectDistance = true
+			continue
 		}
 		chunkK = next
 	}
@@ -446,7 +807,11 @@ func (b *Backend) openFusedConn(ctx context.Context) (*sql.DB, error) {
 	if b.mainPath == "" {
 		return nil, errors.New("FusedSearch requires MainPath in Options")
 	}
-	conn, err := sql.Open(DriverName(), b.mainPath)
+	mainDSN, err := normalizeFusedMainDSN(b.mainPath)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := sql.Open(DriverName(), mainDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open main for fused: %w", err)
 	}
@@ -461,6 +826,14 @@ func (b *Backend) openFusedConn(ctx context.Context) (*sql.DB, error) {
 	return conn, nil
 }
 
+func normalizeFusedMainDSN(mainPath string) (string, error) {
+	normalized, _, err := sqliteutil.ResolveDSN(mainPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve main database path for fused search: %w", err)
+	}
+	return normalized, nil
+}
+
 // idsToJSON encodes an int64 slice as a JSON array for the json_each
 // pattern used in the fused CTE. Returns a NULL NullString when the
 // slice is empty, so the SQL can short-circuit with IS NULL.
@@ -468,7 +841,7 @@ func idsToJSON(ids []int64) (sql.NullString, error) {
 	if len(ids) == 0 {
 		return sql.NullString{}, nil
 	}
-	buf, err := json.Marshal(ids)
+	buf, err := json.Marshal(ids, json.Deterministic(true))
 	if err != nil {
 		return sql.NullString{}, fmt.Errorf("marshal ids: %w", err)
 	}
@@ -480,7 +853,7 @@ func stringsToJSON(values []string) (sql.NullString, error) {
 	if len(values) == 0 {
 		return sql.NullString{}, nil
 	}
-	buf, err := json.Marshal(values)
+	buf, err := json.Marshal(values, json.Deterministic(true))
 	if err != nil {
 		return sql.NullString{}, fmt.Errorf("marshal strings: %w", err)
 	}
@@ -552,6 +925,65 @@ func senderGroupClauses(groups [][]int64) (string, []any, error) {
                AND mr.recipient_type = 'from'
                AND mr.participant_id IN (SELECT value FROM json_each(:%s)))`,
 			paramName)
+		args = append(args, sql.Named(paramName, js))
+	}
+	return sb.String(), args, nil
+}
+
+// senderExactGroupClauses matches an exact structured sender against either
+// the canonical from-recipient rows or messages.sender_id. The latter keeps
+// WhatsApp/chat senders aligned with query.MessageFilter.
+func senderExactGroupClauses(groups [][]int64) (string, []any, error) {
+	if len(groups) == 0 {
+		return "", nil, nil
+	}
+	var sb strings.Builder
+	args := make([]any, 0, len(groups))
+	for i, ids := range groups {
+		js, err := idsToJSON(ids)
+		if err != nil {
+			return "", nil, fmt.Errorf("encode sender_exact_grp_%d: %w", i, err)
+		}
+		if !js.Valid {
+			continue
+		}
+		paramName := fmt.Sprintf("sender_exact_grp_%d", i)
+		fmt.Fprintf(&sb, `
+       AND ((m.sender_id IN (SELECT value FROM json_each(:%[1]s)) AND %[2]s)
+            OR EXISTS (
+                SELECT 1 FROM message_recipients mr
+                 WHERE mr.message_id = m.id
+                   AND mr.recipient_type = 'from'
+                   AND NOT mr.is_relayed
+                   AND mr.participant_id IN (SELECT value FROM json_each(:%[1]s))))`, paramName, identityindex.RelayAbsentExpr("m.id", "message_recipients"))
+		args = append(args, sql.Named(paramName, js))
+	}
+	return sb.String(), args, nil
+}
+
+// recipientAnyGroupClauses preserves the aggregate recipient dimension: one
+// exact address may be present in any of the to, cc, or bcc roles.
+func recipientAnyGroupClauses(groups [][]int64) (string, []any, error) {
+	if len(groups) == 0 {
+		return "", nil, nil
+	}
+	var sb strings.Builder
+	args := make([]any, 0, len(groups))
+	for i, ids := range groups {
+		js, err := idsToJSON(ids)
+		if err != nil {
+			return "", nil, fmt.Errorf("encode recipient_any_grp_%d: %w", i, err)
+		}
+		if !js.Valid {
+			continue
+		}
+		paramName := fmt.Sprintf("recipient_any_grp_%d", i)
+		fmt.Fprintf(&sb, `
+       AND EXISTS (
+            SELECT 1 FROM message_recipients mr
+             WHERE mr.message_id = m.id
+               AND mr.recipient_type IN ('to', 'cc', 'bcc')
+               AND mr.participant_id IN (SELECT value FROM json_each(:%s)))`, paramName)
 		args = append(args, sql.Named(paramName, js))
 	}
 	return sb.String(), args, nil

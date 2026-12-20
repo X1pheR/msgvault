@@ -1,5 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 import { loadMixedArchive } from './fixtures/mixed-archive';
+import { exploreHistoryState } from '../explore-state';
+import { stubOperationStatus } from '../kit-ui';
+import { sourceStatus } from '../../src/lib/jobs/fixtures.test-support';
 
 async function tabTo(page: Page, accessibleName: string, limit = 120, key: 'Tab' | 'Shift+Tab' = 'Tab') {
   const seen = new Set<string>();
@@ -17,7 +20,9 @@ async function tabTo(page: Page, accessibleName: string, limit = 120, key: 'Tab'
   throw new Error(`Keyboard focus did not reach ${accessibleName}; saw ${[...seen].join(' | ')}`);
 }
 
-test('pointer-free archive journey preserves focus, announcements, and history', async ({ page }) => {
+test('pointer-free archive journey leaves an overflowing Display menu and preserves focus, announcements, and history', async ({ page }) => {
+  await stubOperationStatus(page);
+  await page.route('**/api/v1/sources/status', route => route.fulfill({ json: { sources: [sourceStatus({ scheduled: false })] } }));
   const fixture = await loadMixedArchive();
   const firstServedRow = fixture.firstPage.rows[0]!;
   const terminalServedRow = fixture.firstPage.rows.at(-1)!;
@@ -51,7 +56,7 @@ test('pointer-free archive journey preserves focus, announcements, and history',
     cache_revision: 'keyboard-100k', search_provenance: {}
   } }));
   await page.route('**/api/v1/explore/preflight', (route) => route.fulfill({ json: {
-    count: 1, estimated_bytes: 20, cache_revision: 'keyboard-100k', search_provenance: {},
+    count: 1, deletable_count: 1, estimated_bytes: 20, cache_revision: 'keyboard-100k', search_provenance: {},
     unavailable_actions: [], action_targets: [], operation_token: 'keyboard-operation',
     expires_at: '2026-01-03T12:05:00Z'
   } }));
@@ -70,18 +75,14 @@ test('pointer-free archive journey preserves focus, announcements, and history',
           modalities: 1, received_from_them: 1, sent_count: 1, sent_to_them: 1 } }
     ], total_count: 2, cache_revision: 'keyboard-100k', identity_revision: 1
   } }));
-  await page.route('**/api/v1/people/2', (route) => route.fulfill({ json: {
+  await page.route('**/api/v1/participants/2', (route) => route.fulfill({ json: {
     id: 2, display_label: 'Beta Person', partial_label: false, identifiers: [],
     activity_count: 1, file_count: 0, source_counts: [], first_at: '2026-01-02T12:00:00Z',
     last_at: '2026-01-02T12:00:00Z', cache_revision: 'keyboard-100k'
   } }));
-  await page.route('**/api/v1/relationships/2/timeline', (route) => route.fulfill({ json: {
-    canonical_id: 2, identity_revision: 1, cache_revision: 'keyboard-100k',
-    rows: [{
-      key: 'message:200', kind: 'chat', occurred_at: '2026-01-02T12:00:00Z',
-      preview: 'Synthetic chat body', source_id: 1, title: 'Synthetic conversation',
-      has_attachments: false, message_count: 1
-    }], total_count: 1
+  await page.route('**/api/v1/participants/2/timeline', (route) => route.fulfill({ json: {
+    rows: [{ ...fixture.logicalRows[0], title: 'Synthetic conversation' }], total_count: 1,
+    cache_revision: 'keyboard-100k', search_provenance: {}
   } }));
 
   await page.goto('/');
@@ -92,19 +93,35 @@ test('pointer-free archive journey preserves focus, announcements, and history',
   await expect(page.getByRole('button', { name: 'Log in' })).toBeFocused();
   await page.keyboard.press('Enter');
 
-  // Relationships is the default landing workspace. j/k move the ranked
-  // list's selection, Enter opens a cluster into the timeline, a second
-  // Enter opens the reading pane, and Esc walks back one layer at a time.
-  await expect(page.getByRole('main', { name: 'Relationships' })).toBeVisible();
-  await tabTo(page, 'Relationship results');
-  const relationshipList = page.getByRole('grid', { name: 'Relationship results' });
+  await expect(page.getByRole('main', { name: 'Messages', exact: true })).toBeVisible();
+  await page.setViewportSize({ width: 1280, height: 360 });
+  await tabTo(page, 'Display');
+  await page.keyboard.press('Enter');
+  const display = page.getByRole('menu', { name: 'Display', exact: true });
+  await expect.poll(() => display.evaluate(element => element.scrollHeight > element.clientHeight)).toBe(true);
+  await expect(display).toHaveAttribute('tabindex', '0');
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button', { name: 'Save view…' })).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(page.getByRole('button', { name: 'Display', exact: true })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(display).toHaveAttribute('tabindex', '0');
+  await page.keyboard.press('Shift+Tab');
+  await expect(page.getByRole('button', { name: 'Search', exact: true })).toBeFocused();
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await tabTo(page, 'People');
+  await page.keyboard.press('Enter');
+
+  await expect(page.getByRole('main', { name: 'People' })).toBeVisible();
+  await tabTo(page, 'People results');
+  const relationshipList = page.getByRole('grid', { name: 'People results' });
   await expect(relationshipList).toBeFocused();
   await page.keyboard.press('j');
   await page.keyboard.press('Enter');
   await expect(page.getByRole('heading', { name: 'Beta Person' })).toBeVisible();
 
-  await tabTo(page, 'Relationship activity');
-  const relationshipTimeline = page.getByRole('grid', { name: 'Relationship activity' });
+  await tabTo(page, 'Messages results');
+  const relationshipTimeline = page.getByRole('grid', { name: 'Messages results' });
   await expect(relationshipTimeline).toBeFocused();
   await page.keyboard.press('Enter');
   const relationshipReading = page.getByRole('complementary', { name: /Reading pane: Synthetic conversation/ });
@@ -115,16 +132,14 @@ test('pointer-free archive journey preserves focus, announcements, and history',
   await expect(relationshipTimeline).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(relationshipList).toBeFocused();
-  await expect.poll(() =>
-    JSON.parse(new URL(page.url()).searchParams.get('explore') ?? '{}').relationshipTarget
-  ).toBeNull();
+  await expect.poll(async () => (await exploreHistoryState(page)).relationshipTarget).toBeNull();
   await expect(page.getByRole('heading', { name: 'Beta Person' })).toBeHidden();
 
-  await tabTo(page, 'Everything');
+  await tabTo(page, 'Messages');
   await page.keyboard.press('Enter');
-  await expect(page.getByRole('main', { name: 'Everything' })).toBeVisible();
+  await expect(page.getByRole('main', { name: 'Messages', exact: true })).toBeVisible();
   await page.keyboard.press('/');
-  const search = page.getByRole('searchbox', { name: 'Search everything' });
+  const search = page.getByRole('searchbox', { name: 'Search messages' });
   await expect(search).toBeFocused();
   await page.keyboard.type('synthetic');
   await tabTo(page, 'Full text');
@@ -135,28 +150,25 @@ test('pointer-free archive journey preserves focus, announcements, and history',
   await page.keyboard.press('Enter');
   await expect(page.locator('[aria-live="polite"]').filter({ hasText: `${fixture.logicalRows.length} items` }).first()).toBeVisible();
 
-  await tabTo(page, 'Everything results');
+  await tabTo(page, 'Messages results');
   await page.keyboard.press(process.platform === 'darwin' ? 'Meta+K' : 'Control+K');
   await page.keyboard.type('group by source');
   await page.keyboard.press('Enter');
-  const grouped = page.getByRole('grid', { name: 'Everything grouped by source' });
+  const grouped = page.getByRole('grid', { name: 'Messages grouped by source' });
   await expect(grouped).toBeFocused();
-  await tabTo(page, 'Drill into Synthetic chat');
+  await tabTo(page, 'Show items in Synthetic chat');
   await page.keyboard.press('Enter');
   await expect(page.getByRole('complementary', { name: /Reading pane/ })).toBeVisible();
   await page.keyboard.press('Escape');
 
-  const grid = page.getByRole('grid', { name: 'Everything results' });
+  const grid = page.getByRole('grid', { name: 'Messages results' });
   await expect(grid).toBeFocused();
   const renderedActiveRow = grid.locator(`[data-row-key="${firstServedRow.key}"]`);
   await expect(grid).toHaveAttribute('aria-busy', 'false');
   await expect(renderedActiveRow).toBeVisible();
   await expect(grid).toHaveAttribute('aria-activedescendant', await renderedActiveRow.getAttribute('id') ?? '');
   await page.keyboard.press('End');
-  await expect.poll(() => {
-    const encoded = new URL(page.url()).searchParams.get('explore');
-    return JSON.parse(encoded ?? '{}').activeRow;
-  }).toBe(terminalServedRow.key);
+  await expect.poll(async () => (await exploreHistoryState(page)).activeRow).toBe(terminalServedRow.key);
   await expect(grid.locator(`[data-row-key="${terminalServedRow.key}"]`)).toBeVisible();
   await page.keyboard.press('Enter');
   const everythingReading = page.getByRole('complementary', { name: /Reading pane/ });
@@ -176,9 +188,9 @@ test('pointer-free archive journey preserves focus, announcements, and history',
   const files = page.getByRole('grid', { name: 'Files results' });
   await tabTo(page, 'Files results');
   await expect(files).toBeFocused();
-  await tabTo(page, 'Everything', 120, 'Shift+Tab');
+  await tabTo(page, 'Messages', 120, 'Shift+Tab');
   await page.keyboard.press('Enter');
-  await tabTo(page, 'Everything results');
+  await tabTo(page, 'Messages results');
   await expect(grid).toBeFocused();
   await page.keyboard.press('Space');
   await expect(grid.locator('[aria-selected="true"]')).toHaveCount(1);
@@ -186,22 +198,16 @@ test('pointer-free archive journey preserves focus, announcements, and history',
   const everythingActiveRow = await grid.getAttribute('aria-activedescendant');
   expect(everythingActiveRow).not.toBeNull();
   await page.keyboard.press('d');
-  await expect(page.getByRole('main', { name: 'Deletions' })).toBeVisible();
-  await expect(page.getByRole('dialog', { name: 'Confirm selected deletion' })).toBeVisible();
-  await tabTo(page, 'Cancel');
-  await page.keyboard.press('Enter');
+  await expect(page.getByRole('dialog', { name: 'Review deletion' })).toBeVisible();
+  await expect(page.getByRole('main', { name: 'Messages', exact: true })).toBeVisible();
   await tabTo(page, 'Dry run');
   await page.keyboard.press('Enter');
   await expect(page.getByRole('status').filter({ hasText: /Dry run/i })).toBeVisible();
 
-  const deletionsURL = page.url();
-  await page.goBack();
+  await page.keyboard.press('Escape');
   await expect(page).toHaveURL(everythingURL);
-  await expect(page.getByRole('main', { name: 'Everything' })).toBeVisible();
+  await expect(page.getByRole('main', { name: 'Messages', exact: true })).toBeVisible();
   await expect(grid).toBeFocused();
   await expect(grid).toHaveAttribute('aria-activedescendant', everythingActiveRow!);
-  await page.goForward();
-  await expect(page).toHaveURL(deletionsURL);
-  await expect(page.getByRole('main', { name: 'Deletions' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Deletions', exact: true })).toBeFocused();
+  await expect(grid.locator('[aria-selected="true"]')).toHaveCount(1);
 });

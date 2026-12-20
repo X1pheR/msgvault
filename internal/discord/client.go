@@ -2,18 +2,21 @@ package discord
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"go.kenn.io/msgvault/internal/jsonexact"
+	"go.kenn.io/msgvault/internal/netguard"
 )
 
 const (
@@ -82,7 +85,7 @@ func NewClient(baseURL, botToken string) (*Client, error) {
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil {
 		return nil, errors.New("invalid Discord API base URL")
 	}
-	if parsed.Scheme != "https" && (parsed.Scheme != "http" || !isLoopbackHost(parsed.Hostname())) {
+	if parsed.Scheme != "https" && (parsed.Scheme != "http" || !netguard.IsLoopbackHost(parsed.Hostname())) {
 		return nil, errors.New("discord API base URL must use HTTPS")
 	}
 	if botToken == "" {
@@ -101,14 +104,6 @@ func NewClient(baseURL, botToken string) (*Client, error) {
 		},
 		limits: newRateLimitState(),
 	}, nil
-}
-
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 type discordRoute struct {
@@ -156,6 +151,20 @@ func (c *Client) Guild(ctx context.Context, guildID string) (Guild, error) {
 		return out, err
 	}
 	err = c.getJSON(ctx, discordRoute{"guild detail", "/guilds/" + id, "GET /guilds/:guild", guildID}, nil, &out)
+	return out, err
+}
+
+// GuildWithCounts fetches a guild together with Discord's approximate member
+// count. The estimate is served from Discord's own cache and needs none of the
+// privileged gateway intents that enumerating the roster would.
+func (c *Client) GuildWithCounts(ctx context.Context, guildID string) (Guild, error) {
+	var out Guild
+	id, err := snowflakePathValue("guild ID", guildID)
+	if err != nil {
+		return out, err
+	}
+	query := url.Values{"with_counts": {"true"}}
+	err = c.getJSON(ctx, discordRoute{"guild member counts", "/guilds/" + id, "GET /guilds/:guild", guildID}, query, &out)
 	return out, err
 }
 
@@ -394,13 +403,13 @@ func decodeAPIError(operation string, status int, body []byte) *APIError {
 func retryDelay(headers http.Header, body []byte, attempt int) (time.Duration, bool) {
 	headerDelay, headerOK := secondsDuration(headers.Get("Retry-After"))
 	var payload struct {
-		RetryAfter json.Number `json:"retry_after"`
-		Global     bool        `json:"global"`
+		RetryAfter jsontext.Value `json:"retry_after"`
+		Global     bool           `json:"global"`
 	}
-	decoder := json.NewDecoder(strings.NewReader(string(body)))
-	decoder.UseNumber()
-	decodeOK := decoder.Decode(&payload) == nil
-	jsonOK := decodeOK && payload.RetryAfter != ""
+	decoder := jsontext.NewDecoder(strings.NewReader(string(body)), jsonexact.PreserveNumbers)
+
+	decodeOK := json.UnmarshalDecode(decoder, &payload) == nil
+	jsonOK := decodeOK && len(payload.RetryAfter) != 0
 	jsonDelay, durationOK := secondsDuration(string(payload.RetryAfter))
 	jsonOK = jsonOK && durationOK
 	global := decodeOK && payload.Global ||
@@ -465,10 +474,17 @@ type rateLimitState struct {
 	routes      map[string]*routeLimit
 	buckets     map[string]*bucketLimit
 	globalUntil time.Time
+	now         func() time.Time
+	wait        func(context.Context, time.Time) error
 }
 
 func newRateLimitState() *rateLimitState {
-	return &rateLimitState{routes: make(map[string]*routeLimit), buckets: make(map[string]*bucketLimit)}
+	return &rateLimitState{
+		routes:  make(map[string]*routeLimit),
+		buckets: make(map[string]*bucketLimit),
+		now:     time.Now,
+		wait:    waitUntil,
+	}
 }
 
 type rateLimitLease struct {
@@ -517,10 +533,10 @@ func (l *rateLimitState) waitGlobal(ctx context.Context) error {
 		l.mu.Lock()
 		until := l.globalUntil
 		l.mu.Unlock()
-		if !time.Now().Before(until) {
+		if !l.now().Before(until) {
 			return nil
 		}
-		if err := waitUntil(ctx, until); err != nil {
+		if err := l.wait(ctx, until); err != nil {
 			return err
 		}
 	}
@@ -537,10 +553,10 @@ func (l *rateLimitState) waitReady(ctx context.Context, route *routeLimit, bucke
 			until = bucket.readyAt
 		}
 		l.mu.Unlock()
-		if !time.Now().Before(until) {
+		if !l.now().Before(until) {
 			return nil
 		}
-		if err := waitUntil(ctx, until); err != nil {
+		if err := l.wait(ctx, until); err != nil {
 			return err
 		}
 	}
@@ -571,7 +587,7 @@ func (lease *rateLimitLease) release() {
 func (l *rateLimitState) observe(lease *rateLimitLease, headers http.Header) {
 	bucketID := headers.Get("X-Ratelimit-Bucket")
 	remaining, remainingErr := strconv.Atoi(headers.Get("X-Ratelimit-Remaining"))
-	resetAt, hasReset := headerResetAt(headers)
+	resetAt, hasReset := headerResetAt(headers, l.now())
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -592,9 +608,9 @@ func (l *rateLimitState) observe(lease *rateLimitLease, headers http.Header) {
 	}
 }
 
-func headerResetAt(headers http.Header) (time.Time, bool) {
+func headerResetAt(headers http.Header, now time.Time) (time.Time, bool) {
 	if delay, ok := secondsDuration(headers.Get("X-Ratelimit-Reset-After")); ok {
-		return time.Now().Add(delay), true
+		return now.Add(delay), true
 	}
 	resetSeconds, err := strconv.ParseFloat(headers.Get("X-Ratelimit-Reset"), 64)
 	if err != nil || resetSeconds < 0 {
@@ -605,7 +621,7 @@ func headerResetAt(headers http.Header) (time.Time, bool) {
 }
 
 func (l *rateLimitState) pause(route *routeLimit, delay time.Duration, global bool) {
-	until := time.Now().Add(delay)
+	until := l.now().Add(delay)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if global {

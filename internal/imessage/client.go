@@ -3,14 +3,19 @@ package imessage
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3" // SQLite driver (database/sql)
+	"go.kenn.io/msgvault/internal/attachmentpolicy"
 	"go.kenn.io/msgvault/internal/mime"
 	"go.kenn.io/msgvault/internal/store"
 )
@@ -20,18 +25,33 @@ const defaultPageSize = 500
 // Client reads from macOS's iMessage chat.db and imports messages
 // directly into the msgvault store.
 type Client struct {
-	db             *sql.DB
-	afterDate      time.Time // only import messages after this date
-	beforeDate     time.Time // only import messages before this date
-	limit          int       // max total messages to import (0 = unlimited)
-	useNanoseconds bool      // whether chat.db uses nanosecond timestamps
-	ownerHandle    string    // phone/email of device owner (from --me flag)
-	logger         *slog.Logger
-	pageSize       int
+	db                *sql.DB
+	afterROWID        int64
+	afterGUID         string
+	afterDate         time.Time // only import messages after this date
+	beforeDate        time.Time // only import messages before this date
+	limit             int       // max total messages to import (0 = unlimited)
+	ownerHandle       string    // phone/email of device owner (from --me flag)
+	logger            *slog.Logger
+	pageSize          int
+	attachmentsDir    string
+	messagesRoot      string
+	rebaseAttachments bool
+	mediaPolicy       attachmentpolicy.Policy
+	attachmentQuery   string
+	participantCounts map[int64]int
 }
 
 // ClientOption configures a Client.
 type ClientOption func(*Client)
+
+// ResumeAfter starts the next import after the saved message when it still exists.
+func (c *Client) ResumeAfter(ctx context.Context, rowID int64, guid string) {
+	var found int
+	if c.db.QueryRowContext(ctx, `SELECT 1 FROM message WHERE ROWID = ? AND guid = ?`, rowID, guid).Scan(&found) == nil {
+		c.afterROWID, c.afterGUID = rowID, guid
+	}
+}
 
 // WithAfterDate filters to messages on or after this date.
 func WithAfterDate(t time.Time) ClientOption {
@@ -60,7 +80,7 @@ func WithImessageLogger(l *slog.Logger) ClientOption {
 }
 
 // NewClient opens a read-only connection to an iMessage chat.db file.
-func NewClient(dbPath string, opts ...ClientOption) (*Client, error) {
+func NewClient(ctx context.Context, dbPath string, opts ...ClientOption) (*Client, error) {
 	dsn := fmt.Sprintf(
 		"file:%s?mode=ro&_journal_mode=WAL&_busy_timeout=5000",
 		dbPath,
@@ -70,7 +90,7 @@ func NewClient(dbPath string, opts ...ClientOption) (*Client, error) {
 		return nil, fmt.Errorf("open chat.db: %w", err)
 	}
 
-	if err := db.Ping(); err != nil {
+	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf(
 			"connect to chat.db: %w (check Full Disk Access permissions)",
@@ -87,10 +107,30 @@ func NewClient(dbPath string, opts ...ClientOption) (*Client, error) {
 	for _, opt := range opts {
 		opt(c)
 	}
-
-	if err := c.detectTimestampFormat(); err != nil {
+	if err := c.mediaPolicy.Validate(); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("detect timestamp format: %w", err)
+		return nil, err
+	}
+	if c.mediaPolicy.MaxBytes == 0 {
+		c.mediaPolicy.MaxBytes = attachmentpolicy.DefaultChatMaxBytes
+	}
+	if c.attachmentsDir != "" && c.rebaseAttachments {
+		info, err := os.Stat(c.messagesRoot)
+		if err == nil && !info.IsDir() {
+			err = errors.New("not a directory")
+		}
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("messages root %q: %w", c.messagesRoot, err)
+		}
+	}
+	if c.messagesRoot == "" && c.attachmentsDir != "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		c.messagesRoot = filepath.Join(home, "Library", "Messages")
 	}
 
 	return c, nil
@@ -101,38 +141,35 @@ func (c *Client) Close() error {
 	return c.db.Close()
 }
 
-// detectTimestampFormat checks whether chat.db uses nanosecond timestamps
-// (macOS High Sierra+) or second timestamps (older macOS).
-func (c *Client) detectTimestampFormat() error {
-	var maxDate sql.NullInt64
-	err := c.db.QueryRow(
-		"SELECT MAX(date) FROM message WHERE date > 0",
-	).Scan(&maxDate)
-	if err != nil {
-		return fmt.Errorf("query max date: %w", err)
+// dateFilter uses the same per-row timestamp threshold as appleTimestampToTime.
+func (c *Client) dateFilter(col string) (string, []any) {
+	if c.afterDate.IsZero() && c.beforeDate.IsZero() {
+		return "", nil
 	}
-	if maxDate.Valid {
-		c.useNanoseconds = maxDate.Int64 > 1_000_000_000_000
+	seconds := fmt.Sprintf("%[1]s BETWEEN %[2]d AND %[3]d AND %[1]s <> 0", col, appleMinSeconds+1, appleMaxSeconds)
+	nanoseconds := fmt.Sprintf("%[1]s NOT BETWEEN -%[2]d AND %[2]d AND %[1]s BETWEEN -9223372036854775807 AND 9223372036854775806", col, appleNanosecondThreshold)
+	var secondArgs, nanoArgs []any
+	var comparisons strings.Builder
+	for _, bound := range []struct {
+		date time.Time
+		op   string
+	}{{c.afterDate, ">="}, {c.beforeDate, "<"}} {
+		if bound.date.IsZero() {
+			continue
+		}
+		comparisons.WriteString(" AND " + col + " " + bound.op + " ?")
+		secondArgs = append(secondArgs, timeToAppleTimestamp(bound.date, false))
+		nanoArgs = append(nanoArgs, timeToAppleTimestamp(bound.date, true))
 	}
-	return nil
+	return " AND ((" + seconds + comparisons.String() + ") OR (" + nanoseconds + comparisons.String() + "))", append(secondArgs, nanoArgs...)
 }
 
 // CountFilteredMessages returns the total count of messages matching
 // the date filters, for progress reporting.
 func (c *Client) CountFilteredMessages(ctx context.Context) int64 {
 	sqlQuery := "SELECT COUNT(*) FROM message WHERE 1=1"
-	var args []any
-
-	if !c.afterDate.IsZero() {
-		appleTS := timeToAppleTimestamp(c.afterDate, c.useNanoseconds)
-		sqlQuery += " AND date >= ?"
-		args = append(args, appleTS)
-	}
-	if !c.beforeDate.IsZero() {
-		appleTS := timeToAppleTimestamp(c.beforeDate, c.useNanoseconds)
-		sqlQuery += " AND date < ?"
-		args = append(args, appleTS)
-	}
+	clause, args := c.dateFilter("date")
+	sqlQuery += clause
 
 	var count int64
 	if err := c.db.QueryRowContext(ctx, sqlQuery, args...).Scan(&count); err != nil {
@@ -148,16 +185,34 @@ func (c *Client) Import(
 	s *store.Store,
 	sourceID int64,
 ) (*ImportSummary, error) {
-	summary := &ImportSummary{}
+	return c.ImportWithProgress(ctx, s, sourceID, nil)
+}
+
+// ImportWithProgress reports cumulative progress after each page.
+func (c *Client) ImportWithProgress(ctx context.Context, s *store.Store, sourceID int64, onProgress func(ImportSummary)) (summary *ImportSummary, err error) {
+	summary = &ImportSummary{LastROWID: c.afterROWID, LastGUID: c.afterGUID}
+	if err := c.prepareAttachments(ctx); err != nil {
+		return summary, fmt.Errorf("read attachment schema: %w", err)
+	}
+	identity, err := c.verifySourceIdentity(ctx, s, sourceID)
+	if err != nil {
+		return summary, err
+	}
+	if identity.hasDBFirst {
+		summary.FirstROWID, summary.FirstGUID = identity.dbFirst.ROWID, identity.dbFirst.GUID
+	} else {
+		return summary, nil
+	}
 
 	// Pre-create iMessage and SMS labels
 	imessageLabelID, err := s.EnsureLabel(
+		ctx,
 		sourceID, "iMessage", "iMessage", "user",
 	)
 	if err != nil {
 		return nil, fmt.Errorf("ensure iMessage label: %w", err)
 	}
-	smsLabelID, err := s.EnsureLabel(sourceID, "SMS", "SMS", "user")
+	smsLabelID, err := s.EnsureLabel(ctx, sourceID, "SMS", "SMS", "user")
 	if err != nil {
 		return nil, fmt.Errorf("ensure SMS label: %w", err)
 	}
@@ -169,6 +224,7 @@ func (c *Client) Import(
 	var ownerPID int64
 	if c.ownerHandle != "" {
 		pid, err := c.resolveParticipant(
+			ctx,
 			s, c.ownerHandle,
 			map[string]int64{}, map[string]int64{},
 			summary,
@@ -181,13 +237,13 @@ func (c *Client) Import(
 	} else {
 		// No --me flag: create a "Me" participant by email convention
 		pidMap, err := s.EnsureParticipantsBatch(
+			ctx,
 			[]mime.Address{{Email: "me@imessage.local", Name: "Me"}},
 		)
-		if err == nil {
-			if id, ok := pidMap["me@imessage.local"]; ok {
-				ownerPID = id
-			}
+		if err != nil {
+			return nil, fmt.Errorf("resolve default owner: %w", err)
 		}
+		ownerPID = pidMap["me@imessage.local"]
 	}
 
 	// Track resolved participants to avoid repeated DB calls
@@ -195,7 +251,14 @@ func (c *Client) Import(
 	emailCache := map[string]int64{} // email -> participantID
 	convCache := map[string]int64{}  // chatGUID -> conversationID
 	imported := 0
-	lastROWID := int64(0)
+	// Recompute counts even when cancellation stops the scan after messages were saved.
+	finalize := func(err error) error {
+		if statsErr := s.RecomputeConversationStatsContext(context.WithoutCancel(ctx), sourceID); statsErr != nil {
+			return errors.Join(err, fmt.Errorf("recompute stats: %w", statsErr))
+		}
+		return err
+	}
+	defer func() { err = finalize(err) }()
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -206,15 +269,39 @@ func (c *Client) Import(
 			break
 		}
 
-		rows, pageCount, err := c.fetchPage(ctx, lastROWID)
+		rows, err := c.fetchPage(ctx, summary.LastROWID)
 		if err != nil {
 			return summary, fmt.Errorf("fetch page: %w", err)
 		}
-		if pageCount == 0 {
+		if len(rows) == 0 {
 			break
 		}
 
+		messageIDs := make([]string, 0, len(rows))
 		for _, msg := range rows {
+			messageIDs = append(messageIDs, strconv.FormatInt(msg.ROWID, 10))
+		}
+		stored, err := s.StoredMessagesContext(ctx, sourceID, rawFormatIMessage, messageIDs)
+		if err != nil {
+			return summary, fmt.Errorf("load stored messages: %w", err)
+		}
+		if err := checkPageGUIDs(rows, stored); err != nil {
+			return summary, err
+		}
+		storedIDs := make([]int64, 0, len(stored))
+		for _, message := range stored {
+			storedIDs = append(storedIDs, message.ID)
+		}
+		labels, err := s.MessageLabelIDsBatchContext(ctx, storedIDs)
+		if err != nil {
+			return summary, err
+		}
+
+		for i, msg := range rows {
+			// Keep the highest-numbered chat even when a message spans pages.
+			if i > 0 && msg.ROWID == rows[i-1].ROWID {
+				continue
+			}
 			if err := ctx.Err(); err != nil {
 				return summary, err
 			}
@@ -222,12 +309,32 @@ func (c *Client) Import(
 				break
 			}
 
+			summary.LastROWID, summary.LastGUID = msg.ROWID, msg.GUID
+			undecodedBefore, attachmentsBefore := summary.BodiesUndecoded, summary.AttachmentFailures
 			if err := c.importMessage(
-				ctx, s, sourceID, &msg,
+				ctx, s, sourceID, &msg, stored, labels,
 				imessageLabelID, smsLabelID,
 				phoneCache, emailCache, convCache,
 				ownerPID, summary,
 			); err != nil {
+				if summary.BodiesUndecoded > undecodedBefore && (fatalImportError(ctx, err) == nil || summary.AttachmentFailures > attachmentsBefore) {
+					summary.unreadableAlsoFailed++
+				}
+				if fatal := fatalImportError(ctx, err); fatal != nil {
+					return summary, fatal
+				}
+				if errors.Is(err, ErrAttachmentImport) {
+					// Keep scanning later messages and report the count once the scan ends.
+					// importMessage has already persisted this message row.
+					imported++
+					// The first failure explains the run; the count covers the rest.
+					level := slog.LevelDebug
+					if summary.AttachmentFailures == 1 {
+						level = slog.LevelWarn
+					}
+					c.logger.Log(ctx, level, "failed to import message attachments", "rowid", msg.ROWID, "error", err)
+					continue
+				}
 				c.logger.Warn(
 					"failed to import message",
 					"rowid", msg.ROWID,
@@ -238,26 +345,49 @@ func (c *Client) Import(
 			}
 
 			imported++
-			lastROWID = msg.ROWID
 		}
 
-		if pageCount < c.pageSize {
-			break
+		if onProgress != nil {
+			onProgress(*summary)
 		}
 	}
 
-	if err := s.RecomputeConversationStats(sourceID); err != nil {
-		return summary, fmt.Errorf("recompute stats: %w", err)
+	if !identity.hasCursor && identity.hasDBFirst && identity.dbFirst.GUID != "" && summary.MessagesImported > 0 {
+		encoded, marshalErr := json.Marshal(SyncCursor{
+			Version:    CursorVersion,
+			FirstROWID: identity.dbFirst.ROWID,
+			FirstGUID:  identity.dbFirst.GUID,
+		})
+		if marshalErr == nil {
+			if saveErr := s.UpdateSourceSyncState(ctx, sourceID, string(encoded)); saveErr != nil {
+				c.logger.Warn("could not save iMessage source identity", "error", saveErr)
+			}
+		}
 	}
 
-	return summary, nil
+	var scanErr error
+	if summary.AttachmentFailures > 0 {
+		scanErr = fmt.Errorf("%d messages had attachment errors: %w", summary.AttachmentFailures, ErrAttachmentImport)
+	}
+	return summary, scanErr
+}
+
+// fatalImportError returns the error that ends the run: cancellation or a failed archive write.
+func fatalImportError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, errAttachmentStore) {
+		return err
+	}
+	return nil
 }
 
 // fetchPage queries the next batch of messages from chat.db.
 func (c *Client) fetchPage(
 	ctx context.Context,
 	afterROWID int64,
-) ([]messageRow, int, error) {
+) ([]messageRow, error) {
 	sqlQuery := `
 		SELECT
 			m.ROWID, m.guid, m.text, m.attributedBody,
@@ -272,16 +402,9 @@ func (c *Client) fetchPage(
 		WHERE m.ROWID > ?`
 	args := []any{afterROWID}
 
-	if !c.afterDate.IsZero() {
-		appleTS := timeToAppleTimestamp(c.afterDate, c.useNanoseconds)
-		sqlQuery += " AND m.date >= ?"
-		args = append(args, appleTS)
-	}
-	if !c.beforeDate.IsZero() {
-		appleTS := timeToAppleTimestamp(c.beforeDate, c.useNanoseconds)
-		sqlQuery += " AND m.date < ?"
-		args = append(args, appleTS)
-	}
+	clause, filterArgs := c.dateFilter("m.date")
+	sqlQuery += clause
+	args = append(args, filterArgs...)
 
 	pageSize := c.pageSize
 	if c.limit > 0 {
@@ -290,12 +413,12 @@ func (c *Client) fetchPage(
 			pageSize = remaining
 		}
 	}
-	sqlQuery += " ORDER BY m.ROWID ASC LIMIT ?"
+	sqlQuery += ` ORDER BY m.ROWID ASC, cmj.chat_id DESC LIMIT ?`
 	args = append(args, pageSize)
 
 	dbRows, err := c.db.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
-		return nil, 0, fmt.Errorf("query messages: %w", err)
+		return nil, fmt.Errorf("query messages: %w", err)
 	}
 	defer func() { _ = dbRows.Close() }()
 
@@ -310,15 +433,15 @@ func (c *Client) fetchPage(
 			&msg.ChatROWID, &msg.ChatGUID, &msg.ChatDisplayName,
 			&msg.ChatIdentifier,
 		); err != nil {
-			return nil, 0, fmt.Errorf("scan message: %w", err)
+			return nil, fmt.Errorf("scan message: %w", err)
 		}
 		result = append(result, msg)
 	}
 	if err := dbRows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("iterate messages: %w", err)
+		return nil, fmt.Errorf("iterate messages: %w", err)
 	}
 
-	return result, len(result), nil
+	return result, nil
 }
 
 // importMessage processes a single chat.db message row and writes it
@@ -328,6 +451,8 @@ func (c *Client) importMessage(
 	s *store.Store,
 	sourceID int64,
 	msg *messageRow,
+	stored map[string]store.StoredMessage,
+	storedLabels map[int64][]int64,
 	imessageLabelID, smsLabelID int64,
 	phoneCache map[string]int64,
 	emailCache map[string]int64,
@@ -361,11 +486,15 @@ func (c *Client) importMessage(
 		}
 	} else if msg.HandleID != nil {
 		pid, err := c.resolveParticipant(
+			ctx,
 			s, *msg.HandleID, phoneCache, emailCache, summary,
 		)
-		if err == nil && pid > 0 {
+		if err != nil {
+			return fmt.Errorf("resolve message sender: %w", err)
+		}
+		if pid > 0 {
 			senderID = sql.NullInt64{Int64: pid, Valid: true}
-			_ = s.EnsureConversationParticipant(convID, pid, "member")
+			_ = s.EnsureConversationParticipantContext(ctx, convID, pid, "member")
 		}
 	}
 
@@ -377,10 +506,13 @@ func (c *Client) importMessage(
 
 	// Extract body text
 	body := ""
+	bodyDecodeFailed := false
 	if msg.Text != nil {
 		body = *msg.Text
 	} else if len(msg.AttributedBody) > 0 {
-		body = extractAttributedBodyText(msg.AttributedBody)
+		var decoded bool
+		body, decoded = extractAttributedBodyTextWithStatus(msg.AttributedBody)
+		bodyDecodeFailed = !decoded
 	}
 
 	msgDate := appleTimestampToTime(msg.Date)
@@ -388,11 +520,36 @@ func (c *Client) importMessage(
 	if !msgDate.IsZero() {
 		sentAt = sql.NullTime{Time: msgDate, Valid: true}
 	}
-
-	// Upsert the message
-	msgID, err := s.UpsertMessage(&store.Message{
+	sourceMessageID := strconv.FormatInt(msg.ROWID, 10)
+	if bodyDecodeFailed {
+		existing, archived := stored[sourceMessageID]
+		if archived {
+			body, err = s.GetMessageBodyText(ctx, existing.ID)
+			if err != nil {
+				return fmt.Errorf("read archived body after attributed body decode failure: %w", err)
+			}
+		}
+		summary.BodiesUndecoded++
+		if len(summary.Unreadable) < store.SyncRunItemErrorDisplayLimit {
+			item := UnreadableMessage{RowID: msg.ROWID, Date: msgDate}
+			if msg.ChatDisplayName != nil && *msg.ChatDisplayName != "" {
+				item.ChatName = *msg.ChatDisplayName
+			} else if msg.ChatIdentifier != nil {
+				item.ChatName = *msg.ChatIdentifier
+			}
+			summary.Unreadable = append(summary.Unreadable, item)
+		}
+		// Warn once per run and count the rest.
+		level := slog.LevelDebug
+		if summary.BodiesUndecoded == 1 {
+			level = slog.LevelWarn
+		}
+		c.logger.Log(ctx, level, "failed to decode attributed body",
+			"rowid", msg.ROWID, "archived_text_kept", archived)
+	}
+	message := &store.Message{
 		SourceID:        sourceID,
-		SourceMessageID: strconv.FormatInt(msg.ROWID, 10),
+		SourceMessageID: sourceMessageID,
 		ConversationID:  convID,
 		MessageType:     msgType,
 		SentAt:          sentAt,
@@ -403,144 +560,145 @@ func (c *Client) importMessage(
 			String: snippet(body, 100),
 			Valid:  body != "",
 		},
-		SizeEstimate:   int64(len(body)),
-		HasAttachments: msg.HasAttachments != 0,
-	})
+		SizeEstimate:            int64(len(body)),
+		HasAttachments:          msg.HasAttachments != 0,
+		PreserveAttachmentStats: true,
+	}
+	raw, err := marshalMessageRaw(msg, body)
 	if err != nil {
-		return fmt.Errorf("upsert message: %w", err)
+		return err
 	}
-
-	// Store body text directly (no MIME)
-	if body != "" {
-		if err := s.UpsertMessageBody(
-			msgID,
-			sql.NullString{String: body, Valid: true},
-			sql.NullString{},
-		); err != nil {
-			return fmt.Errorf("upsert body: %w", err)
-		}
+	recipients, err := c.messageRecipients(ctx, s, msg, senderID, ownerPID, phoneCache, emailCache, summary)
+	if err != nil {
+		return fmt.Errorf("resolve message recipients: %w", err)
 	}
-
-	// Write message_recipients rows
-	if err := c.writeMessageRecipients(
-		s, msgID, msg, senderID, ownerPID,
-		phoneCache, emailCache, summary,
-	); err != nil {
-		return fmt.Errorf("write message recipients: %w", err)
-	}
-
-	// Store raw data as JSON for completeness
-	if err := c.writeMessageRaw(s, msgID, msg, body); err != nil {
-		return fmt.Errorf("write message raw: %w", err)
-	}
-
-	// Label: iMessage or SMS
+	existing, exists := stored[sourceMessageID]
 	labelID := imessageLabelID
 	if msgType == "sms" {
 		labelID = smsLabelID
 	}
-	if err := s.LinkMessageLabel(msgID, labelID); err != nil {
-		return fmt.Errorf("link label: %w", err)
+	labels := storedLabels[existing.ID]
+	if exists && existing.Matches(message, raw) && slices.Contains(labels, labelID) {
+		storedBody, err := s.GetMessageBodyText(ctx, existing.ID)
+		if err != nil {
+			return fmt.Errorf("compare message body: %w", err)
+		}
+		matches, err := s.MessageRecipientsMatchContext(ctx, existing.ID, recipients)
+		if err != nil {
+			return fmt.Errorf("compare message recipients: %w", err)
+		}
+		if matches && storedBody == body {
+			if err := s.IndexStoredMessageContext(ctx, existing.ID); err != nil {
+				c.logger.Warn("failed to index message for search", "message_id", existing.ID, "error", err)
+			}
+			return c.finishMessageAttachments(ctx, s, existing.ID, msg, summary, true, true)
+		}
 	}
-
-	// Warn about attachments
-	if msg.HasAttachments != 0 {
-		c.logger.Debug(
-			"message has attachments (extraction not yet implemented)",
-			"rowid", msg.ROWID,
-		)
+	if !slices.Contains(labels, labelID) {
+		labels = append(labels, labelID)
 	}
+	msgID, err := s.PersistMessageContext(ctx, &store.MessagePersistData{
+		Message: message, BodyText: sql.NullString{String: body, Valid: true},
+		RawMIME: raw, RawFormat: rawFormatIMessage, Recipients: recipients,
+		LabelIDs: labels,
+	})
+	if err != nil {
+		return fmt.Errorf("persist message: %w", err)
+	}
+	// The message is saved; index it even if the import is canceled now.
+	if err := s.IndexStoredMessageContext(context.WithoutCancel(ctx), msgID); err != nil {
+		c.logger.Warn("failed to index message for search", "message_id", msgID, "error", err)
+	}
+	if exists {
+		summary.MessagesUpdated++
+		if msgDate.IsZero() && (existing.SentAt.Valid || existing.InternalDate.Valid) {
+			summary.DatesCleared++
+		}
+	} else {
+		summary.MessagesAdded++
+	}
+	return c.finishMessageAttachments(ctx, s, msgID, msg, summary, exists, false)
+}
 
+func (c *Client) finishMessageAttachments(ctx context.Context, s *store.Store, msgID int64, msg *messageRow, summary *ImportSummary, existing, countUpdate bool) error {
 	summary.MessagesImported++
+	changed, err := c.importAttachments(ctx, s, msgID, msg, summary, existing)
+	if countUpdate && changed {
+		summary.MessagesUpdated++
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
+		summary.AttachmentFailures++
+		return fmt.Errorf("%w: %w", ErrAttachmentImport, err)
+	}
+
 	return nil
 }
 
-// writeMessageRecipients creates from/to rows in message_recipients.
-// For is_from_me: from=owner, to=other chat participants.
-// For !is_from_me: from=sender handle, to=owner.
-func (c *Client) writeMessageRecipients(
+// messageRecipients builds the from/to snapshots for this import.
+func (c *Client) messageRecipients(
+	ctx context.Context,
 	s *store.Store,
-	msgID int64,
 	msg *messageRow,
 	senderID sql.NullInt64,
 	ownerPID int64,
-	phoneCache map[string]int64,
-	emailCache map[string]int64,
+	phoneCache, emailCache map[string]int64,
 	summary *ImportSummary,
-) error {
-	if msg.IsFromMe != 0 {
-		// Sender is the device owner
-		if ownerPID > 0 {
-			if err := s.ReplaceMessageRecipients(
-				msgID, "from", []int64{ownerPID}, nil,
-			); err != nil {
-				return err
-			}
-		}
-		// Recipients are the other chat participants
-		toPIDs := c.getChatParticipantIDs(
-			s, msg, phoneCache, emailCache, summary,
-		)
-		if len(toPIDs) > 0 {
-			if err := s.ReplaceMessageRecipients(
-				msgID, "to", toPIDs, nil,
-			); err != nil {
-				return err
-			}
-		}
-	} else {
-		// Sender is the external handle
-		if senderID.Valid {
-			if err := s.ReplaceMessageRecipients(
-				msgID, "from",
-				[]int64{senderID.Int64}, nil,
-			); err != nil {
-				return err
-			}
-		}
-		// Recipient is the device owner
-		if ownerPID > 0 {
-			if err := s.ReplaceMessageRecipients(
-				msgID, "to", []int64{ownerPID}, nil,
-			); err != nil {
-				return err
-			}
-		}
+) ([]store.RecipientSet, error) {
+	sets := []store.RecipientSet{{Type: "from"}, {Type: "to"}}
+	if senderID.Valid {
+		sets[0].ParticipantIDs = []int64{senderID.Int64}
 	}
-	return nil
+	if msg.IsFromMe != 0 {
+		pids, err := c.getChatParticipantIDs(ctx, s, msg, phoneCache, emailCache, summary)
+		if err != nil {
+			return nil, err
+		}
+		sets[1].ParticipantIDs = pids
+	} else if ownerPID > 0 {
+		sets[1].ParticipantIDs = []int64{ownerPID}
+	}
+	return sets, nil
 }
 
 // getChatParticipantIDs returns participant IDs for the chat members
 // (excluding the owner). Used for "to" recipients on is_from_me messages.
 func (c *Client) getChatParticipantIDs(
+	ctx context.Context,
 	s *store.Store,
 	msg *messageRow,
 	phoneCache map[string]int64,
 	emailCache map[string]int64,
 	summary *ImportSummary,
-) []int64 {
+) ([]int64, error) {
 	if msg.ChatROWID == nil {
 		// No chat info; fall back to handle if available
 		if msg.HandleID != nil {
 			pid, err := c.resolveParticipant(
+				ctx,
 				s, *msg.HandleID,
 				phoneCache, emailCache, summary,
 			)
-			if err == nil && pid > 0 {
-				return []int64{pid}
+			if err != nil {
+				return nil, err
+			}
+			if pid > 0 {
+				return []int64{pid}, nil
 			}
 		}
-		return nil
+		return nil, nil
 	}
 
-	rows, err := c.db.Query(`
+	rows, err := c.db.QueryContext(ctx, `
 		SELECT h.id
 		FROM chat_handle_join chj
 		JOIN handle h ON h.ROWID = chj.handle_id
 		WHERE chj.chat_id = ?
 	`, *msg.ChatROWID)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -548,28 +706,27 @@ func (c *Client) getChatParticipantIDs(
 	for rows.Next() {
 		var handleID string
 		if err := rows.Scan(&handleID); err != nil {
-			continue
+			return nil, err
 		}
 		pid, err := c.resolveParticipant(
+			ctx,
 			s, handleID, phoneCache, emailCache, summary,
 		)
-		if err == nil && pid > 0 {
+		if err != nil {
+			return nil, err
+		}
+		if pid > 0 {
 			pids = append(pids, pid)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		c.logger.Warn("iterate chat participants", "error", err)
+		return nil, err
 	}
-	return pids
+	return pids, nil
 }
 
-// writeMessageRaw serializes the message data as JSON and stores it.
-func (c *Client) writeMessageRaw(
-	s *store.Store,
-	msgID int64,
-	msg *messageRow,
-	body string,
-) error {
+// marshalMessageRaw serializes the source message for comparison and storage.
+func marshalMessageRaw(msg *messageRow, body string) ([]byte, error) {
 	raw := map[string]any{
 		"rowid":           msg.ROWID,
 		"guid":            msg.GUID,
@@ -593,11 +750,11 @@ func (c *Client) writeMessageRaw(
 	if msg.ChatIdentifier != nil {
 		raw["chat_identifier"] = *msg.ChatIdentifier
 	}
-	rawJSON, err := json.Marshal(raw)
+	rawJSON, err := json.Marshal(raw, json.Deterministic(true))
 	if err != nil {
-		return fmt.Errorf("marshal raw JSON: %w", err)
+		return nil, fmt.Errorf("marshal raw JSON: %w", err)
 	}
-	return s.UpsertMessageRawWithFormat(msgID, rawJSON, "imessage_json")
+	return rawJSON, nil
 }
 
 // ensureConversation gets or creates a conversation for the chat,
@@ -642,11 +799,18 @@ func (c *Client) ensureConversation(
 	// Group chats without a display_name: title will be set after
 	// participants are resolved (below).
 
-	convID, err := s.EnsureConversationWithType(
+	convID, err := s.EnsureConversationWithTypeContext(
+		ctx,
 		sourceID, chatGUID, convType, title,
 	)
 	if err != nil {
 		return 0, false, err
+	}
+	// Purge trusts the stored roster size, so refresh it for every chat the run sees.
+	if msg.ChatROWID != nil {
+		if _, err := c.chatParticipantCount(ctx, s, convID, *msg.ChatROWID); err != nil {
+			return 0, false, err
+		}
 	}
 	convCache[chatGUID] = convID
 
@@ -662,7 +826,8 @@ func (c *Client) ensureConversation(
 	if title == "" && convType == "group_chat" {
 		title = c.buildGroupTitle(ctx, s, convID)
 		if title != "" {
-			_, _ = s.DB().Exec(
+			_, _ = s.DB().ExecContext(
+				ctx,
 				s.Rebind("UPDATE conversations SET title = ? WHERE id = ?"),
 				title, convID,
 			)
@@ -762,12 +927,13 @@ func (c *Client) linkChatParticipants(
 			continue
 		}
 		pid, err := c.resolveParticipant(
+			ctx,
 			s, handleID, phoneCache, emailCache, summary,
 		)
 		if err != nil || pid == 0 {
 			continue
 		}
-		_ = s.EnsureConversationParticipant(convID, pid, "member")
+		_ = s.EnsureConversationParticipantContext(ctx, convID, pid, "member")
 	}
 	if err := rows.Err(); err != nil {
 		c.logger.Warn("iterate chat handles", "chat_id", chatROWID, "error", err)
@@ -777,6 +943,7 @@ func (c *Client) linkChatParticipants(
 // resolveParticipant resolves a handle ID to a participant ID in the
 // store, creating the participant if needed.
 func (c *Client) resolveParticipant(
+	ctx context.Context,
 	s *store.Store,
 	handleID string,
 	phoneCache map[string]int64,
@@ -792,7 +959,7 @@ func (c *Client) resolveParticipant(
 		// Pass empty displayName: chat.db has no contact names, only handles.
 		// Leaving display_name NULL lets later imports (Gmail, Google Voice,
 		// WhatsApp --contacts, or import-contacts) populate the real name.
-		pid, err := s.EnsureParticipantByPhone(phone, "", "imessage")
+		pid, err := s.EnsureParticipantByPhone(ctx, phone, "", "imessage")
 		if err != nil {
 			return 0, fmt.Errorf("ensure participant by phone %s: %w", phone, err)
 		}
@@ -805,7 +972,7 @@ func (c *Client) resolveParticipant(
 		if pid, ok := emailCache[email]; ok {
 			return pid, nil
 		}
-		result, err := s.EnsureParticipantsBatch([]mime.Address{
+		result, err := s.EnsureParticipantsBatch(ctx, []mime.Address{
 			{Email: email},
 		})
 		if err != nil {

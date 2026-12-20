@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go.kenn.io/msgvault/internal/testutil"
 	"go.kenn.io/msgvault/internal/vector"
 )
 
@@ -45,6 +47,87 @@ func TestFusedSearch_BothSignalsContribute(t *testing.T) {
 	require.Equalf(int64(2), hits[0].MessageID, "expected msg 2 at top, got %+v", hits)
 	assert.Falsef(math.IsNaN(hits[0].BM25Score), "top hit BM25Score should not be NaN: %+v", hits[0])
 	assert.Falsef(math.IsNaN(hits[0].VectorScore), "top hit VectorScore should not be NaN: %+v", hits[0])
+}
+
+func TestFusedSearch_ReadyAcceleratorFusesBothSignals(t *testing.T) {
+	b, ctx := newFusedBackendForTest(t)
+	generationID := seedAndEmbed(t, b, map[int64][]float32{
+		1: unitVec(768, 0),
+		2: unitVec(768, 1),
+		3: unitVec(768, 2),
+	})
+	installReadyFlatAccelerator(t, b, generationID, 768)
+	require.NoError(t, b.ActivateGeneration(ctx, generationID, true))
+
+	hits, metadata, err := b.FusedSearch(ctx, vector.FusedRequest{
+		FTSTerms: []string{"meeting"}, QueryVec: unitVec(768, 1),
+		Generation: generationID, KPerSignal: 2, Limit: 5, RRFK: 60,
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, hits)
+	assert.Equal(t, int64(2), hits[0].MessageID)
+	assert.False(t, math.IsNaN(hits[0].BM25Score))
+	assert.False(t, math.IsNaN(hits[0].VectorScore))
+	assert.True(t, metadata.PoolSaturated, "the vector K+1 probe should report the capped pool")
+	assert.Equal(t, acceleratorKind, metadata.Accelerator)
+}
+
+func TestFusedSearch_ReadyAcceleratorReportsUnderfilledWorkCeiling(t *testing.T) {
+	b, ctx := newFusedBackendForTest(t)
+	vectors := make(map[int64][]float32, 80)
+	for i := range 80 {
+		vectors[int64(i+1)] = []float32{1, float32(i) / 100, 0, 0}
+	}
+	generationID := seedAndEmbed(t, b, vectors)
+	installReadyFlatAccelerator(t, b, generationID, 4)
+	b.annWorkCeiling = 32
+	_, err := b.mainDB.ExecContext(t.Context(), `UPDATE messages SET deleted_at = CURRENT_TIMESTAMP WHERE id <= 40`)
+	require.NoError(t, err)
+
+	hits, metadata, err := b.FusedSearch(ctx, vector.FusedRequest{
+		QueryVec: unitVec(4, 0), Generation: generationID,
+		KPerSignal: 5, Limit: 5, RRFK: 60,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, hits)
+	assert.True(t, metadata.PoolSaturated)
+	assert.False(t, metadata.CandidatePoolOmitted, "a work ceiling alone does not prove a K limit")
+}
+
+func TestFusedSearchReportsExactRetrievalPaths(t *testing.T) {
+	for _, path := range []string{"exact", "exact-filter", "exact-fallback"} {
+		t.Run(path, func(t *testing.T) {
+			b, ctx := newFusedBackendForTest(t)
+			gen := seedAndEmbed(t, b, map[int64][]float32{
+				1: unitVec(4, 0), 2: unitVec(4, 1), 3: unitVec(4, 2),
+			})
+			req := vector.FusedRequest{
+				FTSTerms: []string{"meeting"}, QueryVec: unitVec(4, 1),
+				Generation: gen, KPerSignal: 2, Limit: 5, RRFK: 60,
+			}
+			if path != "exact" {
+				installReadyFlatAccelerator(t, b, gen, 4)
+			}
+			if path == "exact-filter" {
+				req.Filter.MessageIDs = []int64{1, 2, 3}
+			}
+			if path == "exact-fallback" {
+				_, err := b.db.ExecContext(t.Context(), `DROP TABLE `+acceleratorTableName(gen))
+				require.NoError(t, err)
+				_, err = b.db.ExecContext(t.Context(), `CREATE TABLE `+acceleratorTableName(gen)+` (embedding BLOB)`)
+				require.NoError(t, err)
+			}
+
+			hits, metadata, err := b.FusedSearch(ctx, req)
+			require.NoError(t, err)
+			require.NotEmpty(t, hits)
+			assert.Equal(t, int64(2), hits[0].MessageID)
+			assert.False(t, math.IsNaN(hits[0].BM25Score))
+			assert.False(t, math.IsNaN(hits[0].VectorScore))
+			assert.Equal(t, path, metadata.Accelerator)
+			assert.True(t, metadata.PoolSaturated)
+		})
+	}
 }
 
 func TestFusedSearch_FTSOnly_VectorScoreIsNaN(t *testing.T) {
@@ -101,6 +184,53 @@ func TestFusedSearch_VectorOnly_BM25ScoreIsNaN(t *testing.T) {
 	assert.False(math.IsNaN(hits[0].VectorScore), "VectorScore should be present")
 }
 
+func TestNormalizeFusedMainDSNHandlesNetURLWindowsPath(t *testing.T) {
+	got, err := normalizeFusedMainDSN(
+		`file://C:%5CUsers%5Crunner%5Carchive.db?cache=shared`,
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, `file:///C:/Users/runner/archive.db?cache=shared`, got)
+}
+
+func TestFusedSearch_MainFileURIWithQuery(t *testing.T) {
+	require := require.New(t)
+	ctx := t.Context()
+	main, mainPath := openFusedMainDB(t)
+	uriPath := filepath.ToSlash(mainPath)
+	if filepath.VolumeName(mainPath) != "" && !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	mainDSN := (&url.URL{
+		Scheme:   "file",
+		Path:     uriPath,
+		RawQuery: "cache=shared",
+	}).String()
+	b, err := Open(ctx, Options{
+		Path:      filepath.Join(t.TempDir(), "vectors.db"),
+		MainPath:  mainDSN,
+		Dimension: 768,
+		MainDB:    main,
+	})
+	require.NoError(err, "Open backend")
+	t.Cleanup(func() { _ = b.Close() })
+
+	generation := seedAndEmbed(t, b, map[int64][]float32{
+		2: unitVec(768, 1),
+	})
+	require.NoError(b.ActivateGeneration(ctx, generation, true))
+	hits, _, err := b.FusedSearch(ctx, vector.FusedRequest{
+		FTSTerms:   []string{"meeting"},
+		Generation: generation,
+		KPerSignal: 10,
+		Limit:      5,
+		RRFK:       60,
+	})
+	require.NoError(err, "FusedSearch through file URI")
+	require.NotEmpty(hits)
+	assert.Equal(t, int64(2), hits[0].MessageID)
+}
+
 // TestFusedSearch_AnnSaturation_VectorOnly proves ANN-side saturation
 // is reported even when BM25 is silent. Regression for the bug where
 // the returned saturated flag was derived solely from the BM25 pool
@@ -125,9 +255,10 @@ func TestFusedSearch_AnnSaturation_VectorOnly(t *testing.T) {
 		Limit:      10,
 		RRFK:       60,
 	}
-	hits, saturated, err := b.FusedSearch(ctx, req)
+	hits, metadata, err := b.FusedSearch(ctx, req)
 	require.NoError(t, err, "FusedSearch")
-	assert.Truef(t, saturated, "saturated for ANN pool of 5 with KPerSignal=2 should be true (hits=%d)", len(hits))
+	assert.Truef(t, metadata.PoolSaturated, "saturated for ANN pool of 5 with KPerSignal=2 should be true (hits=%d)", len(hits))
+	assert.True(t, metadata.CandidatePoolOmitted)
 }
 
 // TestFusedSearch_AnnSaturation_BelowCap is the counter-test for
@@ -148,9 +279,9 @@ func TestFusedSearch_AnnSaturation_BelowCap(t *testing.T) {
 		Limit:      10,
 		RRFK:       60,
 	}
-	_, saturated, err := b.FusedSearch(ctx, req)
+	_, metadata, err := b.FusedSearch(ctx, req)
 	require.NoError(t, err, "FusedSearch")
-	assert.False(t, saturated, "saturated for ANN pool of 2 with KPerSignal=5 should be false")
+	assert.False(t, metadata.PoolSaturated, "saturated for ANN pool of 2 with KPerSignal=5 should be false")
 }
 
 func TestFusedSearch_NoSignals_Errors(t *testing.T) {
@@ -184,7 +315,7 @@ func TestFusedSearch_UnknownGeneration(t *testing.T) {
 // most-relevant messages from the fused signal.
 func TestFusedSearch_BM25TopKRespectsRank(t *testing.T) {
 	require := require.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	// Fresh main DB where we control the FTS content density so BM25
 	// produces a known ranking. Message 5 gets the highest rank by
 	// having "meeting" dense in a short doc; 4 is next; 1 is barely
@@ -282,6 +413,7 @@ func TestFusedSearch_BM25TopKRespectsRank(t *testing.T) {
 // schema used by FusedSearch. Cleanup is registered via t.Cleanup.
 func openFusedMainWithSchema(t *testing.T, path string) *sql.DB {
 	t.Helper()
+	testutil.SkipIfPostgres(t, "SQLite fixtures require SQLite")
 	db, err := sql.Open("sqlite3", path)
 	require.NoError(t, err, "open main")
 	t.Cleanup(func() { _ = db.Close() })
@@ -290,7 +422,8 @@ func openFusedMainWithSchema(t *testing.T, path string) *sql.DB {
 	CREATE TABLE messages (
 	    id INTEGER PRIMARY KEY,
 	    subject TEXT,
-	    message_type TEXT NOT NULL DEFAULT 'email',
+	    list_id TEXT,
+	    message_type TEXT DEFAULT 'email',
 	    source_id INTEGER,
     sender_id INTEGER,
     has_attachments INTEGER DEFAULT 0,
@@ -311,13 +444,14 @@ CREATE TABLE message_recipients (
     recipient_type TEXT NOT NULL,
     participant_id INTEGER NOT NULL
 );`
-	_, err = db.Exec(schema)
+	_, err = db.ExecContext(t.Context(), schema)
 	require.NoError(t, err, "schema")
 	return db
 }
 
 func openFusedMainWithoutMessageType(t *testing.T, path string) *sql.DB {
 	t.Helper()
+	testutil.SkipIfPostgres(t, "SQLite fixtures require SQLite")
 	db, err := sql.Open("sqlite3", path)
 	require.NoError(t, err, "open main")
 	t.Cleanup(func() { _ = db.Close() })
@@ -325,6 +459,7 @@ func openFusedMainWithoutMessageType(t *testing.T, path string) *sql.DB {
 	CREATE TABLE messages (
 	    id INTEGER PRIMARY KEY,
 	    subject TEXT,
+	    list_id TEXT,
 	    source_id INTEGER,
     sender_id INTEGER,
     has_attachments INTEGER DEFAULT 0,
@@ -345,7 +480,7 @@ CREATE TABLE message_recipients (
     recipient_type TEXT NOT NULL,
     participant_id INTEGER NOT NULL
 );`
-	_, err = db.Exec(schema)
+	_, err = db.ExecContext(t.Context(), schema)
 	require.NoError(t, err, "schema")
 	return db
 }
@@ -399,7 +534,7 @@ func TestFusedSearch_PinnedPoolKeepsAttach(t *testing.T) {
 	// were unpinned AND vec.* actually missing, we wouldn't hang.
 	// With the pin it will timeout waiting for the tx's conn — which
 	// is exactly the intended serialisation, not a failure.
-	queryCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	queryCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond) //nolint:kennlint // deadlinetest: the deadline is the expected result; the open transaction holds the pinned connection
 	defer cancel()
 	// This is a serialisation probe, not a data read: we only inspect
 	// secondErr to distinguish a deadlock-avoidance timeout from a
@@ -432,7 +567,7 @@ func TestFusedSearch_PinnedPoolKeepsAttach(t *testing.T) {
 // the expected subset.
 func TestFusedSearch_AfterBeforeBoundaries_TextDate(t *testing.T) {
 	require := require.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	dir := t.TempDir()
 	mainPath := filepath.Join(dir, "main.db")
 	main := openFusedMainWithSchema(t, mainPath)
@@ -523,19 +658,21 @@ func TestFusedSearch_AfterBeforeBoundaries_TextDate(t *testing.T) {
 
 func TestFusedSearch_MessageTypeFilter(t *testing.T) {
 	require := require.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	dir := t.TempDir()
 	mainPath := filepath.Join(dir, "main.db")
 	main := openFusedMainWithSchema(t, mainPath)
 
 	rows := []struct {
 		id          int64
-		messageType string
+		messageType any
 	}{
 		{1, "email"},
 		{2, "sms"},
 		{3, "sms"},
 		{4, "mms"},
+		{5, ""},
+		{6, nil},
 	}
 	for _, r := range rows {
 		_, err := main.ExecContext(ctx,
@@ -576,11 +713,27 @@ func TestFusedSearch_MessageTypeFilter(t *testing.T) {
 		got[h.MessageID] = true
 	}
 	assert.Equal(t, map[int64]bool{2: true, 3: true}, got, "message_type=sms hits")
+
+	hits, _, err = b.FusedSearch(ctx, vector.FusedRequest{
+		FTSTerms:   []string{"topic"},
+		Generation: gid,
+		Filter:     vector.Filter{MessageTypes: []string{"email"}},
+		KPerSignal: 10,
+		Limit:      10,
+		RRFK:       60,
+	})
+	require.NoError(err, "FusedSearch legacy email")
+	got = make(map[int64]bool, len(hits))
+	for _, hit := range hits {
+		got[hit.MessageID] = true
+	}
+	assert.Equal(t, map[int64]bool{1: true, 5: true, 6: true}, got,
+		"message_type=email must include typed, legacy empty, and legacy NULL rows")
 }
 
 func TestFusedSearch_LegacySchemaWithoutMessageType(t *testing.T) {
 	require := require.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	dir := t.TempDir()
 	mainPath := filepath.Join(dir, "main.db")
 	main := openFusedMainWithoutMessageType(t, mainPath)
@@ -611,12 +764,13 @@ func TestFusedSearch_LegacySchemaWithoutMessageType(t *testing.T) {
 	hits, _, err := b.FusedSearch(ctx, vector.FusedRequest{
 		FTSTerms:   []string{"topic"},
 		Generation: gid,
+		Filter:     vector.Filter{MessageTypes: []string{"email"}},
 		KPerSignal: 10,
 		Limit:      10,
 		RRFK:       60,
 	})
 	require.NoError(err, "FusedSearch")
-	require.Len(hits, 1, "legacy message should still be searchable")
+	require.Len(hits, 1, "legacy schema should be treated as email")
 	assert.Equal(t, int64(1), hits[0].MessageID, "legacy hit")
 }
 
@@ -630,7 +784,7 @@ func TestFusedSearch_LegacySchemaWithoutMessageType(t *testing.T) {
 func TestFusedSearch_SenderMatchesFromRecipientOnly(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	dir := t.TempDir()
 	mainPath := filepath.Join(dir, "main.db")
 	main := openFusedMainWithSchema(t, mainPath)
@@ -898,7 +1052,7 @@ func TestFusedSearch_EmptyFilteredSetReportsNotSaturated(t *testing.T) {
 	require.NoError(b.ActivateGeneration(ctx, gid, true), "ActivateGeneration")
 
 	yes := true
-	hits, saturated, err := b.FusedSearch(ctx, vector.FusedRequest{
+	hits, metadata, err := b.FusedSearch(ctx, vector.FusedRequest{
 		QueryVec:   unitVec(768, 0),
 		Generation: gid,
 		FTSTerms:   []string{"report"},
@@ -907,7 +1061,7 @@ func TestFusedSearch_EmptyFilteredSetReportsNotSaturated(t *testing.T) {
 	})
 	require.NoError(err, "FusedSearch")
 	require.Emptyf(hits, "want empty (filter excludes everything); got %+v", hits)
-	assert.False(t, saturated, "saturation requires overflow, which is impossible when no rows pass the filter")
+	assert.False(t, metadata.PoolSaturated, "saturation requires overflow, which is impossible when no rows pass the filter")
 }
 
 // TestFusedSearch_SubjectBoostOverFetchesBeyondLimit regresses the
@@ -1116,4 +1270,125 @@ func TestFusedSearch_DimensionMismatch(t *testing.T) {
 		KPerSignal: 10, Limit: 5, RRFK: 60,
 	})
 	assert.ErrorIs(t, err, vector.ErrDimensionMismatch)
+}
+
+func TestKitFusionOrderingMissingLegsBoostAndFilters(t *testing.T) {
+	b, ctx := newFusedBackendForTest(t)
+	_, err := b.mainDB.ExecContext(ctx, `DELETE FROM messages; DELETE FROM messages_fts;
+ INSERT INTO messages(id, subject) VALUES (3, 'ordinary'), (7, 'ordinary'), (9, 'Priority report');
+ INSERT INTO messages_fts(rowid, subject, body) VALUES (3, 'ordinary', 'needle'), (7, 'ordinary', 'needle'), (9, 'Priority report', 'other');`)
+	require.NoError(t, err)
+	generation := seedAndEmbed(t, b, map[int64][]float32{
+		3: {0.8, 0.6, 0, 0}, 7: {1, 0, 0, 0}, 9: {0, 0, 1, 0},
+	})
+	installReadyFlatAccelerator(t, b, generation, 4)
+	request := vector.FusedRequest{Generation: generation, FTSTerms: []string{"needle"}, QueryVec: []float32{1, 0, 0, 0}, KPerSignal: 10, Limit: 10, RRFK: 60}
+	hits, _, err := b.FusedSearch(ctx, request)
+	require.NoError(t, err)
+	require.Len(t, hits, 3)
+	assert.Equal(t, []int64{3, 7, 9}, []int64{hits[0].MessageID, hits[1].MessageID, hits[2].MessageID})
+	assert.InDelta(t, 1.0/61+1.0/62, hits[0].RRFScore, 1e-12)
+	assert.InDelta(t, hits[0].RRFScore, hits[1].RRFScore, 0)
+	assert.True(t, math.IsNaN(hits[2].BM25Score))
+	assert.False(t, math.IsNaN(hits[2].VectorScore))
+
+	request.SubjectBoost = 3
+	request.SubjectTerms = []string{"priority"}
+	request.Limit = 1
+	hits, _, err = b.FusedSearch(ctx, request)
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+	assert.Equal(t, int64(9), hits[0].MessageID)
+	assert.True(t, hits[0].SubjectBoosted)
+	assert.InDelta(t, 3.0/63, hits[0].RRFScore, 1e-12)
+
+	request.Filter.MessageIDs = []int64{7}
+	hits, _, err = b.FusedSearch(ctx, request)
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+	assert.Equal(t, int64(7), hits[0].MessageID)
+	assert.False(t, hits[0].SubjectBoosted)
+	assert.InDelta(t, 2.0/61, hits[0].RRFScore, 1e-12)
+
+	// An unindexed message contributes through the lexical leg alone.
+	require.NoError(t, b.Delete(ctx, generation, []int64{7}))
+	hits, _, err = b.FusedSearch(ctx, request)
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+	assert.Equal(t, int64(7), hits[0].MessageID)
+	assert.True(t, math.IsNaN(hits[0].VectorScore))
+	assert.False(t, math.IsNaN(hits[0].BM25Score))
+}
+
+func TestFusedSearch_CandidatePoolOmission(t *testing.T) {
+	for _, path := range []string{"cte", "accelerator"} {
+		t.Run(path, func(t *testing.T) {
+			b, ctx := newFusedBackendForTest(t)
+			gen := seedAndEmbed(t, b, map[int64][]float32{1: {1, 0.3, 0, 0}, 2: {1, 0.5, 0, 0}, 3: {1, 0.1, 0, 0}, 4: {1, 0.2, 0, 0}, 5: {1, 0.4, 0, 0}})
+			_, err := b.mainDB.ExecContext(t.Context(), `DELETE FROM messages_fts`)
+			require.NoError(t, err)
+			for id, rank := range map[int64]int{1: 1, 2: 2, 3: 3, 4: 5, 5: 4} {
+				_, err := b.mainDB.ExecContext(t.Context(), `INSERT INTO messages_fts(rowid,subject,body) VALUES (?, '', ?)`, id, strings.Repeat("invoice ", 6-rank)+strings.Repeat("filler ", rank))
+				require.NoError(t, err)
+			}
+			if path == "accelerator" {
+				installReadyFlatAccelerator(t, b, gen, 4)
+				b.exactFilterVectorThreshold = 1
+			}
+
+			for _, tc := range []struct {
+				name       string
+				ids        []int64
+				deleted    bool
+				unembedded bool
+				term       string
+				limit      int
+				omitted    bool
+				wantIDs    []int64
+				wantScores []float64
+			}{
+				{"recovered_probes_later_omission", []int64{1, 2, 3, 4, 5}, false, false, "invoice", 10, true, []int64{1, 3, 2, 4}, []float64{1.0 / 61, 1.0 / 61, 1.0 / 62, 1.0 / 62}},
+				{"complete_union", []int64{1, 2, 3, 4}, false, false, "invoice", 10, false, []int64{1, 3, 2, 4}, []float64{1.0 / 61, 1.0 / 61, 1.0 / 62, 1.0 / 62}},
+				{"deleted_omission", []int64{1, 2, 3, 4, 5}, true, false, "invoice", 10, false, []int64{1, 3, 2, 4}, []float64{1.0 / 61, 1.0 / 61, 1.0 / 62, 1.0 / 62}},
+				{"page_inside_union", []int64{1, 2, 3, 4, 5}, false, false, "invoice", 1, false, []int64{1}, []float64{1.0 / 61}},
+				{"empty_lexical_leg", []int64{1, 2, 3, 4, 5}, false, false, "missing", 10, true, []int64{3, 4}, []float64{1.0 / 61, 1.0 / 62}},
+				{"unembedded_lexical_omission", nil, false, true, "invoice", 10, true, []int64{1, 3, 2, 4}, []float64{1.0 / 61, 1.0 / 61, 1.0 / 62, 1.0 / 62}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					assert, require := assert.New(t), require.New(t)
+					_, err := b.mainDB.ExecContext(t.Context(), `UPDATE messages SET deleted_at = CASE WHEN ? THEN CURRENT_TIMESTAMP END WHERE id=5`, tc.deleted)
+					require.NoError(err)
+					if tc.unembedded {
+						require.NoError(b.Delete(ctx, gen, []int64{5}))
+					}
+					req := vector.FusedRequest{Generation: gen, FTSTerms: []string{tc.term}, QueryVec: []float32{1, 0, 0, 0}, KPerSignal: 2, Limit: tc.limit, RRFK: 60, Filter: vector.Filter{MessageIDs: tc.ids}}
+					hits, meta, err := b.FusedSearch(ctx, req)
+					require.NoError(err)
+					if path == "accelerator" {
+						assert.Equal(acceleratorKind, meta.Accelerator)
+					}
+					assert.Equal(tc.omitted, meta.CandidatePoolOmitted)
+					gotIDs := make([]int64, len(hits))
+					for i, hit := range hits {
+						gotIDs[i] = hit.MessageID
+					}
+					require.Equal(tc.wantIDs, gotIDs)
+					for i, hit := range hits {
+						assert.InDelta(tc.wantScores[i], hit.RRFScore, 1e-12)
+						switch hit.MessageID {
+						case 1, 2:
+							assert.True(math.IsNaN(hit.VectorScore))
+							assert.False(math.IsNaN(hit.BM25Score))
+						case 3:
+							assert.True(math.IsNaN(hit.BM25Score))
+							assert.InDelta(0.9, hit.VectorScore, 1e-6)
+						case 4:
+							assert.True(math.IsNaN(hit.BM25Score))
+							assert.InDelta(0.8, hit.VectorScore, 1e-6)
+						}
+					}
+				})
+			}
+		})
+	}
 }

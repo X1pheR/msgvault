@@ -3,11 +3,15 @@ import type {
   ExploreCacheUnavailable,
   ExploreGroupDimension,
   ExploreGroupRow,
+  ExploreGroupOverview,
+  ExploreGroupResult,
   ExplorePredicate
 } from './models';
 
+export type GroupDetailAuthority = Pick<ExploreGroupResult, 'cacheRevision' | 'searchProvenance' | 'candidateSnapshotId'>;
+
 export type GroupDetailLookup =
-  | { status: 'found'; row: ExploreGroupRow }
+  | { status: 'found'; row: ExploreGroupRow; overview?: ExploreGroupOverview; authority: GroupDetailAuthority }
   | { status: 'missing' }
   | { status: 'unavailable'; unavailable: ExploreCacheUnavailable };
 
@@ -33,5 +37,6 @@ export async function findGroupDetail(
     return { status: 'unavailable', unavailable: loaded.unavailable };
   }
   const row = loaded.result.rows.find((candidate) => candidate.key === key);
-  return row ? { status: 'found', row } : { status: 'missing' };
+  const { cacheRevision, searchProvenance, candidateSnapshotId } = loaded.result;
+  return row ? { status: 'found', row, overview: loaded.result.overview, authority: { cacheRevision, searchProvenance, candidateSnapshotId } } : { status: 'missing' };
 }

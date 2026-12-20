@@ -23,6 +23,9 @@ type PersonAttributeStore interface {
 	SetPersonAttributeValueContext(
 		ctx context.Context, input store.PersonAttributeValueInput,
 	) (*store.PersonAttributeWrite, error)
+	AppendPersonNoteContext(
+		ctx context.Context, input store.PersonNoteAppendInput,
+	) (*store.PersonAttributeWrite, error)
 	SupersedePersonAttributeValueContext(
 		ctx context.Context, input store.PersonAttributeSupersedeInput,
 	) (*store.PersonAttributeWrite, error)
@@ -41,32 +44,54 @@ type PersonAttributesResponse struct {
 	Attributes []PersonAttributeGroup `json:"attributes"`
 }
 
+// PersonAttributeConflictResponse gives optimistic clients the current value
+// needed to review and retry a lost compare-and-swap write.
+type PersonAttributeConflictResponse struct {
+	Error          string                      `json:"error"`
+	Message        string                      `json:"message,omitempty"`
+	CurrentValueID *int64                      `json:"current_value_id,omitzero" nullable:"false"`
+	CurrentValue   *store.PersonAttributeValue `json:"current_value,omitzero" nullable:"false"`
+}
+
 // SetPersonAttributeRequest carries a typed value and its provenance.
 type SetPersonAttributeRequest struct {
 	Value           store.AttributeValue `json:"value"`
-	Ordinal         *int64               `json:"ordinal,omitempty"`
+	Ordinal         *int64               `json:"ordinal,omitzero" nullable:"false"`
 	Source          string               `json:"source,omitempty" enum:"user,carddav_import,vcard_import,archive_observation,extraction,enrichment,system"`
-	SourceRef       *string              `json:"source_ref,omitempty"`
-	Confidence      *float64             `json:"confidence,omitempty"`
-	Actor           *string              `json:"actor,omitempty"`
+	SourceRef       *string              `json:"source_ref,omitzero" nullable:"false"`
+	Confidence      *float64             `json:"confidence,omitzero" nullable:"false"`
+	Actor           *string              `json:"actor,omitzero" nullable:"false"`
 	ActiveFrom      *time.Time           `json:"active_from,omitempty"`
 	ActiveUntil     *time.Time           `json:"active_until,omitempty"`
-	ExpectedValueID *int64               `json:"expected_value_id,omitempty"`
+	ExpectedValueID *int64               `json:"expected_value_id,omitzero" nullable:"false" doc:"Positive ID compares the current value; zero requires no current value"`
+}
+
+// AppendPersonNoteRequest carries one note fragment and its provenance.
+type AppendPersonNoteRequest struct {
+	Text       string   `json:"text"`
+	Source     string   `json:"source,omitempty" enum:"user,carddav_import,vcard_import,archive_observation,extraction,enrichment,system"`
+	SourceRef  *string  `json:"source_ref,omitzero" nullable:"false"`
+	Confidence *float64 `json:"confidence,omitzero" nullable:"false"`
+	Actor      *string  `json:"actor,omitzero" nullable:"false"`
 }
 
 func (s *Server) registerPersonAttributeRoutes(api huma.API) {
 	list := rawAPIV1Operation("listPersonAttributes", http.MethodGet,
-		"/persons/{id}/attributes", "List a person's typed attributes")
+		"/people/{id}/attributes", "List a person's typed attributes")
 	addPersonIDParameter(&list)
+	ordinal := queryIntegerParam("ordinal", "Restrict values to one ordinal within a definition")
+	ordinal.Schema.Minimum = new(float64(0))
 	list.Parameters = append(list.Parameters,
 		queryBooleanParam("history", "Include superseded values"),
-		queryStringParam("slug", "Restrict the response to one definition slug", false))
+		queryStringParam("slug", "Restrict the response to one definition slug", false),
+		ordinal,
+		queryStringParam("universal_id", "Restrict the response to one portable definition identifier", false))
 	list.Responses = jsonResponsesFor[PersonAttributesResponse](api)
 	addErrorResponses(api, list.Responses, http.StatusNotFound, http.StatusServiceUnavailable)
 	registerRawHumaRoute(api, list, s.handleListPersonAttributes)
 
 	set := rawAPIV1Operation("setPersonAttribute", http.MethodPut,
-		"/persons/{id}/attributes/{slug}", "Set a person's attribute value")
+		"/people/{id}/attributes/{slug}", "Set a person's attribute value")
 	addPersonIDParameter(&set)
 	addAttributeSlugParameter(&set)
 	set.Parameters = append(set.Parameters,
@@ -75,10 +100,22 @@ func (s *Server) registerPersonAttributeRoutes(api huma.API) {
 	set.Responses = jsonResponsesFor[store.PersonAttributeWrite](api)
 	addErrorResponses(api, set.Responses, http.StatusBadRequest, http.StatusConflict,
 		http.StatusNotFound, http.StatusServiceUnavailable)
+	set.Responses[httpStatusKey(http.StatusConflict)] = personAttributeConflictResponse(api)
 	registerRawHumaRoute(api, set, s.handleSetPersonAttribute)
 
+	appendNote := rawAPIV1Operation("appendPersonNote", http.MethodPost,
+		"/people/{id}/notes/append", "Append to a person's notes")
+	addPersonIDParameter(&appendNote)
+	appendNote.Parameters = append(appendNote.Parameters,
+		queryBooleanParam("dry_run", "Validate and preview without writing"))
+	appendNote.RequestBody = jsonRequestBodyFor[AppendPersonNoteRequest](api)
+	appendNote.Responses = jsonResponsesFor[store.PersonAttributeWrite](api)
+	addErrorResponses(api, appendNote.Responses, http.StatusBadRequest, http.StatusConflict,
+		http.StatusNotFound, http.StatusServiceUnavailable)
+	registerRawHumaRoute(api, appendNote, s.handleAppendPersonNote)
+
 	clearOperation := rawAPIV1Operation("clearPersonAttribute", http.MethodDelete,
-		"/persons/{id}/attributes/{slug}", "Supersede a person's attribute value")
+		"/people/{id}/attributes/{slug}", "Supersede a person's attribute value")
 	addPersonIDParameter(&clearOperation)
 	addAttributeSlugParameter(&clearOperation)
 	clearOperation.Parameters = append(clearOperation.Parameters,
@@ -89,12 +126,22 @@ func (s *Server) registerPersonAttributeRoutes(api huma.API) {
 	clearOperation.Responses = jsonResponsesFor[store.PersonAttributeWrite](api)
 	addErrorResponses(api, clearOperation.Responses, http.StatusBadRequest, http.StatusConflict,
 		http.StatusNotFound, http.StatusServiceUnavailable)
+	clearOperation.Responses[httpStatusKey(http.StatusConflict)] = personAttributeConflictResponse(api)
 	registerRawHumaRoute(api, clearOperation, s.handleClearPersonAttribute)
+}
+
+func personAttributeConflictResponse(api huma.API) *huma.Response {
+	return &huma.Response{
+		Description: http.StatusText(http.StatusConflict),
+		Content: map[string]*huma.MediaType{
+			applicationJSONMediaType: {Schema: schemaFor[PersonAttributeConflictResponse](api)},
+		},
+	}
 }
 
 func addAttributeSlugParameter(operation *huma.Operation) {
 	operation.Parameters = append(operation.Parameters, &huma.Param{
-		Name: "slug", In: "path", Required: true,
+		Name: "slug", In: pathKey, Required: true,
 		Description: "Immutable attribute definition slug",
 		Schema:      &huma.Schema{Type: huma.TypeString},
 	})
@@ -114,7 +161,21 @@ func (s *Server) handleListPersonAttributes(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
+	ordinal, ok := attributeOrdinalQuery(w, r)
+	if !ok {
+		return
+	}
 	slug := strings.TrimSpace(r.URL.Query().Get("slug"))
+	universalID := strings.TrimSpace(r.URL.Query().Get("universal_id"))
+	if ordinal != nil && slug == "" && universalID == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "ordinal requires slug or universal_id")
+		return
+	}
+	if slug != "" && universalID != "" {
+		writeError(w, http.StatusBadRequest, "bad_request",
+			"slug and universal_id cannot both be provided")
+		return
+	}
 	if slug != "" {
 		if err := store.ValidateAttributeSlug(slug); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_attribute_slug", err.Error())
@@ -131,11 +192,25 @@ func (s *Server) handleListPersonAttributes(w http.ResponseWriter, r *http.Reque
 		s.writeAttributeError(w, err)
 		return
 	}
-	values, err := attributes.ListPersonAttributeValuesContext(r.Context(), personID,
-		store.PersonAttributeQuery{DefinitionSlug: slug, IncludeHistory: includeHistory})
-	if err != nil {
-		s.writeAttributeError(w, err)
-		return
+	valueSlug := slug
+	if universalID != "" {
+		for _, definition := range definitions {
+			if definition.UniversalID == universalID {
+				valueSlug = definition.Slug
+				break
+			}
+		}
+	}
+	values := []store.PersonAttributeValue{}
+	if universalID == "" || valueSlug != "" {
+		values, err = attributes.ListPersonAttributeValuesContext(r.Context(), personID,
+			store.PersonAttributeQuery{
+				DefinitionSlug: valueSlug, Ordinal: ordinal, IncludeHistory: includeHistory,
+			})
+		if err != nil {
+			s.writeAttributeError(w, err)
+			return
+		}
 	}
 
 	current := make(map[string][]store.PersonAttributeValue, len(definitions))
@@ -158,6 +233,9 @@ func (s *Server) handleListPersonAttributes(w http.ResponseWriter, r *http.Reque
 		if slug != "" && definition.Slug != slug {
 			continue
 		}
+		if universalID != "" && definition.UniversalID != universalID {
+			continue
+		}
 		// Inactive definitions appear only while values remain stored under
 		// them; hiding those values entirely would look like data loss.
 		if !definition.IsActive && !stored[definition.Slug] {
@@ -171,9 +249,6 @@ func (s *Server) handleListPersonAttributes(w http.ResponseWriter, r *http.Reque
 		}
 		if includeHistory {
 			group.History = history[definition.Slug]
-			if group.History == nil {
-				group.History = []store.PersonAttributeValue{}
-			}
 		}
 		response.Attributes = append(response.Attributes, group)
 	}
@@ -199,9 +274,9 @@ func (s *Server) handleSetPersonAttribute(w http.ResponseWriter, r *http.Request
 	if !decodeAttributeRequest(w, r, &request) {
 		return
 	}
-	if request.ExpectedValueID != nil && *request.ExpectedValueID < 1 {
+	if request.ExpectedValueID != nil && *request.ExpectedValueID < 0 {
 		writeError(w, http.StatusBadRequest, "invalid_expected_value_id",
-			"expected_value_id must be a positive integer")
+			"expected_value_id must be zero (expect no current value) or a positive integer")
 		return
 	}
 	source := store.Provenance(strings.TrimSpace(request.Source))
@@ -233,40 +308,50 @@ func (s *Server) handleClearPersonAttribute(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
+	query, ok := s.attributeClearQuery(w, r)
+	if !ok {
+		return
+	}
+	write, err := attributes.SupersedePersonAttributeValueContext(r.Context(),
+		store.PersonAttributeSupersedeInput{
+			PersonID: personID, DefinitionSlug: slug, Ordinal: query.ordinal,
+			ExpectedValueID: query.expectedValueID, DryRun: query.dryRun,
+		})
+	if err != nil {
+		s.writeAttributeError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, write)
+}
+
+func (s *Server) handleAppendPersonNote(w http.ResponseWriter, r *http.Request) {
+	attributes, ok := s.personAttributeStore(w)
+	if !ok {
+		return
+	}
+	personID, ok := personProfileID(w, r)
+	if !ok {
+		return
+	}
 	dryRun, _, err := queryBool(r, "dry_run")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	expectedValueID, hasExpectedValueID, err := queryInt64(r, "expected_value_id")
-	if err != nil {
-		s.rejectBadParam(w, err)
+	var request AppendPersonNoteRequest
+	if !decodeAttributeRequest(w, r, &request) {
 		return
 	}
-	if hasExpectedValueID && expectedValueID < 1 {
-		writeError(w, http.StatusBadRequest, "invalid_expected_value_id",
-			"expected_value_id must be a positive integer")
-		return
+	source := store.Provenance(strings.TrimSpace(request.Source))
+	if source == "" {
+		source = store.ProvenanceUser
 	}
-	var expectedValueIDPtr *int64
-	if hasExpectedValueID {
-		expectedValueIDPtr = &expectedValueID
-	}
-	var ordinal *int64
-	if raw := strings.TrimSpace(r.URL.Query().Get("ordinal")); raw != "" {
-		parsed, parseErr := strconv.ParseInt(raw, 10, 64)
-		if parseErr != nil || parsed < 0 {
-			writeError(w, http.StatusBadRequest, "invalid_ordinal",
-				"ordinal must be a non-negative integer")
-			return
-		}
-		ordinal = &parsed
-	}
-	write, err := attributes.SupersedePersonAttributeValueContext(r.Context(),
-		store.PersonAttributeSupersedeInput{
-			PersonID: personID, DefinitionSlug: slug, Ordinal: ordinal,
-			ExpectedValueID: expectedValueIDPtr, DryRun: dryRun,
-		})
+	write, err := attributes.AppendPersonNoteContext(r.Context(), store.PersonNoteAppendInput{
+		PersonID: personID, Text: request.Text, Source: source,
+		SourceRef: request.SourceRef, Confidence: request.Confidence,
+		Actor: request.Actor, DryRun: dryRun,
+	})
 	if err != nil {
 		s.writeAttributeError(w, err)
 		return
@@ -295,6 +380,53 @@ func personAttributeTarget(w http.ResponseWriter, r *http.Request) (int64, strin
 		return 0, "", false
 	}
 	return personID, slug, true
+}
+
+// attributeClearParams holds the query parameters both attribute clear routes accept.
+type attributeClearParams struct {
+	ordinal, expectedValueID *int64
+	dryRun                   bool
+}
+
+func (s *Server) attributeClearQuery(w http.ResponseWriter, r *http.Request) (attributeClearParams, bool) {
+	var params attributeClearParams
+	dryRun, _, err := queryBool(r, "dry_run")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return params, false
+	}
+	params.dryRun = dryRun
+	expectedValueID, hasExpectedValueID, err := queryInt64(r, "expected_value_id")
+	if err != nil {
+		s.rejectBadParam(w, err)
+		return params, false
+	}
+	if hasExpectedValueID {
+		if expectedValueID < 1 {
+			writeError(w, http.StatusBadRequest, "invalid_expected_value_id",
+				"expected_value_id must be a positive integer")
+			return params, false
+		}
+		params.expectedValueID = &expectedValueID
+	}
+	ordinal, ok := attributeOrdinalQuery(w, r)
+	params.ordinal = ordinal
+	return params, ok
+}
+
+// attributeOrdinalQuery reads the optional non-negative ordinal query parameter.
+func attributeOrdinalQuery(w http.ResponseWriter, r *http.Request) (*int64, bool) {
+	raw := strings.TrimSpace(r.URL.Query().Get("ordinal"))
+	if raw == "" {
+		return nil, true
+	}
+	parsed, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || parsed < 0 {
+		writeError(w, http.StatusBadRequest, "invalid_ordinal",
+			"ordinal must be a non-negative integer")
+		return nil, false
+	}
+	return &parsed, true
 }
 
 func (s *Server) requirePersonForAttributes(

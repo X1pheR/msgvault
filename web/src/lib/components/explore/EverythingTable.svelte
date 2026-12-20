@@ -1,23 +1,29 @@
 <script lang="ts">
-  import { Button, virtualSlice } from '@kenn-io/kit-ui';
+  import { Button, EmptyState, MEDIA, overlayScrollbars, Tooltip, virtualSlice } from '@kenn-io/kit-ui';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
+  import { MediaQuery } from 'svelte/reactivity';
 
   import type {
     EntryRow,
     ExploreCacheUnavailable,
     ExploreColumn,
+    ExploreFilter,
     ExploreScrollAnchor
   } from '../../explore/models';
+  import { EXPLORE_COLUMNS } from '../../explore/labels';
+  import { providerMailboxStatus } from '../../explore/mailbox-state';
   import { DEFAULT_EXPLORE_COLUMNS, isEmailMessageType } from '../../explore/models';
   import type { ExploreSelectionState } from '../../explore/state.svelte';
-  import { rebaseVirtualScroll, RowGeometry, tableViewportHeight } from '../../theme/preferences.svelte';
-  import EmptyState from '../common/EmptyState.svelte';
+  import { rebaseVirtualScroll, RowGeometry, scrollPositionAnchor, tableViewportHeight } from '../../theme/preferences.svelte';
+  import { formatBytes, formatShortDate as formatTime } from '../../util/format';
+  import SelectionCheckbox from '../common/SelectionCheckbox.svelte';
   import IdentityBadge from './IdentityBadge.svelte';
   import RowKind from './RowKind.svelte';
 
   interface Props {
     rows: EntryRow[];
-    selection: ExploreSelectionState;
+    selection?: ExploreSelectionState;
+    filters?: ExploreFilter[];
     columns?: ExploreColumn[];
     columnWidths?: Partial<Record<ExploreColumn, number>>;
     loading?: boolean;
@@ -27,13 +33,13 @@
     generation?: number;
     error?: string;
     pageError?: string;
+    errorAction?: { label: string; onclick: () => void };
     unavailable?: ExploreCacheUnavailable;
     focusedKey?: string | null;
     inspectedKey?: string | null;
     scrollAnchor?: ExploreScrollAnchor | null;
     restoring?: boolean;
     onOpen?: (row: EntryRow) => void;
-    onColumnsChange?: (columns: ExploreColumn[]) => void;
     onScrollAnchor?: (key: string, offset: number) => void;
     onLoadMore?: () => Promise<unknown>;
     onLoadThroughEnd?: () => Promise<void>;
@@ -45,6 +51,7 @@
   let {
     rows,
     selection,
+    filters = [],
     columns: providedColumns = DEFAULT_EXPLORE_COLUMNS,
     columnWidths = {},
     loading = false,
@@ -54,13 +61,13 @@
     generation = 0,
     error = '',
     pageError = '',
+    errorAction = undefined,
     unavailable = undefined,
     focusedKey = null,
     inspectedKey = null,
     scrollAnchor = null,
     restoring = false,
     onOpen = undefined,
-    onColumnsChange = undefined,
     onScrollAnchor = undefined,
     onLoadMore = undefined,
     onLoadThroughEnd = undefined,
@@ -69,25 +76,18 @@
     onRetry = undefined
   }: Props = $props();
 
+  const compact = new MediaQuery(MEDIA.compact);
   const geometry = new RowGeometry();
   const rowHeight = $derived(geometry.height);
   const OVERSCAN = 6;
-  const ALL_COLUMNS: Array<{ id: ExploreColumn; label: string }> = [
-    { id: 'kind', label: 'Kind' },
-    { id: 'people', label: 'People / source' },
-    { id: 'title', label: 'Subject / title' },
-    { id: 'excerpt', label: 'Excerpt' },
-    { id: 'time', label: 'Time' },
-    { id: 'attachments', label: 'Attachments' },
-    { id: 'size', label: 'Size' }
-  ];
 
+  let tableHost = $state<HTMLElement>();
   let gridElement = $state<HTMLDivElement>();
   let headerElement = $state<HTMLDivElement>();
   let scrollTop = $state(0);
   let viewport = $state(360);
   let activeKey = $state<string | null>(untrack(() => focusedKey ?? rows[0]?.key ?? null));
-  let visibleColumns = $state<ExploreColumn[]>(untrack(() => [...providedColumns]));
+  const visibleColumns = $derived(providedColumns);
   let restoredAnchor = '';
   let previousRowCount = untrack(() => rows.length);
   let suppressedScrollTop: number | undefined;
@@ -107,17 +107,11 @@
     scrollIntent += 1;
     const preservedKey = activeKey;
     const focusedIndex = activeKey ? rows.findIndex((row) => row.key === activeKey) : -1;
-    const rebased = focusedIndex >= 0
-      ? focusedIndex * nextHeight
-      : rebaseVirtualScroll(scrollTop, previousHeight, nextHeight);
+    const rebased = rebaseVirtualScroll(scrollTop, previousHeight, nextHeight, focusedIndex, untrack(() => viewport));
     const expectedScrollHeight = rows.length * nextHeight;
     requestAnimationFrame(() => applyDensityRebase(
       element, nextHeight, expectedScrollHeight, rebased, preservedKey
     ));
-  });
-
-  $effect(() => {
-    visibleColumns = [...providedColumns];
   });
 
   $effect(() => {
@@ -139,7 +133,7 @@
     const index = rows.findIndex((row) => row.key === scrollAnchor.key);
     if (index < 0) return;
     const element = gridElement;
-    const target = index * height + scrollAnchor.offset;
+    const target = index * height + Math.min(scrollAnchor.offset, height - 1);
     const intent = scrollIntent;
     restoredAnchor = signature;
     afterVirtualLayout(element, rows.length * height, () => {
@@ -196,9 +190,18 @@
   });
   const activeIndex = $derived(activeKey ? rows.findIndex((row) => row.key === activeKey) : -1);
   const activeRow = $derived(activeIndex >= 0 ? rows[activeIndex] : undefined);
+  const orderedKeys = $derived(rows.map((row) => row.key));
+  const allLoadedSelected = $derived(
+    orderedKeys.length > 0 && orderedKeys.every((key) => selection?.isSelected(key))
+  );
+  const someLoadedSelected = $derived(
+    orderedKeys.some((key) => selection?.isSelected(key))
+  );
+  const selectionMode = $derived(selection?.mode === 'all_matching' || (selection?.count ?? 0) > 0);
   const template = $derived(
-    visibleColumns
-      .map((column) => {
+    [
+      ...(selection ? ['32px'] : []),
+      ...visibleColumns.map((column) => {
         const configured = columnWidths[column];
         if (configured !== undefined) return `${configured}px`;
         if (column === 'kind') return 'minmax(86px, 0.7fr)';
@@ -209,7 +212,7 @@
         if (column === 'attachments') return '42px';
         return '76px';
       })
-      .join(' ')
+    ].join(' ')
   );
 
   onMount(() => {
@@ -238,25 +241,12 @@
   }
 
   function people(row: EntryRow): string {
-    const labels = row.participant_labels ?? [];
+    const labels = (row.participant_labels ?? [])
+      .map((label) => label.trim())
+      .filter((label) => label !== '');
     return labels.length > 0 ? labels.join(', ') : row.source_identifier;
   }
 
-  function formatTime(value: string): string {
-    const date = new Date(value);
-    if (Number.isNaN(date.valueOf())) return value;
-    return new Intl.DateTimeFormat(undefined, {
-      month: 'short',
-      day: 'numeric',
-      year: date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric'
-    }).format(date);
-  }
-
-  function formatBytes(value: number): string {
-    if (value < 1024) return `${value} B`;
-    if (value < 1024 * 1024) return `${Math.round(value / 1024)} KB`;
-    return `${(value / (1024 * 1024)).toFixed(1)} MB`;
-  }
 
   function scrollActiveIntoView(index: number): void {
     const height = rowHeight;
@@ -292,6 +282,7 @@
       suppressedScrollTop = rebased;
       element.scrollTop = rebased;
       scrollTop = element.scrollTop;
+      if (!restoring) persistAnchor(height);
       suppressedScrollTop = element.scrollTop;
       if (preservedKey && rows.some((row) => row.key === preservedKey)) {
         activeKey = preservedKey;
@@ -366,16 +357,16 @@
     }
     else if (event.key === 'PageDown') await moveTo(activeIndex + Math.max(1, Math.floor(viewport / height)));
     else if (event.key === 'PageUp') await moveTo(activeIndex - Math.max(1, Math.floor(viewport / height)));
-    else if (event.key === ' ' && activeRow) {
+    else if (event.key === ' ' && activeRow && selection) {
       selection.toggle(activeRow.key, activeIndex, rows.map((row) => row.key), event.shiftKey);
-    } else if (event.key.toLowerCase() === 'a') {
+    } else if (event.key.toLowerCase() === 'a' && selection) {
       const firstVisible = Math.max(0, Math.ceil(scrollTop / height));
       const lastVisible = Math.min(
         rows.length - 1,
         Math.ceil((scrollTop + viewport) / height) - 1
       );
       selection.selectVisible(rows.slice(firstVisible, lastVisible + 1).map((row) => row.key));
-    } else if (event.key === 'x') {
+    } else if (event.key === 'x' && selection) {
       selection.clear();
     } else if (event.key === 'Enter' && activeRow) {
       onOpen?.(activeRow);
@@ -393,74 +384,67 @@
       suppressedScrollTop = undefined;
       if (isProgrammaticRestoration) return;
     }
-    const first = Math.min(rows.length - 1, Math.max(0, Math.floor(scrollTop / height)));
-    const row = rows[first];
+    const { index } = scrollPositionAnchor(scrollTop, height, rows.length);
+    const row = rows[index];
     if (row && !restoring) {
       const lastVisible = Math.min(
         rows.length - 1,
         Math.ceil((scrollTop + viewport) / height) - 1
       );
-      if (activeIndex < first || activeIndex > lastVisible) {
+      if (activeIndex < index || activeIndex > lastVisible) {
         activeKey = row.key;
         onActiveKey?.(row.key);
       }
-      onScrollAnchor?.(row.key, scrollTop - first * height);
+      persistAnchor(height);
     }
     if (!restoring && hasMore && !loadingMore && slice.end >= rows.length - OVERSCAN) void onLoadMore?.();
   }
 
-  function toggleColumn(column: ExploreColumn): void {
-    const next = visibleColumns.includes(column)
-      ? visibleColumns.filter((item) => item !== column)
-      : ALL_COLUMNS.map(({ id }) => id).filter(
-          (id) => visibleColumns.includes(id) || id === column
-        );
-    visibleColumns = next.length > 0 ? next : ['title'];
-    onColumnsChange?.([...visibleColumns]);
+  function persistAnchor(height: number): void {
+    const { index, offset } = scrollPositionAnchor(scrollTop, height, rows.length);
+    const row = rows[index];
+    if (row) onScrollAnchor?.(row.key, offset);
+  }
+
+  function toggleLoadedSelection(): void {
+    if (allLoadedSelected) selection?.clear();
+    else selection?.selectVisible(orderedKeys);
   }
 </script>
 
-<section class="everything-table" aria-label="Everything table">
-  <div class="table-tools">
-    <details>
-      <summary>Columns</summary>
-      <div class="column-picker kit-popover-card">
-        {#each ALL_COLUMNS as column (column.id)}
-          <label>
-            <input
-              type="checkbox"
-              checked={visibleColumns.includes(column.id)}
-              onchange={() => toggleColumn(column.id)}
-            />
-            {column.label === 'Size' ? 'Size' : column.label}
-          </label>
-        {/each}
-      </div>
-    </details>
-  </div>
-
+<section class="everything-table" aria-label="Messages table" bind:this={tableHost}>
   <div
     class="table-grid"
     bind:this={gridElement}
     role="grid"
-    data-scroll
-    aria-label="Everything results"
+    aria-label="Messages results"
     aria-rowcount={accessibilityRowCount}
-    aria-colcount={visibleColumns.length}
+    aria-colcount={visibleColumns.length + (selection ? 1 : 0)}
     aria-busy={loading || loadingMore}
     aria-activedescendant={activeRow ? rowId(activeRow) : undefined}
+    class:selection-mode={selectionMode}
     tabindex="0"
     onkeydown={handleKeydown}
     onscroll={handleScroll}
+    {@attach overlayScrollbars({ host: tableHost, insetTop: () => headerElement })}
   >
-    <div class="table-header" bind:this={headerElement} role="row" style:grid-template-columns={template}>
+    <div class="table-header" bind:this={headerElement} role="row" style:--row-template={template}>
+      {#if selection}<span role="columnheader" class="selection-header">
+        <SelectionCheckbox
+          checked={allLoadedSelected}
+          mixed={!allLoadedSelected && someLoadedSelected}
+          label={allLoadedSelected ? 'Unselect all loaded items' : 'Select all loaded items'}
+          inGrid
+          onToggle={toggleLoadedSelection}
+        />
+      </span>{/if}
       {#each visibleColumns as column (column)}
         <span
           role="columnheader"
-          class={`header-cell header-cell--${column}`}
+          class={['header-cell', `header-cell--${column}`, compact.current && 'kit-sr-only']}
           aria-label={column === 'attachments' ? 'Attachments' : undefined}
         >
-          {column === 'attachments' ? '⌕' : ALL_COLUMNS.find((entry) => entry.id === column)?.label}
+          {column === 'attachments' ? '⌕' : EXPLORE_COLUMNS.find((entry) => entry.id === column)?.label}
         </span>
       {/each}
     </div>
@@ -469,17 +453,24 @@
       role="rowgroup"
     >
       {#if unavailable}
-        <div role="row"><div role="gridcell" aria-colspan={visibleColumns.length}><div class="cache-unavailable" role="alert">
-            <strong>Analytical cache unavailable</strong>
+        <div role="row"><div role="gridcell" aria-colspan={visibleColumns.length + 1}><div class="cache-unavailable" role="alert">
+            <strong>{unavailable.readiness === 'building' ? 'Preparing analytical cache' : 'Analytical cache unavailable'}</strong>
             <span>{unavailable.message}</span>
-            <span>Rebuild it with <code>{unavailable.recovery_action}</code>, then retry.</span>
-            <div><Button label="Retry cache check" tone="info" surface="outline" onclick={() => onRetry?.()} /></div>
+            {#if unavailable.readiness === 'building'}
+              <span>This view will refresh automatically.</span>
+            {:else}
+              <span>Rebuild it with <code>{unavailable.recovery_action}</code>, then retry.</span>
+              <div><Button label="Retry cache check" tone="info" surface="outline" onclick={() => onRetry?.()} /></div>
+            {/if}
           </div>
         </div>
         </div>
       {:else if error}
-        <div role="row"><div role="gridcell" aria-colspan={visibleColumns.length}><div class="request-error" role="alert">
+        <div role="row"><div role="gridcell" aria-colspan={visibleColumns.length + 1}><div class="request-error" role="alert">
             <span>{error}</span>
+            {#if errorAction}
+              <Button label={errorAction.label} tone="info" surface="outline" onclick={errorAction.onclick} />
+            {/if}
             <Button
               label={restoring ? 'Retry restoration' : 'Retry request'}
               tone="info"
@@ -496,8 +487,9 @@
               class="skeleton-row"
               data-testid="everything-skeleton"
               role="row"
-              style:grid-template-columns={template}
+              style:--row-template={template}
             >
+              {#if selection}<span class="skeleton-cell selection-cell" role="gridcell"><i></i></span>{/if}
               {#each visibleColumns as column (column)}
                 <span class="skeleton-cell" role="gridcell"><i></i></span>
               {/each}
@@ -505,47 +497,62 @@
           {/each}
         </div>
       {:else if rows.length === 0}
-        <div role="row"><div class="empty" role="gridcell" aria-colspan={visibleColumns.length}>
-          <EmptyState glyph="search" label="No items match this view" hint="Adjust the search or clear filters to widen the view." role="presentation" />
+        <div role="row"><div class="empty" role="gridcell" aria-colspan={visibleColumns.length + 1}>
+          <EmptyState title="No items match this view" description="Adjust the search or clear filters to widen the view." />
         </div></div>
       {:else if !slice || rowHeight === undefined}
-        <div role="row"><div role="gridcell" aria-colspan={visibleColumns.length}><p class="empty" role="status">Preparing table layout…</p></div></div>
+        <div role="row"><div role="gridcell" aria-colspan={visibleColumns.length + 1}><p class="empty" role="status">Preparing table layout…</p></div></div>
       {:else}
         <div class="virtual-spacer" style:height={`${slice.totalHeight}px`}>
-          <div class="virtual-window" style:transform={`translateY(${slice.topPad}px)`}>
+          <div class="virtual-window" style:top={`${slice.topPad}px`}>
             {#each renderedRows as row, offset (row.key)}
               {@const index = slice.start + offset}
-              <!-- svelte-ignore a11y_click_events_have_key_events -- Enter on
-                   the focused grid opens the same row via handleKeydown. -->
+              <!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus --
+                   The grid owns focus and opens its active row with Enter. -->
               <div
                 class="data-row"
                 class:data-row--active={index === activeIndex}
-                class:data-row--selected={selection.isSelected(row.key)}
+                class:data-row--selected={selection?.isSelected(row.key)}
                 class:data-row--inspected={inspectedKey === row.key}
                 id={rowId(row)}
                 data-row-key={row.key}
                 role="row"
-                tabindex="-1"
                 aria-rowindex={index + 2}
-                aria-selected={selection.isSelected(row.key)}
+                aria-selected={selection?.isSelected(row.key)}
                 aria-current={inspectedKey === row.key ? 'true' : undefined}
-                style:grid-template-columns={template}
+                style:--row-template={template}
                 onpointerdown={() => {
                   activeKey = row.key;
                   onActiveKey?.(row.key);
-                  gridElement?.focus();
+                  // Scrolling the grid into view here would move the row out
+                  // from under the pointer before mouseup, and the click would be lost.
+                  gridElement?.focus({ preventScroll: true });
                 }}
                 onclick={() => onOpen?.(row)}
               >
+                {#if selection}<span class="selection-cell" role="gridcell">
+                  <SelectionCheckbox
+                    checked={selection.isSelected(row.key)}
+                    label={`${selection.isSelected(row.key) ? 'Unselect' : 'Select'} ${row.title || 'item'}`}
+                    inGrid
+                    onToggle={(range) => {
+                      activeKey = row.key;
+                      onActiveKey?.(row.key);
+                      selection?.toggle(row.key, index, orderedKeys, range);
+                    }}
+                  />
+                </span>{/if}
                 {#each visibleColumns as column (column)}
                   <span class={`cell cell--${column}`} role="gridcell">
                     {#if column === 'kind'}
-                      {#if selection.isSelected(row.key)}
-                        <span class="selection-marker" aria-hidden="true">✓</span>
-                      {/if}
                       <RowKind kind={row.kind} messageType={row.message_type} />
                     {:else if column === 'people'}
-                      {people(row)}
+                      {@const label = people(row)}
+                      {#if compact.current}
+                        <span class="phone-sender">{row.kind === 'conversation' ? label : row.sender_label || label}</span>
+                      {:else}
+                        <span class="desktop-people"><Tooltip text={label}><span class="people-label" title={label}>{label}</span></Tooltip></span>
+                      {/if}
                       {#if isEmailMessageType(row.message_type)}
                         <IdentityBadge
                           senderIdentities={row.matched_sender_identities}
@@ -554,6 +561,8 @@
                       {/if}
                     {:else if column === 'title'}
                       <strong>{row.title || '(untitled)'}</strong>
+                      {@const mailboxStatus = providerMailboxStatus(row, filters)}
+                      {#if mailboxStatus}<span class="mailbox-status">{mailboxStatus}</span>{/if}
                     {:else if column === 'excerpt'}
                       {row.match.strongest_excerpt || row.preview}
                       {#if row.match.lexical_match_count !== undefined}
@@ -565,7 +574,7 @@
                       {#if row.has_attachments}
                         <span class="attachment" aria-label={`${row.attachment_count} attachments`}>⌕</span>
                       {:else}
-                        <span aria-label="No attachments">—</span>
+                        <span class="no-attachments" aria-label="No attachments">—</span>
                       {/if}
                     {:else if column === 'size'}
                       <span data-mono>{formatBytes(row.attachment_size)}</span>
@@ -582,9 +591,12 @@
              cursor survived (a transient failure), offer a quiet retry that
              re-attempts the same page; a terminal failure dropped the
              cursor, so the only recovery is reloading the view. -->
-        <div role="row"><div role="gridcell" aria-colspan={visibleColumns.length}>
+        <div role="row"><div role="gridcell" aria-colspan={visibleColumns.length + 1}>
           <div class="page-error" role="alert">
             <span>{pageError}</span>
+            {#if errorAction}
+              <Button size="sm" surface="outline" label={errorAction.label} onclick={errorAction.onclick} />
+            {/if}
             {#if hasMore}
               <Button size="sm" surface="outline" label="Retry loading more" onclick={() => void onLoadMore?.()} />
             {:else}
@@ -594,7 +606,7 @@
         </div></div>
       {/if}
       {#if loadingMore}
-        <div role="row"><div role="gridcell" aria-colspan={visibleColumns.length}>
+        <div role="row"><div role="gridcell" aria-colspan={visibleColumns.length + 1}>
           <div class="page-progress" role="status">Loading more… {rows.length.toLocaleString()} loaded</div>
         </div></div>
       {/if}
@@ -603,6 +615,7 @@
 </section>
 
 <style>
+  .cell--people :global(.kit-tooltip) { white-space: normal; overflow-wrap: anywhere; }
   .everything-table {
     display: flex;
     min-height: 0;
@@ -615,48 +628,11 @@
     box-shadow: var(--shadow-sm);
   }
 
-  .table-tools {
-    display: flex;
-    min-height: 30px;
-    align-items: center;
-    justify-content: flex-end;
-    padding: 0 var(--space-4);
-    border-bottom: 1px solid var(--border-muted);
-    background: var(--bg-subtle);
-  }
-
-  details {
-    position: relative;
-    color: var(--text-secondary);
-    font-size: var(--font-size-xs);
-  }
-
-  summary {
-    cursor: pointer;
-  }
-
-  .column-picker {
-    position: absolute;
-    z-index: var(--z-popover);
-    top: 24px;
-    right: 0;
-    display: grid;
-    width: 176px;
-    gap: var(--space-3);
-    padding: var(--space-4);
-  }
-
-  .column-picker label {
-    display: flex;
-    align-items: center;
-    gap: var(--space-3);
-    white-space: nowrap;
-  }
-
   .table-header,
   .data-row {
     display: grid;
     align-items: center;
+    grid-template-columns: var(--row-template);
   }
 
   .table-grid {
@@ -670,11 +646,10 @@
   }
 
   .table-grid:focus-visible {
-    outline: var(--focus-ring);
-    outline-offset: -2px;
+    outline: none;
   }
 
-  /* Column headers speak the small-caps label voice; the sheen under the
+  /* Column headers use the small sentence-case label voice; the sheen under the
    * header hairline gives the sticky edge its machined depth. */
   .table-header {
     position: sticky;
@@ -688,8 +663,6 @@
     color: var(--text-muted);
     font-size: var(--font-size-2xs);
     font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
   }
 
   .header-cell--time,
@@ -704,6 +677,26 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .selection-header,
+  .selection-cell {
+    display: grid;
+    min-width: 0;
+    place-items: center;
+  }
+
+  .selection-cell :global(.selection-checkbox) {
+    opacity: 0;
+    transform: scale(0.9);
+    transition: opacity 80ms ease-out, transform 80ms ease-out;
+  }
+
+  .data-row:hover .selection-cell :global(.selection-checkbox),
+  .data-row:focus-within .selection-cell :global(.selection-checkbox),
+  .table-grid.selection-mode .selection-cell :global(.selection-checkbox) {
+    opacity: 1;
+    transform: scale(1);
   }
 
   .table-body {
@@ -724,7 +717,7 @@
 
   .data-row,
   .skeleton-row {
-    height: var(--row-height);
+    height: var(--table-row-height);
     border-bottom: 1px solid var(--border-muted);
   }
 
@@ -745,13 +738,27 @@
   }
 
   .data-row--active {
+    border-start-start-radius: 0;
+    border-end-start-radius: 0;
     box-shadow: inset 2px 0 0 var(--accent-blue);
   }
 
-  .data-row--selected {
-    background: color-mix(in srgb, var(--accent-teal) 12%, var(--bg-surface));
-    box-shadow: inset 2px 0 0 var(--accent-blue), inset 0 0 0 1px var(--selected-border);
+  .table-grid:focus-visible .data-row--active:not(.data-row--selected):not(.data-row--inspected) {
+    background: color-mix(in srgb, var(--accent-blue) 8%, var(--bg-surface));
   }
+
+  /* Selected rows read as one block: the fill and the 3px accent run under each
+   * row's divider, so neither a stripe nor a rule breaks them. */
+  .data-row.data-row--selected {
+    border-start-start-radius: 0;
+    border-end-start-radius: 0;
+    border-bottom-color: transparent;
+    background: linear-gradient(to right, var(--accent-blue) 3px, var(--selected-list-bg, var(--selected-bg)) 3px);
+    box-shadow: none;
+  }
+
+  .cell--people :global(.kit-tooltip-trigger) { max-width: 100%; }
+  .people-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   /* Tabular data columns sit on the right edge, mono-aligned. */
   .cell--time,
@@ -762,9 +769,13 @@
   /* The row open in the reading pane shares the app-wide selection
    * language: 2px accent inset bar over the selected surface. */
   .data-row--inspected {
-    background: var(--selected-bg);
+    border-start-start-radius: 0;
+    border-end-start-radius: 0;
+    background: var(--selected-list-bg);
     box-shadow: inset 2px 0 0 var(--accent-blue);
   }
+
+  .mailbox-status { display: block; color: var(--text-muted); font-size: var(--font-size-xs); overflow-wrap: anywhere; }
 
   .cell--title strong {
     color: var(--text-primary);
@@ -791,12 +802,6 @@
     color: var(--artifact-ink);
   }
 
-  .selection-marker {
-    margin-right: var(--space-2);
-    color: var(--active-ink);
-    font-weight: 800;
-  }
-
   .empty {
     margin: 0;
     padding: var(--space-8);
@@ -810,6 +815,7 @@
   }
 
   .skeleton-row {
+    grid-template-columns: var(--row-template);
     display: grid;
     align-items: center;
   }
@@ -832,7 +838,9 @@
     place-content: center;
     gap: var(--space-4);
     padding: var(--space-7);
-    border-left: 4px solid var(--accent-amber);
+    border: 1px solid var(--accent-amber);
+    border-radius: var(--radius-md);
+    background: var(--status-warning-bg);
     color: var(--text-secondary);
     font-size: var(--font-size-sm);
   }
@@ -847,7 +855,9 @@
     min-height: 200px;
     place-content: center;
     padding: var(--space-7);
-    border-left: 4px solid var(--accent-red);
+    border: 1px solid var(--accent-red);
+    border-radius: var(--radius-md);
+    background: var(--status-error-bg);
     color: var(--text-primary);
     font-size: var(--font-size-sm);
   }
@@ -889,5 +899,36 @@
     *::after {
       scroll-behavior: auto !important;
     }
+  }
+  @media (max-width: 640px) {
+    .virtual-spacer { min-width: 0; }
+    .data-row {
+      grid-template-columns: 16px minmax(0, 1fr) auto auto auto;
+      grid-template-areas: 'kind people att size time' 'title title title title title' 'excerpt excerpt excerpt excerpt excerpt';
+      align-content: center;
+      column-gap: var(--control-gap);
+      row-gap: var(--space-1);
+      padding: var(--pane-pad-y) var(--pane-pad-x);
+    }
+    .cell, .selection-cell { padding: 0; }
+    .data-row:not(:has(.cell--size)) {
+      grid-template-columns: 16px minmax(0, 1fr) auto auto;
+      grid-template-areas: 'kind people att time' 'title title title title' 'excerpt excerpt excerpt excerpt';
+    }
+    .selection-cell { grid-area: kind; z-index: 1; }
+    .data-row:hover .selection-cell ~ .cell--kind, .data-row:focus-within .selection-cell ~ .cell--kind, .selection-mode .selection-cell ~ .cell--kind { visibility: hidden; }
+    .cell--kind { grid-area: kind; justify-self: center; color: var(--artifact-ink); }
+    .cell--kind :global(.row-kind__label) { display: none; }
+    .cell--people { grid-area: people; font-weight: 500; }
+    .cell--time { grid-area: time; font-size: var(--font-size-xs); }
+    .cell--attachments { grid-area: att; }
+    .no-attachments { display: none; }
+    .cell--size { grid-area: size; font-size: var(--font-size-xs); }
+    .cell--title { grid-area: title; }
+    .cell--excerpt { grid-area: excerpt; color: var(--text-muted); font-size: var(--font-size-xs); }
+    .table-header { grid-template-columns: 16px; padding: 0 var(--pane-pad-x); box-shadow: none; }
+    .table-header .selection-header { padding: 0; }
+    .skeleton-row { grid-template-columns: minmax(0, 1fr); }
+    .skeleton-cell:not(:first-child) { display: none; }
   }
 </style>

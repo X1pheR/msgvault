@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/spf13/cobra"
+	"go.kenn.io/msgvault/internal/config"
 	imapclient "go.kenn.io/msgvault/internal/imap"
-	"go.kenn.io/msgvault/internal/microsoft"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/textutil"
 )
@@ -19,8 +20,8 @@ func newListFoldersCmd() *cobra.Command {
 		Short: "List IMAP folders (mailboxes) available for an account",
 		Long: `List all IMAP folders (mailboxes) available for one or all
 IMAP accounts, along with message count. This helps you
-	choose which folders to include or exclude via --folder or
-	--skip-folder on the sync command.`,
+  choose which folders to include or exclude via --folder or
+  --skip-folder on the sync command.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !isDaemonCLISubprocess() {
@@ -33,7 +34,13 @@ IMAP accounts, along with message count. This helps you
 }
 
 func runListFoldersLocal(cmd *cobra.Command, args []string) error {
-	s, cleanup, err := openWritableStoreAndInit()
+	state := invocationFromCommand(cmd)
+	if state == nil || state.cfg == nil {
+		return errors.New("configuration is unavailable")
+	}
+	cfg := state.cfg
+	logger := state.logger
+	s, cleanup, err := openReadOnlyStoreForInvocation(cmd.Context(), state)
 	if err != nil {
 		return err
 	}
@@ -70,14 +77,14 @@ func runListFoldersLocal(cmd *cobra.Command, args []string) error {
 		if i > 0 {
 			fmt.Println()
 		}
-		if err := listFolders(ctx, src); err != nil {
+		if err := listFolders(ctx, src, cfg, logger); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func listFolders(ctx context.Context, src *store.Source) error {
+func listFolders(ctx context.Context, src *store.Source, cfg *config.Config, logger *slog.Logger) error {
 	if cfg == nil {
 		return errors.New("configuration not loaded")
 	}
@@ -87,7 +94,7 @@ func listFolders(ctx context.Context, src *store.Source) error {
 	}
 	fmt.Printf("Account: %s\n", displayID)
 
-	skip, err := imapSkipReason(src)
+	skip, err := imapSkipReason(src, cfg, logger)
 	if err != nil {
 		return err
 	}
@@ -103,18 +110,12 @@ func listFolders(ctx context.Context, src *store.Source) error {
 
 	var password string
 	var tokenFn func(ctx context.Context) (string, error)
-	msClientID := cfg.Microsoft.ClientID
-	msTenant := cfg.Microsoft.EffectiveTenantID()
-	msTokensDir := cfg.TokensDir()
-
 	switch imapCfg.EffectiveAuthMethod() {
 	case imapclient.AuthXOAuth2:
-		if msClientID == "" {
-			fmt.Println("  Microsoft OAuth not configured — add [microsoft] section to config.toml")
-			return errors.New("no Microsoft client ID configured")
+		msMgr, err := newMicrosoftIMAPManager(cfg, logger, src)
+		if err != nil {
+			return err
 		}
-		msRedirectURI := cfg.Microsoft.EffectiveRedirectURI()
-		msMgr := microsoft.NewManager(msClientID, msTenant, msRedirectURI, msTokensDir, logger)
 		if !msMgr.HasToken(imapCfg.Username) {
 			fmt.Println("  Microsoft token not found — run 'add-o365' first")
 			return fmt.Errorf("no Microsoft token for %s", imapCfg.Username)
