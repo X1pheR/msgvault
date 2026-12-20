@@ -18,7 +18,7 @@ The historical register is retained in Git at `52ddacd1ffc7a51dc99b370a59dc96086
 
 ## Outstanding convergence
 
-The observation importer (#884), terminal history/deletion, mirror writer and CI/verifier adaptation do not yet have complete upstream pairs. They intentionally remain blocking rather than being represented as approved divergence. MV-P15 is linked to issue #2961 and draft PR #2962. MV-P11 remains a draft and MV-P16 merged upstream; the original MV-P14 draft was superseded by merged PR #2827, whose changed sanitizer/lock semantics still need local reconciliation. The distribution row cannot pass until its dependencies have valid links. No product divergence ADR is asserted.
+The observation importer (#884), terminal history/deletion, mirror writer and CI/verifier adaptation do not yet have complete upstream pairs. They intentionally remain blocking rather than being represented as approved divergence. MV-P15 is linked to issue #2961 and draft PR #2962. MV-P11 remains a draft and MV-P16 merged upstream; MV-P14 is linked to merged successor #2827 (replaces #2736 and closes #2735). Official main fc4f0287 resolves equal versions for Vitest and seven transitive pins and newer DOMPurify 3.5.1; js-yaml 4.3.1 respects orval’s exact build-tool pin instead of downstream 4.3.2. The local stable release retains its tested lockfile until exact successor audit and regression acceptance; this link is contribution provenance, not runtime equivalence. The distribution row cannot pass until its dependencies have valid links. No product divergence ADR is asserted.
 
 ## Machine-readable patch register
 
@@ -99,11 +99,11 @@ The observation importer (#884), terminal history/deletion, mirror writer and CI
       "local_commits": [
         "11b81db0"
       ],
-      "checked_on": "2026-12-12",
+      "checked_on": "2026-12-20",
       "issue": "https://github.com/kenn-io/msgvault/issues/2735",
-      "pr": "https://github.com/kenn-io/msgvault/pull/2736",
-      "pr_state": "draft",
-      "pr_head_sha": "8625995758327a79445c11c7cbd1d26a31536163"
+      "pr": "https://github.com/kenn-io/msgvault/pull/2827",
+      "pr_state": "merged",
+      "pr_head_sha": "991e8b46768c3205f1693ac3575b21ee9fc261b5"
     },
     {
       "id": "MV-P15",
