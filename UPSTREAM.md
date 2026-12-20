@@ -18,7 +18,7 @@ The historical register is retained in Git at `52ddacd1ffc7a51dc99b370a59dc96086
 
 ## Outstanding convergence
 
-The observation importer (#884), terminal history/deletion and mirror writer do not yet have complete upstream pairs. MV-P06’s portable runner selection is linked to issue #2963 and draft PR #2964; the proposal preserves the upstream main-pinned workflow security boundary. The local candidate-specific dispatcher and downstream verifier remain downstream operational adaptations, not claimed as upstream-equivalent or removed. They intentionally remain blocking rather than being represented as approved divergence. MV-P15 is linked to issue #2961 and draft PR #2962. MV-P11 remains a draft and MV-P16 merged upstream; MV-P14 is linked to merged successor #2827 (replaces #2736 and closes #2735). Official main fc4f0287 resolves equal versions for Vitest and seven transitive pins and newer DOMPurify 3.5.1; js-yaml 4.3.1 respects orval’s exact build-tool pin instead of downstream 4.3.2. The local stable release retains its tested lockfile until exact successor audit and regression acceptance; this link is contribution provenance, not runtime equivalence. The distribution row cannot pass until its dependencies have valid links. No product divergence ADR is asserted.
+The observation importer (#884), terminal history/deletion and mirror writer (#2965) share draft PR #2966 because the native write schema and replay tests are interdependent. Its exact source tree 0a42b6a4 passed targeted store/Discord schema and observation regressions on SQLite and PostgreSQL; full upstream CI and CLI/API/MCP matrix remain unclaimed. MV-P06’s portable runner selection is linked to issue #2963 and draft PR #2964; the proposal preserves the upstream main-pinned workflow security boundary. The local candidate-specific dispatcher and downstream verifier remain downstream operational adaptations, not claimed as upstream-equivalent or removed. They intentionally remain blocking rather than being represented as approved divergence. MV-P15 is linked to issue #2961 and draft PR #2962. MV-P11 remains a draft and MV-P16 merged upstream; MV-P14 is linked to merged successor #2827 (replaces #2736 and closes #2735). Official main fc4f0287 resolves equal versions for Vitest and seven transitive pins and newer DOMPurify 3.5.1; js-yaml 4.3.1 respects orval’s exact build-tool pin instead of downstream 4.3.2. The local stable release retains its tested lockfile until exact successor audit and regression acceptance; this link is contribution provenance, not runtime equivalence. The distribution row points to the contribution-backed application patches; the canonical conformance checker and separate exact-source/runtime/release gates remain authoritative. No product divergence ADR is asserted.
 
 ## Machine-readable patch register
 
@@ -37,9 +37,11 @@ The observation importer (#884), terminal history/deletion and mirror writer do 
         "cade6dc",
         "c8f6f8cf"
       ],
-      "checked_on": "2026-12-12",
+      "checked_on": "2026-12-20",
       "issue": "https://github.com/kenn-io/msgvault/issues/884",
-      "pr": null
+      "pr": "https://github.com/kenn-io/msgvault/pull/2966",
+      "pr_state": "draft",
+      "pr_head_sha": "01a3c288cfb5577ece9e60bae871ade707492868"
     },
     {
       "id": "MV-P02",
@@ -50,9 +52,11 @@ The observation importer (#884), terminal history/deletion and mirror writer do 
         "c8f6f8cf",
         "b409d827"
       ],
-      "checked_on": "2026-12-12",
-      "issue": null,
-      "pr": null
+      "checked_on": "2026-12-20",
+      "issue": "https://github.com/kenn-io/msgvault/issues/2965",
+      "pr": "https://github.com/kenn-io/msgvault/pull/2966",
+      "pr_state": "draft",
+      "pr_head_sha": "01a3c288cfb5577ece9e60bae871ade707492868"
     },
     {
       "id": "MV-P03",
@@ -62,9 +66,11 @@ The observation importer (#884), terminal history/deletion and mirror writer do 
         "16ef0bd",
         "c8f6f8cf"
       ],
-      "checked_on": "2026-12-12",
-      "issue": null,
-      "pr": null
+      "checked_on": "2026-12-20",
+      "issue": "https://github.com/kenn-io/msgvault/issues/2965",
+      "pr": "https://github.com/kenn-io/msgvault/pull/2966",
+      "pr_state": "draft",
+      "pr_head_sha": "01a3c288cfb5577ece9e60bae871ade707492868"
     },
     {
       "id": "MV-P06",
