@@ -13,7 +13,7 @@ buildGoModule {
 
   src = gitignoreSource ../.;
 
-  vendorHash = "sha256-6CV7BxM8gp09WyWmfZDPMR3oJdUXSwY4h5MhCW9AyPY=";
+  vendorHash = "sha256-I+xcc20CVs8W5syPfJuXo9I46/xPzPSbTiBSb6yKhdQ=";
   proxyVendor = true;
 
   subPackages = [ "cmd/msgvault" ];
