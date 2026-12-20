@@ -125,3 +125,39 @@ The reviewed downstream static reference is `6d0370369be1d4508f8b94fac3073113a0a
 The frontend lockfile includes a DOMPurify update and narrowly pinned compatible transitive security fixes. All critical/high Bun audit findings are resolved. Two moderate advisories in TypeDoc's minimatch 10.x remain until the parent supports minimatch 11.0.8 or later; the documentation generator dependency is not shipped in the runtime image. Reassess the overrides at the next upstream sync.
 
 The build-only Go caches are architecture-scoped and locked, with bounded compiler parallelism; no cache or toolchain is copied into the runtime image.
+
+## v0.27.0-x1pher.1 production-scoped runtime security review
+
+The exact native release workflow still scans the complete packaged artifact on
+both architectures and refuses any unreviewed HIGH/CRITICAL finding. The
+December 20 runtime-only comparison found no fixable package versions in the
+current Bookworm or Trixie runtime. The two exact native build jobs of
+[run 50680217382](https://github.com/X1pheR/msgvault/actions/runs/50680217382)
+passed build/functional smoke but failed the unqualified severity gate.
+The operator accepted migration-first scope, not a general waiver.
+
+For this version only, until 2027-01-20 UTC, the exact policy in
+scripts/review-runtime-security.py accepts the known unfixed Bookworm HIGH
+package/version/advisory tuples under the existing production containment:
+UID 1000, read-only filesystem, dropped capabilities, no-new-privileges,
+no public listener, no arbitrary external command execution, no Codex or
+people-sweep activation. The affected bubblewrap setup is not exercised;
+dpkg source unpack, gzip LZH file processing, ACL path operations, infocmp
+and Perl Archive::Tar are not part of the production service flow;
+systemd-homed is not shipped. Wget is only the fixed local health endpoint,
+not a user-controlled remote URL or downloaded filename. Do not treat this
+as acceptance for a different deployment or enabling any affected feature.
+Debian tracker entries for the exact CVEs in the policy identify the affected
+operations. Review any change in exposure or package fixes immediately.
+
+CVE-2023-45853 applies specifically to MiniZip, not the zlib core.
+The gate additionally proves the exact image does not ship MiniZip files or
+executable and its libz does not export the affected MiniZip symbols before
+accepting that single critical scanner false attribution.
+See https://security-tracker.debian.org/tracker/CVE-2023-45853.
+No applicable CRITICAL is accepted, even if the package is listed as HIGH
+elsewhere. Any new finding, changed package version, available fix, non-Debian
+finding, missing evidence, unsupported release version or expiry fails closed.
+Both exact native artifacts must pass this same review before any release
+tag/publish, and deployment must independently verify these containment
+preconditions. This is temporary risk acceptance, not remediation.

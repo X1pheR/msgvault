@@ -69,12 +69,38 @@ jobs:
           mkdir artifact
           docker save msgvault:release-candidate -o artifact/image.tar
           (cd artifact; sha256sum image.tar > image.tar.sha256)
-      - name: Scan exact packaged artifact; refuse HIGH or CRITICAL findings
+      - name: Scan exact packaged artifact and enforce scoped security review
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
           docker run --rm -v "$PWD/artifact:/artifact:ro" \
             docker.io/aquasec/trivy:0.74.0@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969 \
-            image --input /artifact/image.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1
+            image --input /artifact/image.tar --scanners vuln --severity HIGH,CRITICAL --format json > "$scratch/report.json"
+          # Exact binary evidence: Debian MiniZip is separate from zlib1g. Do
+          # not classify CVE-2023-45853 as inapplicable if the affected code ships.
+          docker run --rm --network none --entrypoint /bin/sh msgvault:release-candidate -ec '
+            test "$(id -u)" = 1000
+            found=$(find /usr /lib -iname "*minizip*" -print -quit)
+            test -z "$found"
+            ! command -v minizip
+          '
+          docker run --rm --network none --entrypoint /bin/sh msgvault:release-candidate -ec '
+            p=$(find /usr/lib -name libz.so.1 -print -quit)
+            test -n "$p"
+            cat "$p"
+          ' > "$scratch/libz.so"
+          python3 - "$scratch/libz.so" <<'PYPROOF'
+          import pathlib, sys
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          if not data.startswith(bytes.fromhex("7f454c46")):
+              raise SystemExit("Not an ELF library")
+          if b"zipOpenNewFileInZip4_64" in data or b"zipOpen" + bytes(1) in data:
+              raise SystemExit("::error::Affected MiniZip code present")
+          PYPROOF
+          python3 scripts/review-runtime-security.py "$scratch/report.json" "$VERSION" minizip-absent
       - uses: actions/upload-artifact@v7.0.2
         if: inputs.publish
         with:
