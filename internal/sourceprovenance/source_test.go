@@ -8,6 +8,7 @@ import (
 )
 
 func TestFromMessageMetadataProjectsOnlyMirrorProvenance(t *testing.T) {
+	assert := assert.New(t)
 	raw := []byte(`{
 		"discord_message_type": 0,
 		"author_display_name": "private display",
@@ -24,13 +25,13 @@ func TestFromMessageMetadataProjectsOnlyMirrorProvenance(t *testing.T) {
 
 	got := FromMessageMetadata(raw)
 	require.NotNil(t, got)
-	assert.Equal(t, "public_git_mirror", got.Kind)
-	assert.Equal(t, "example/public-archive", got.Repository)
-	assert.Equal(t, "https://example.invalid/public-archive", got.RepositoryURL)
-	assert.Equal(t, "0123456789abcdef", got.Commit)
-	assert.Equal(t, []string{"threads/example.json"}, got.ArchivePaths)
-	assert.Equal(t, "public_archive_identity", got.AuthorIdentity)
-	assert.Equal(t, "append_only_snapshot_no_edit_delete_authority", got.LifecycleAuthority)
+	assert.Equal("public_git_mirror", got.Kind)
+	assert.Equal("example/public-archive", got.Repository)
+	assert.Equal("https://example.invalid/public-archive", got.RepositoryURL)
+	assert.Equal("0123456789abcdef", got.Commit)
+	assert.Equal([]string{"threads/example.json"}, got.ArchivePaths)
+	assert.Equal("public_archive_identity", got.AuthorIdentity)
+	assert.Equal("append_only_snapshot_no_edit_delete_authority", got.LifecycleAuthority)
 }
 
 func TestFromMessageMetadataDoesNotExposeUnrelatedProviderMetadata(t *testing.T) {

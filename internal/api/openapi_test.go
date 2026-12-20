@@ -265,8 +265,8 @@ func TestOpenAPIPersonAttributeContract(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
 
-	assert.Equal("1.36.0", APISchemaVersion,
-		"source-scoped identities are additive to the attribute schema release")
+	assert.Equal("1.37.0", APISchemaVersion,
+		"source provenance is additive to the attribute schema release")
 
 	doc := OpenAPIDocument()
 	definitions := doc.Paths["/api/v1/attribute-definitions"]
@@ -293,8 +293,9 @@ func TestOpenAPIMeetingImportContract(t *testing.T) {
 	// Pinned so that anyone bumping the schema version has to come here and
 	// confirm the meeting-import contract below still holds. Meeting import
 	// shipped in 1.33.0; the feed added in 1.34.0, the attributes added in
-	// 1.35.0, and source-scoped identities added in 1.36.0 did not touch it.
-	assert.Equal("1.36.0", APISchemaVersion, "meeting import is an additive schema release")
+	// 1.35.0, source-scoped identities in 1.36.0 and provenance in 1.37.0
+	// did not change the meeting-import contract.
+	assert.Equal("1.37.0", APISchemaVersion, "meeting import is an additive schema release")
 
 	doc := OpenAPIDocument()
 	path := doc.Paths["/api/v1/import/meeting"]
@@ -726,25 +727,26 @@ func generatedGoFiles(dir string) ([]string, error) {
 }
 
 func TestMessageDetailPublishesSafeSourceProvenance(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
 	doc := OpenAPIDocument()
 	schema := doc.Components.Schemas.Map()["MessageDetail"]
-	require.NotNil(t, schema, "MessageDetail schema")
-	require.NotNil(t, schema.Properties["source_conversation_id"], "source_conversation_id")
+	require.NotNil(schema, "MessageDetail schema")
+	require.NotNil(schema.Properties["source_conversation_id"], "source_conversation_id")
 	provenance := schema.Properties["source_provenance"]
-	require.NotNil(t, provenance, "source_provenance")
-	require.NotEmpty(t, provenance.Ref, "source_provenance must reference a typed schema")
+	require.NotNil(provenance, "source_provenance")
+	require.NotEmpty(provenance.Ref, "source_provenance must reference a typed schema")
 
 	provenanceSchema := doc.Components.Schemas.SchemaFromRef(provenance.Ref)
-	require.NotNil(t, provenanceSchema, "SourceProvenanceResponse schema")
+	require.NotNil(provenanceSchema, "SourceProvenanceResponse schema")
 	keys := make([]string, 0, len(provenanceSchema.Properties))
 	for key := range provenanceSchema.Properties {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	assert.ElementsMatch(t,
-		[]string{"kind", "repository", "repository_url", "commit", "archive_paths", "author_identity", "lifecycle_authority"},
+	assert.ElementsMatch([]string{"kind", "repository", "repository_url", "commit", "archive_paths", "author_identity", "lifecycle_authority"},
 		keys,
 	)
-	assert.NotContains(t, schema.Required, "source_conversation_id")
-	assert.NotContains(t, schema.Required, "source_provenance")
+	assert.NotContains(schema.Required, "source_conversation_id")
+	assert.NotContains(schema.Required, "source_provenance")
 }
